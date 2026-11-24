@@ -25,7 +25,7 @@ import {
   registrationError,
 } from './effect/errors';
 import {
-  hasCreditsForEndpoint,
+  countAvailableCreditsForEndpoint,
   redeemStorageBlockForDid,
 } from './blind-token-vault';
 import {
@@ -163,6 +163,7 @@ function registerDidWithEndpointEffect(
   did: string,
   serverInfo: ServerInfo,
   tokens: Record<string, RegistrationTokenData>,
+  options?: { storageBlocksPerEndpoint?: number },
 ) {
   return Effect.gen(function* () {
     const agent = yield* CurrentAgent;
@@ -189,12 +190,14 @@ function registerDidWithEndpointEffect(
       );
 
       if (blindTokenDescriptor !== undefined) {
-        const hasCredits = yield* Effect.tryPromise({
-          try: () => hasCreditsForEndpoint(agent, blindTokenDescriptor),
+        const availableCredits = yield* Effect.tryPromise({
+          try: () => countAvailableCreditsForEndpoint(agent, blindTokenDescriptor),
           catch: registrationError('tenant.checkBlindTokenCredits', dwnEndpoint, did),
         });
 
-        if (hasCredits) {
+        if (availableCredits > 0) {
+          const requestedBlocks = Math.max(1, Math.min(32, options?.storageBlocksPerEndpoint ?? 1));
+          const count = Math.max(1, Math.min(requestedBlocks, availableCredits));
           const blindTokenAttempt = withNetworkPolicy(
             'tenant.registerWithBlindToken',
             Effect.tryPromise({
@@ -207,6 +210,7 @@ function registerDidWithEndpointEffect(
                     did,
                     endpoint: dwnEndpoint,
                     descriptor: blindTokenDescriptor,
+                    count,
                   }),
                 ),
               catch: registrationError('tenant.registerWithBlindToken', dwnEndpoint, did),
@@ -292,15 +296,20 @@ export async function ensureRegistrationForDids(
   agent: EnboxAgent,
   dwnEndpoints: string[],
   dids: string[],
+  options?: { storageBlocksPerEndpoint?: number },
 ): Promise<void> {
   await runEnboxPromise(
-    ensureRegistrationEffect(dwnEndpoints, dids).pipe(
+    ensureRegistrationEffect(dwnEndpoints, dids, options).pipe(
       Effect.provide(enboxLiveLayer(agent)),
     ),
   );
 }
 
-export function ensureRegistrationEffect(dwnEndpoints: string[], dids: string[]) {
+export function ensureRegistrationEffect(
+  dwnEndpoints: string[],
+  dids: string[],
+  options?: { storageBlocksPerEndpoint?: number },
+) {
   return Effect.gen(function* () {
     const agent = yield* CurrentAgent;
     const tokenStore = yield* RegistrationTokenStore;
@@ -347,7 +356,7 @@ export function ensureRegistrationEffect(dwnEndpoints: string[], dids: string[])
       if (!serverInfo) continue;
 
       for (const did of didsToRegister) {
-        const registration = yield* registerDidWithEndpointEffect(endpoint, did, serverInfo, tokens).pipe(
+        const registration = yield* registerDidWithEndpointEffect(endpoint, did, serverInfo, tokens, options).pipe(
           Effect.map((updatedTokens) => ({ updatedTokens, succeeded: true as const })),
           Effect.catchAll((err) =>
             Effect.sync(() => {

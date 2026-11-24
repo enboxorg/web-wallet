@@ -196,6 +196,7 @@ export interface CreateIdentityParams {
   avatar?: Blob;
   hero?: Blob;
   dwnEndpoints: string[];
+  storageBlocksPerEndpoint?: number;
 }
 
 /** A published identity whose recoverable local/remote setup still needs retrying. */
@@ -277,7 +278,13 @@ export function createIdentityEffect(params: CreateIdentityParams) {
       //    Must happen before sync registration — with live sync active,
       //    sync option setup hot-adds a subscription that requires the DID
       //    to be a recognised tenant on the remote DWN.
-      yield* ensureRegistrationEffect(dwnEndpoints, [did]);
+      yield* params.storageBlocksPerEndpoint
+        ? ensureRegistrationEffect(
+            dwnEndpoints,
+            [did],
+            { storageBlocksPerEndpoint: params.storageBlocksPerEndpoint },
+          )
+        : ensureRegistrationEffect(dwnEndpoints, [did]);
 
       // 3. Install modules locally before writing records. Remote propagation
       //    is handled by sync through replicated admission dependencies.

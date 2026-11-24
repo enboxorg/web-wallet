@@ -4,8 +4,10 @@ import { Globe, Check, AlertCircle, Fingerprint } from 'lucide-react';
 import { WalletPostMessageTransport } from '@enbox/browser';
 import type { ConnectPermissionRequest, ConnectRequest } from '@enbox/connect';
 
+import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Loader } from '@/components/ui/Loader';
+import { StarterStorageInviteBox } from '@/components/connect/StarterStorageInviteBox';
 import {
   ConsentBrandBar,
   ConsentDecisionBar,
@@ -71,6 +73,15 @@ import {
   SLOW_APPROVAL_HINT,
   useSlowOperationHint,
 } from './connect-progress';
+import { DEFAULT_MINT_URL, previewInvite, type InvitePreview } from '@/lib/blind-tokens';
+import { claimAndStoreInvite, importMintCredits } from '@/enbox/blind-token-vault';
+import {
+  claimOpenerStarterCredits,
+  computeInitialStorageBlocks,
+  detectBlindTokenEndpoints,
+  probeOpenerStarterCredits,
+  type OpenerStarterAvailability,
+} from './starter-storage-handoff';
 
 type Phase = 'waiting' | 'request' | 'connecting' | 'done' | 'error' | 'not-popup';
 
@@ -117,6 +128,10 @@ export default function DWebConnectPage() {
   const [onboardPinError, setOnboardPinError] = useState<string | null>(null);
   const [onboardError, setOnboardError] = useState<string | null>(null);
   const [onboardBusy, setOnboardBusy] = useState(false);
+  const [blindEndpoints, setBlindEndpoints] = useState<string[]>([]);
+  const [openerStarter, setOpenerStarter] = useState<OpenerStarterAvailability | null>(null);
+  const [starterInviteCode, setStarterInviteCode] = useState('');
+  const [starterInvitePreview, setStarterInvitePreview] = useState<InvitePreview | null>(null);
 
   const isPopup = useMemo(() => !!window.opener, []);
   const permissions = connectRequest?.permissionRequests ?? EMPTY_PERMISSION_REQUESTS;
@@ -408,9 +423,46 @@ export default function DWebConnectPage() {
   // over the freshest request state, which arrives via the transport
   // after first render.
 
+  type OnboardingFunding =
+    | { source: 'none' }
+    | { source: 'opener' }
+    | { source: 'manual'; inviteCode: string };
+
+  async function ensureOnboardingFundingReady(): Promise<OnboardingFunding> {
+    if (blindEndpoints.length === 0) {
+      return { source: 'none' };
+    }
+    if (openerStarter && origin) {
+      return { source: 'opener' };
+    }
+    const trimmed = starterInviteCode.trim();
+    if (!trimmed) {
+      throw new Error(
+        `Enter an Enbox Node storage invite code first (${blindEndpoints.length} credits minimum for cloud nodes).`,
+      );
+    }
+    if (starterInvitePreview?.valid && starterInvitePreview.remainingUses > 0) {
+      return { source: 'manual', inviteCode: trimmed };
+    }
+    const preview = await previewInvite({ mintUrl: DEFAULT_MINT_URL, inviteCode: trimmed });
+    if (!preview.valid || preview.remainingUses <= 0) {
+      setStarterInvitePreview(null);
+      throw new Error('This storage invite code is invalid, already used, or expired.');
+    }
+    if (preview.credits < blindEndpoints.length) {
+      setStarterInvitePreview(null);
+      throw new Error(
+        `This invite has ${preview.credits} credit${preview.credits === 1 ? '' : 's'}, but ${blindEndpoints.length} are needed for your cloud Enbox Nodes.`,
+      );
+    }
+    setStarterInvitePreview(preview);
+    return { source: 'manual', inviteCode: trimmed };
+  }
+
   async function completeOnboardingAndConnect(
     vaultPassword: string,
     viaPasskey: boolean,
+    funding: OnboardingFunding,
   ) {
     setPhase('connecting');
     setStatusMessage('Creating your wallet...');
@@ -428,8 +480,28 @@ export default function DWebConnectPage() {
       throw new Error('Wallet was created but could not be unlocked.');
     }
 
+    let storageBlocksPerEndpoint: number | undefined;
+    if (funding.source === 'opener') {
+      setStatusMessage('Adding storage credits...');
+      const claim = await claimOpenerStarterCredits(origin, blindEndpoints.length);
+      await importMintCredits(liveAgent, {
+        tokens: claim.tokens,
+        mintUrl: claim.mintUrl || DEFAULT_MINT_URL,
+      });
+      storageBlocksPerEndpoint = claim.blocksPerEndpoint;
+    } else if (funding.source === 'manual') {
+      setStatusMessage('Redeeming storage invite...');
+      const redeemed = await claimAndStoreInvite(liveAgent, {
+        mintUrl: DEFAULT_MINT_URL,
+        inviteCode: funding.inviteCode,
+      });
+      storageBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, blindEndpoints.length);
+    }
+
     setStatusMessage('Setting up your profile...');
-    const identity = await autoCreateIdentity(liveAgent, defaultDwnEndpoints);
+    const identity = storageBlocksPerEndpoint
+      ? await autoCreateIdentity(liveAgent, defaultDwnEndpoints, { storageBlocksPerEndpoint })
+      : await autoCreateIdentity(liveAgent, defaultDwnEndpoints);
     const approvalDid = identity.did.uri;
     // Standalone/popup onboarding runs without <WalletBackgroundServices>, so
     // update the identities cache immediately to prevent a stale empty [] read.
@@ -450,8 +522,9 @@ export default function DWebConnectPage() {
     setOnboardError(null);
     setOnboardBusy(true);
     try {
+      const funding = await ensureOnboardingFundingReady();
       await createPasskeyVault(
-        (password) => completeOnboardingAndConnect(password, true),
+        (password) => completeOnboardingAndConnect(password, true, funding),
       );
     } catch (err) {
       setPhase('request');
@@ -481,7 +554,8 @@ export default function DWebConnectPage() {
     setOnboardPinError(null);
     setOnboardBusy(true);
     try {
-      await completeOnboardingAndConnect(onboardPin, false);
+      const funding = await ensureOnboardingFundingReady();
+      await completeOnboardingAndConnect(onboardPin, false, funding);
     } catch (err) {
       setPhase('request');
       setStatusMessage('');
@@ -534,6 +608,39 @@ export default function DWebConnectPage() {
     && needsOnboarding
     && (connectRequest === undefined
       || connectRequest.supportedDidMethods.includes('did:dht'));
+
+  const defaultEndpointsKey = defaultDwnEndpoints.join('|');
+
+  useEffect(() => {
+    if (!onboardingSupported) {
+      setBlindEndpoints((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    const controller = new AbortController();
+    void detectBlindTokenEndpoints(defaultDwnEndpoints, undefined, controller.signal).then((found) => {
+      if (!controller.signal.aborted) {
+        setBlindEndpoints((prev) =>
+          prev.length === found.length && prev.every((v, i) => v === found[i]) ? prev : found,
+        );
+      }
+    });
+    return () => { controller.abort(); };
+    // defaultEndpointsKey tracks the configured endpoint values without looping on fresh mock array references.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onboardingSupported, defaultEndpointsKey]);
+
+  useEffect(() => {
+    if (!onboardingSupported || !origin || blindEndpoints.length === 0) {
+      setOpenerStarter((prev) => (prev === null ? prev : null));
+      return;
+    }
+    let cancelled = false;
+    setOpenerStarter(null);
+    void probeOpenerStarterCredits(origin, blindEndpoints.length).then((avail) => {
+      if (!cancelled) setOpenerStarter(avail);
+    });
+    return () => { cancelled = true; };
+  }, [onboardingSupported, origin, blindEndpoints.length]);
   const checkedModuleSetupStatuses = useModuleSetupStatuses(
     approvalDid,
     agent as NonNullable<typeof agent>,
@@ -717,11 +824,40 @@ export default function DWebConnectPage() {
                       : 'This sign-in requires an existing profile. Restore the wallet that owns it, or open the correct wallet, then try again.'}
                   </ConsentNotice>
                 ) : onboardingSupported ? (
-                  <ConsentOnboardingIntro>
-                    We'll set up your Enbox wallet and a fresh profile on this device,
-                    then connect it to {displayAppName ?? requesterLabel}. You can customise
-                    your profile any time.
-                  </ConsentOnboardingIntro>
+                  <div className="space-y-3">
+                    <ConsentOnboardingIntro>
+                      We&apos;ll set up your Enbox wallet and a fresh profile on this device,
+                      then connect it to {displayAppName ?? requesterLabel}. You can customise
+                      your profile any time.
+                    </ConsentOnboardingIntro>
+                    {blindEndpoints.length > 0 && openerStarter ? (
+                      <div className="rounded-2xl border border-border-default bg-surface-1 p-3.5 text-left">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-text-primary">
+                            Starter cloud storage ready
+                          </span>
+                          <Badge tone="success" icon={<Check />}>
+                            {openerStarter.storageMbPerNode} MiB/yr
+                          </Badge>
+                        </div>
+                        <p className="mt-1 text-xs leading-relaxed text-text-tertiary">
+                          Included with your {displayAppName ?? requesterLabel} invite across {blindEndpoints.length} cloud Enbox {blindEndpoints.length === 1 ? 'Node' : 'Nodes'}.
+                        </p>
+                      </div>
+                    ) : blindEndpoints.length > 0 ? (
+                      <StarterStorageInviteBox
+                        compact
+                        blindEndpointCount={blindEndpoints.length}
+                        inviteCode={starterInviteCode}
+                        onInviteCodeChange={(code) => {
+                          setStarterInviteCode(code);
+                          setOnboardError(null);
+                        }}
+                        preview={starterInvitePreview}
+                        onPreviewChange={setStarterInvitePreview}
+                      />
+                    ) : null}
+                  </div>
                 ) : identityOptions.length > 0 ? (
                   <ConsentProfilePicker
                     id="dweb-connect-identity"

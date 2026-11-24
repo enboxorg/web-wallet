@@ -298,13 +298,13 @@ export async function getVaultSummary(
   return summarizeBlindTokenVault(vault, nowMs);
 }
 
-export async function hasCreditsForEndpoint(
+export async function countAvailableCreditsForEndpoint(
   agent: BlindTokenVaultAgent | null | undefined,
   descriptor?: ServerBlindTokenDescriptor,
   nowMs: number = Date.now(),
-): Promise<boolean> {
+): Promise<number> {
   if (!agent || !hasEncryptedSecrets(agent) || !descriptor) {
-    return false;
+    return 0;
   }
 
   try {
@@ -312,24 +312,79 @@ export async function hasCreditsForEndpoint(
     const inFlight = getInFlightSet(agent);
     const supportedUnits = new Set(descriptor.units.map((u) => u.unit));
     const heldService = vault.serviceTokens[descriptor.audience] ?? [];
-    const hasService = heldService.some((token) => {
+    let total = 0;
+
+    for (const token of heldService) {
       if (isTokenExpired(token, nowMs) || inFlight.has(tokenIdentityKey(token))) {
-        return false;
+        continue;
       }
       const parsed = parseKeyId(token.kid);
-      return parsed !== null && (supportedUnits.size === 0 || supportedUnits.has(parsed.unit));
-    });
-    if (hasService) {
-      return true;
+      if (parsed !== null && (supportedUnits.size === 0 || supportedUnits.has(parsed.unit))) {
+        total += token.credits;
+      }
     }
 
-    return (
-      isMintAcceptedByDescriptor(vault.mintUrl, descriptor) &&
-      vault.mintCredits.some((token) => !isTokenExpired(token, nowMs))
-    );
+    if (isMintAcceptedByDescriptor(vault.mintUrl, descriptor)) {
+      for (const token of vault.mintCredits) {
+        if (!isTokenExpired(token, nowMs)) {
+          total += token.credits;
+        }
+      }
+    }
+
+    return total;
   } catch {
-    return false;
+    return 0;
   }
+}
+
+export async function hasCreditsForEndpoint(
+  agent: BlindTokenVaultAgent | null | undefined,
+  descriptor?: ServerBlindTokenDescriptor,
+  nowMs: number = Date.now(),
+): Promise<boolean> {
+  return (await countAvailableCreditsForEndpoint(agent, descriptor, nowMs)) > 0;
+}
+
+export async function importMintCredits(
+  agent: BlindTokenVaultAgent,
+  params: {
+    tokens: readonly BlindToken[];
+    mintUrl?: string;
+    fetchFn?: typeof fetch;
+  },
+): Promise<{
+  addedCredits: number;
+  summary: BlindTokenVaultSummary;
+}> {
+  if (!hasEncryptedSecrets(agent)) {
+    throw new Error('Unlock your wallet before importing storage credits');
+  }
+  if (!Array.isArray(params.tokens) || params.tokens.length === 0) {
+    throw new Error('At least one storage token is required');
+  }
+  for (const tok of params.tokens) {
+    const parsed = parseKeyId(tok?.kid ?? '');
+    if (!parsed || parsed.aud !== 'mint' || typeof tok.msg !== 'string' || typeof tok.sig !== 'string') {
+      throw new Error('Received an invalid universal Mint storage token');
+    }
+  }
+
+  return withVaultLock(agent, async () => {
+    const vault = await loadBlindTokenVault(agent);
+    const mintUrl = resolveMintUrl(undefined, params.mintUrl || vault.mintUrl);
+    const config = await fetchMintConfig(mintUrl, params.fetchFn);
+    const enriched = enrichTokensWithConfig(params.tokens, config);
+    const existingKeys = new Set(vault.mintCredits.map(tokenIdentityKey));
+    const fresh = enriched.filter((t) => !existingKeys.has(tokenIdentityKey(t)));
+    const addedCredits = fresh.reduce((sum, t) => sum + t.credits, 0);
+    const updated = addMintCredits(vault, fresh, mintUrl);
+    await saveBlindTokenVault(agent, updated);
+    return {
+      addedCredits,
+      summary: summarizeBlindTokenVault(updated),
+    };
+  });
 }
 
 export async function claimAndStoreInvite(

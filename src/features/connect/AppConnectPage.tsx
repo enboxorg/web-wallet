@@ -28,6 +28,7 @@ import {
 import { Button } from '@/components/ui/Button';
 import { Loader } from '@/components/ui/Loader';
 import { ErrorAlert } from '@/components/ui/ErrorAlert';
+import { StarterStorageInviteBox } from '@/components/connect/StarterStorageInviteBox';
 import {
   PermissionDisplay,
 } from '@/components/connect/PermissionDisplay';
@@ -102,17 +103,16 @@ import {
   CONNECT_SESSION_APPROVAL_DEFAULT_TTL_SECONDS,
   resolveConnectSessionApprovalDurationSeconds,
 } from './connect-session-duration';
-import {
-  claimConnectDecision,
-  requireConnectApprovalContext,
-  resetConnectDecision,
-} from './connect-decision';
+import { claimConnectDecision, requireConnectApprovalContext, resetConnectDecision } from './connect-decision';
 import { getConnectErrorMessage } from './connect-error';
 import {
   formatConnectApprovalPhase,
   SLOW_APPROVAL_HINT,
   useSlowOperationHint,
 } from './connect-progress';
+import { DEFAULT_MINT_URL, previewInvite, type InvitePreview } from '@/lib/blind-tokens';
+import { claimAndStoreInvite } from '@/enbox/blind-token-vault';
+import { computeInitialStorageBlocks, detectBlindTokenEndpoints } from './starter-storage-handoff';
 
 type Phase = 'loading' | 'scanning' | 'request' | 'verify' | 'authorizing' | 'connected' | 'error';
 
@@ -193,6 +193,9 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   const [onboardPinError, setOnboardPinError] = useState<string | null>(null);
   const [onboardError, setOnboardError] = useState<string | null>(null);
   const [onboardBusy, setOnboardBusy] = useState(false);
+  const [blindEndpoints, setBlindEndpoints] = useState<string[]>([]);
+  const [starterInviteCode, setStarterInviteCode] = useState('');
+  const [starterInvitePreview, setStarterInvitePreview] = useState<InvitePreview | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -301,6 +304,26 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     && needsOnboarding
     && (connectionRequest === undefined
       || connectionRequest.supportedDidMethods.includes('did:dht'));
+
+  const defaultEndpointsKey = defaultDwnEndpoints.join('|');
+
+  useEffect(() => {
+    if (!onboardingSupported) {
+      setBlindEndpoints((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    const controller = new AbortController();
+    void detectBlindTokenEndpoints(defaultDwnEndpoints, undefined, controller.signal).then((found) => {
+      if (!controller.signal.aborted) {
+        setBlindEndpoints((prev) =>
+          prev.length === found.length && prev.every((v, i) => v === found[i]) ? prev : found,
+        );
+      }
+    });
+    return () => { controller.abort(); };
+    // defaultEndpointsKey tracks the configured endpoint values without looping on fresh mock array references.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onboardingSupported, defaultEndpointsKey]);
   const checkedModuleSetupStatuses = useModuleSetupStatuses(
     approvalDid,
     agent as NonNullable<typeof agent>,
@@ -907,9 +930,36 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   // over the freshest request state, which arrives via the deep link
   // after first render.
 
+  async function ensureOnboardingInviteCode(): Promise<string | undefined> {
+    if (blindEndpoints.length === 0) return undefined;
+    const trimmed = starterInviteCode.trim();
+    if (!trimmed) {
+      throw new Error(
+        `Enter an Enbox Node storage invite code first (${blindEndpoints.length} credits minimum for cloud nodes).`,
+      );
+    }
+    if (starterInvitePreview?.valid && starterInvitePreview.remainingUses > 0) {
+      return trimmed;
+    }
+    const preview = await previewInvite({ mintUrl: DEFAULT_MINT_URL, inviteCode: trimmed });
+    if (!preview.valid || preview.remainingUses <= 0) {
+      setStarterInvitePreview(null);
+      throw new Error('This storage invite code is invalid, already used, or expired.');
+    }
+    if (preview.credits < blindEndpoints.length) {
+      setStarterInvitePreview(null);
+      throw new Error(
+        `This invite has ${preview.credits} credit${preview.credits === 1 ? '' : 's'}, but ${blindEndpoints.length} are needed for your cloud Enbox Nodes.`,
+      );
+    }
+    setStarterInvitePreview(preview);
+    return trimmed;
+  }
+
   async function completeOnboardingAndConnect(
     vaultPassword: string,
     viaPasskey: boolean,
+    inviteCode?: string,
   ) {
     setPhase('authorizing');
     setStatusMessage('Creating your wallet...');
@@ -927,8 +977,20 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       throw new Error('Wallet was created but could not be unlocked.');
     }
 
+    let storageBlocksPerEndpoint: number | undefined;
+    if (inviteCode && blindEndpoints.length > 0) {
+      setStatusMessage('Redeeming storage invite...');
+      const redeemed = await claimAndStoreInvite(liveAgent, {
+        mintUrl: DEFAULT_MINT_URL,
+        inviteCode,
+      });
+      storageBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, blindEndpoints.length);
+    }
+
     setStatusMessage('Setting up your profile...');
-    const identity = await autoCreateIdentity(liveAgent, defaultDwnEndpoints);
+    const identity = storageBlocksPerEndpoint
+      ? await autoCreateIdentity(liveAgent, defaultDwnEndpoints, { storageBlocksPerEndpoint })
+      : await autoCreateIdentity(liveAgent, defaultDwnEndpoints);
     const approvalDid = identity.did.uri;
     // Standalone onboarding runs without <WalletBackgroundServices>, so update
     // the identities cache immediately to prevent AuthGate from reading a stale
@@ -954,8 +1016,9 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     setOnboardError(null);
     setOnboardBusy(true);
     try {
+      const inviteCode = await ensureOnboardingInviteCode();
       await createPasskeyVault(
-        (password) => completeOnboardingAndConnect(password, true),
+        (password) => completeOnboardingAndConnect(password, true, inviteCode),
       );
     } catch (err) {
       setPhase('request');
@@ -985,7 +1048,8 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     setOnboardPinError(null);
     setOnboardBusy(true);
     try {
-      await completeOnboardingAndConnect(onboardPin, false);
+      const inviteCode = await ensureOnboardingInviteCode();
+      await completeOnboardingAndConnect(onboardPin, false, inviteCode);
     } catch (err) {
       setPhase('request');
       setStatusMessage('Authorizing...');
@@ -1381,11 +1445,26 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                       : 'This sign-in requires an existing profile. Restore the wallet that owns it, or open the correct wallet, then try again.'}
                   </ConsentNotice>
                 ) : onboardingSupported ? (
-                  <ConsentOnboardingIntro>
-                    We'll set up your wallet and a fresh profile on this phone, then
-                    connect it to {displayAppName ?? 'the app'}. You can
-                    customise your profile any time.
-                  </ConsentOnboardingIntro>
+                  <div className="space-y-3">
+                    <ConsentOnboardingIntro>
+                      We&apos;ll set up your wallet and a fresh profile on this phone, then
+                      connect it to {displayAppName ?? 'the app'}. You can
+                      customise your profile any time.
+                    </ConsentOnboardingIntro>
+                    {blindEndpoints.length > 0 && (
+                      <StarterStorageInviteBox
+                        compact
+                        blindEndpointCount={blindEndpoints.length}
+                        inviteCode={starterInviteCode}
+                        onInviteCodeChange={(code) => {
+                          setStarterInviteCode(code);
+                          setOnboardError(null);
+                        }}
+                        preview={starterInvitePreview}
+                        onPreviewChange={setStarterInvitePreview}
+                      />
+                    )}
+                  </div>
                 ) : identityOptions.length > 0 ? (
                   <ConsentProfilePicker
                     id="app-connect-identity"

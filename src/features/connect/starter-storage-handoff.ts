@@ -1,0 +1,221 @@
+import {
+  type BlindToken,
+  fetchEndpointBlindTokenInfo,
+  parseKeyId,
+} from '@/lib/blind-tokens';
+
+export interface OpenerStarterAvailability {
+  credits: number;
+  blocksPerEndpoint: number;
+  storageMbPerNode: number;
+}
+
+export interface OpenerStarterClaimResult {
+  mintUrl: string;
+  tokens: BlindToken[];
+  blocksPerEndpoint: number;
+}
+
+const STARTER_MAX_BLOCKS_PER_ENDPOINT = 10;
+
+export function computeInitialStorageBlocks(totalCredits: number, blindEndpointsCount: number): number {
+  if (!Number.isFinite(totalCredits) || totalCredits <= 0 || !Number.isFinite(blindEndpointsCount) || blindEndpointsCount <= 0) {
+    return 1;
+  }
+  return Math.min(STARTER_MAX_BLOCKS_PER_ENDPOINT, Math.max(1, Math.floor(totalCredits / blindEndpointsCount)));
+}
+
+/**
+ * Queries `/info` on each configured endpoint and returns the subset that
+ * requires `blind-token-v1` (without provider-auth fallback).
+ * Fails soft per endpoint when unreachable or un-mocked in unit tests.
+ */
+export async function detectBlindTokenEndpoints(
+  endpoints: readonly string[],
+  fetchFn?: typeof fetch,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  if (!Array.isArray(endpoints) || endpoints.length === 0 || signal?.aborted) return [];
+  const baseFetch = fetchFn ?? fetch;
+  const effectiveFetch: typeof fetch | undefined = signal
+    ? (input, init) => baseFetch(input, { ...init, signal: init?.signal ?? signal })
+    : fetchFn;
+  const checks = await Promise.all(
+    endpoints.map(async (endpoint) => {
+      try {
+        const info = await fetchEndpointBlindTokenInfo(
+          endpoint,
+          effectiveFetch ? { fetchFn: effectiveFetch } : undefined,
+        );
+        const requiresBlind = info.registrationRequirements.includes('blind-token-v1');
+        const hasProviderAuth = info.registrationRequirements.includes('provider-auth-v0');
+        return requiresBlind && !hasProviderAuth ? endpoint : null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return checks.filter((item): item is string => item !== null);
+}
+
+function isValidTargetOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function probeOpenerStarterCredits(
+  targetOrigin: string,
+  blindTokenEndpoints: number,
+  timeoutMs = 1500,
+): Promise<OpenerStarterAvailability | null> {
+  if (
+    typeof window === 'undefined'
+    || !window.opener
+    || !targetOrigin
+    || !isValidTargetOrigin(targetOrigin)
+    || blindTokenEndpoints <= 0
+  ) {
+    return Promise.resolve(null);
+  }
+
+  return new Promise((resolve) => {
+    const requestId = `probe-${Math.random().toString(36).slice(2)}-${Date.now()}`;
+    let settled = false;
+
+    const timer = window.setTimeout(() => {
+      cleanup();
+      resolve(null);
+    }, timeoutMs);
+
+    function cleanup() {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      window.removeEventListener('message', onMessage);
+    }
+
+    function onMessage(event: MessageEvent) {
+      if (event.source !== window.opener || event.origin !== targetOrigin) return;
+      const data = event.data as Record<string, unknown> | null;
+      if (!data || data.requestId !== requestId) return;
+      if (data.type !== 'enbox:starter-storage-credits-available') return;
+      const credits = Number(data.credits);
+      const blocksPerEndpoint = Number(data.blocksPerEndpoint);
+      const storageMbPerNode = Number(data.storageMbPerNode);
+      cleanup();
+      if (!Number.isFinite(credits) || credits <= 0) {
+        resolve(null);
+        return;
+      }
+      resolve({
+        credits,
+        blocksPerEndpoint: Number.isFinite(blocksPerEndpoint) && blocksPerEndpoint > 0 ? blocksPerEndpoint : 1,
+        storageMbPerNode: Number.isFinite(storageMbPerNode) && storageMbPerNode > 0 ? storageMbPerNode : 50,
+      });
+    }
+
+    window.addEventListener('message', onMessage);
+    try {
+      window.opener.postMessage(
+        {
+          type: 'enbox:check-starter-storage-credits',
+          requestId,
+          blindTokenEndpoints,
+        },
+        targetOrigin,
+      );
+    } catch {
+      cleanup();
+      resolve(null);
+    }
+  });
+}
+
+export function claimOpenerStarterCredits(
+  targetOrigin: string,
+  blindTokenEndpoints: number,
+  timeoutMs = 20_000,
+): Promise<OpenerStarterClaimResult> {
+  if (
+    typeof window === 'undefined'
+    || !window.opener
+    || !targetOrigin
+    || !isValidTargetOrigin(targetOrigin)
+  ) {
+    return Promise.reject(new Error('Parent app window is unavailable for starter storage credits.'));
+  }
+
+  return new Promise((resolve, reject) => {
+    const requestId = `claim-${Math.random().toString(36).slice(2)}-${Date.now()}`;
+    let settled = false;
+
+    const timer = window.setTimeout(() => {
+      cleanup();
+      reject(new Error('Timed out waiting for starter storage credits from the app.'));
+    }, timeoutMs);
+
+    function cleanup() {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      window.removeEventListener('message', onMessage);
+    }
+
+    function onMessage(event: MessageEvent) {
+      if (event.source !== window.opener || event.origin !== targetOrigin) return;
+      const data = event.data as Record<string, unknown> | null;
+      if (!data || data.requestId !== requestId) return;
+
+      if (data.type === 'enbox:starter-storage-credits-error') {
+        cleanup();
+        reject(new Error(typeof data.error === 'string' && data.error ? data.error : 'Failed to claim starter storage credits.'));
+        return;
+      }
+
+      if (data.type !== 'enbox:starter-storage-credits') return;
+      const mintUrl = typeof data.mintUrl === 'string' ? data.mintUrl : '';
+      const rawTokens = Array.isArray(data.tokens) ? data.tokens : [];
+      const blocksPerEndpoint = Number(data.blocksPerEndpoint);
+
+      const validTokens: BlindToken[] = [];
+      for (const item of rawTokens) {
+        if (!item || typeof item !== 'object') continue;
+        const t = item as Partial<BlindToken>;
+        const parsed = typeof t.kid === 'string' ? parseKeyId(t.kid) : null;
+        if (parsed?.aud === 'mint' && typeof t.msg === 'string' && typeof t.sig === 'string') {
+          validTokens.push({ kid: t.kid!, msg: t.msg, sig: t.sig });
+        }
+      }
+
+      cleanup();
+      if (validTokens.length === 0) {
+        reject(new Error('No valid starter storage credits were received from the app.'));
+        return;
+      }
+      resolve({
+        mintUrl,
+        tokens: validTokens,
+        blocksPerEndpoint: Number.isFinite(blocksPerEndpoint) && blocksPerEndpoint > 0 ? blocksPerEndpoint : 1,
+      });
+    }
+
+    window.addEventListener('message', onMessage);
+    try {
+      window.opener.postMessage(
+        {
+          type: 'enbox:claim-starter-storage-credits',
+          requestId,
+          blindTokenEndpoints,
+        },
+        targetOrigin,
+      );
+    } catch (err) {
+      cleanup();
+      reject(err instanceof Error ? err : new Error('Failed to request starter storage credits.'));
+    }
+  });
+}

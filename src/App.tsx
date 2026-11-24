@@ -12,12 +12,21 @@ import { useCreateIdentity } from '@/enbox/hooks/use-identity-mutations';
 import { useRegistrationRepair } from '@/enbox/hooks/use-registration-repair';
 import { useSyncQueryInvalidation } from '@/enbox/hooks/use-sync-query-invalidation';
 import { useBackupSeedStore } from '@/stores/backup-seed-store';
+import { useAuthStore } from '@/stores/auth-store';
 import { queryKeys } from '@/enbox/queries/query-keys';
 import {
   autoCreateIdentity,
   clearJustOnboarded,
   consumeJustOnboarded,
+  consumePendingInitialStorageBlocks,
+  setPendingInitialStorageBlocks,
 } from '@/lib/auto-identity';
+import { DEFAULT_MINT_URL } from '@/lib/blind-tokens';
+import { claimAndStoreInvite } from '@/enbox/blind-token-vault';
+import {
+  computeInitialStorageBlocks,
+  detectBlindTokenEndpoints,
+} from '@/features/connect/starter-storage-handoff';
 import {
   canUsePasskeyUnlock,
   hasStoredPasskeyCredential,
@@ -80,7 +89,12 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
     if (!autoMode || !agent || autoStartedRef.current) return;
     autoStartedRef.current = true;
 
-    autoCreateIdentity(agent, dwnEndpoints)
+    const storageBlocksPerEndpoint = consumePendingInitialStorageBlocks();
+    const creation = storageBlocksPerEndpoint
+      ? autoCreateIdentity(agent, dwnEndpoints, { storageBlocksPerEndpoint })
+      : autoCreateIdentity(agent, dwnEndpoints);
+
+    creation
       .then(() => {
         queryClient.invalidateQueries({ queryKey: queryKeys.identities.all });
         onDone();
@@ -197,6 +211,7 @@ function AuthGate() {
 
   const [showRestore, setShowRestore] = useState(false);
   const [forgotPin, setForgotPin] = useState(false);
+  const [applyingSetupInvite, setApplyingSetupInvite] = useState(false);
   // Allow user to skip identity creation and go straight to the app
   const [identitySkipped, setIdentitySkipped] = useState(false);
   const [authUiError, setAuthUiError] = useState<string | null>(null);
@@ -227,13 +242,43 @@ function AuthGate() {
     ), [needsBackup]);
 
   const handleSetup = useCallback(
-    async (pin: string, dwnEndpoints: string[]) => {
+    async (pin: string, dwnEndpoints: string[], inviteCode?: string) => {
       setAuthUiError(null);
-      const recoveryPhrase = await connect(pin, dwnEndpoints);
-      if (recoveryPhrase) {
-        setPhrase(recoveryPhrase);
+      if (inviteCode) {
+        setApplyingSetupInvite(true);
       }
-      return recoveryPhrase;
+      try {
+        const recoveryPhrase = await connect(pin, dwnEndpoints);
+        if (inviteCode) {
+          const liveAgent = useAuthStore.getState().agent;
+          if (!liveAgent) {
+            throw new Error('Wallet was created, but applying your storage invite requires an unlocked agent.');
+          }
+          const blindEndpoints = await detectBlindTokenEndpoints(dwnEndpoints);
+          const redeemed = await claimAndStoreInvite(liveAgent, {
+            mintUrl: DEFAULT_MINT_URL,
+            inviteCode,
+          });
+          setPendingInitialStorageBlocks(
+            computeInitialStorageBlocks(redeemed.addedCredits, Math.max(1, blindEndpoints.length)),
+          );
+        } else {
+          setPendingInitialStorageBlocks(0);
+        }
+        if (recoveryPhrase) {
+          setPhrase(recoveryPhrase);
+        }
+        return recoveryPhrase;
+      } catch (err) {
+        if (inviteCode) {
+          toast.error(err instanceof Error ? err.message : 'Failed to apply storage invite.');
+        }
+        throw err;
+      } finally {
+        if (inviteCode) {
+          setApplyingSetupInvite(false);
+        }
+      }
     },
     [connect, setPhrase],
   );
@@ -392,6 +437,10 @@ function AuthGate() {
         passkeyAvailable={passkeyAvailable}
       />
     );
+  }
+
+  if (applyingSetupInvite) {
+    return <Loader message="Applying storage invite..." fullScreen />;
   }
 
   const mountBackgroundServices = location.pathname !== '/connect/app';

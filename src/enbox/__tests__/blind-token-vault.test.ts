@@ -13,8 +13,10 @@ import {
 import {
   BLIND_TOKENS_SECRET_KEY,
   claimAndStoreInvite,
+  countAvailableCreditsForEndpoint,
   getVaultSummary,
   hasCreditsForEndpoint,
+  importMintCredits,
   loadBlindTokenVault,
   redeemStorageBlockForDid,
   refreshMintCredits,
@@ -502,5 +504,95 @@ describe('blind-token-vault', () => {
     expect(fetchNoop).not.toHaveBeenCalled();
     expect(pruned.totalCredits).toBe(0);
     expect(pruned.expiredMintTokenCount).toBe(0);
+  }, 30_000);
+
+  it('imports aud=mint tokens idempotently and redeems 10 storage blocks each on cf-east and cf-west', async () => {
+    const agent = createMemorySecretAgent();
+    const { config, suite, rsaKeys, eastDescriptor, westDescriptor } = backend;
+    const seenRegistrationCounts: number[] = [];
+
+    const signMintToken = async (unit: 'c16' | 'c4') => {
+      const kid = formatKeyId('mint', unit, '2026-Q4');
+      const kp = rsaKeys.get(kid)!;
+      const msg = crypto.getRandomValues(new Uint8Array(32));
+      const blindReq = await suite.blind(kp.publicKey, msg);
+      const blindSig = await suite.blindSign(kp.privateKey, blindReq.blindedMsg);
+      const sig = await suite.finalize(kp.publicKey, msg, blindSig, blindReq.inv);
+      return { kid, msg: toBase64Url(msg), sig: toBase64Url(sig) };
+    };
+
+    const starterTokens = [await signMintToken('c16'), await signMintToken('c4')];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/mint-config.json')) {
+        return new Response(JSON.stringify(config), { status: 200 });
+      }
+      if (url.endsWith('/v1/exchange')) {
+        const body = JSON.parse(String(init?.body)) as {
+          outputs: Array<{ kid: string; blindedMsg: string }>;
+        };
+        const signatures = await Promise.all(
+          body.outputs.map(async (out) => {
+            const kp = rsaKeys.get(out.kid)!;
+            const blindSig = await suite.blindSign(kp.privateKey, fromBase64Url(out.blindedMsg));
+            return { kid: out.kid, blindSig: toBase64Url(blindSig) };
+          }),
+        );
+        return new Response(JSON.stringify({ signatures }), { status: 200 });
+      }
+      if (url.endsWith('/registration')) {
+        const body = JSON.parse(String(init?.body)) as { blindTokens?: unknown[] };
+        const count = Array.isArray(body.blindTokens) ? body.blindTokens.length : 1;
+        seenRegistrationCounts.push(count);
+        return new Response(
+          JSON.stringify({
+            success: true,
+            grantedBytes: count * 50 * 1024 * 1024,
+            totalStorageBytes: count * 50 * 1024 * 1024,
+            activeLeases: 1,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('missing', { status: 404 });
+    });
+
+    const firstImport = await importMintCredits(agent, {
+      tokens: starterTokens,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(firstImport.addedCredits).toBe(20);
+    expect(await countAvailableCreditsForEndpoint(agent, eastDescriptor)).toBe(20);
+
+    // Re-importing the exact same tokens is a no-op
+    const duplicateImport = await importMintCredits(agent, {
+      tokens: starterTokens,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(duplicateImport.addedCredits).toBe(0);
+
+    const eastRes = await redeemStorageBlockForDid(agent, {
+      did: 'did:dht:alice',
+      endpoint: 'https://cf-east.dwn.enbox.id',
+      descriptor: eastDescriptor,
+      count: 10,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(eastRes.grantedBytes).toBe(10 * 50 * 1024 * 1024);
+    expect(await countAvailableCreditsForEndpoint(agent, westDescriptor)).toBe(10);
+
+    const westRes = await redeemStorageBlockForDid(agent, {
+      did: 'did:dht:alice',
+      endpoint: 'https://cf-west.dwn.enbox.id',
+      descriptor: westDescriptor,
+      count: 10,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(westRes.grantedBytes).toBe(10 * 50 * 1024 * 1024);
+    expect(seenRegistrationCounts).toEqual([10, 10]);
+
+    const finalSummary = await getVaultSummary(agent);
+    expect(finalSummary.totalCredits).toBe(0);
   }, 30_000);
 });
