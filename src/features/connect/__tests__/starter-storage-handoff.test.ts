@@ -5,7 +5,13 @@ import {
   computeInitialStorageBlocks,
   detectBlindTokenEndpoints,
   probeOpenerStarterCredits,
+  registerAgentDidForOnboarding,
 } from '../starter-storage-handoff';
+import { ensureRegistrationForDids } from '@/enbox/registration';
+
+vi.mock('@/enbox/registration', () => ({
+  ensureRegistrationForDids: vi.fn(async () => {}),
+}));
 
 describe('starter-storage-handoff', () => {
   const originalOpener = window.opener;
@@ -172,5 +178,63 @@ describe('starter-storage-handoff', () => {
     await expect(claimOpenerStarterCredits('https://briand.app', 2, 500)).rejects.toThrow(
       'Invite already spent',
     );
+  });
+
+  it('registers agentDid with 1 starter block on multi-block blind invites and reserves remainder for identity', async () => {
+    const refreshIdentityRouting = vi.fn(async () => {});
+    const agent = {
+      agentDid: { uri: 'did:dht:agent123' },
+      rpc: { getServerInfo: vi.fn() },
+      sync: { refreshIdentityRouting },
+    } as any;
+
+    const remainingBlocks = await registerAgentDidForOnboarding({
+      agent,
+      dwnEndpoints: ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
+      blindEndpointsCount: 2,
+      totalBlocksPerEndpoint: 10,
+    });
+
+    expect(ensureRegistrationForDids).toHaveBeenCalledWith(
+      agent,
+      ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
+      ['did:dht:agent123'],
+      { storageBlocksPerEndpoint: 1 },
+    );
+    expect(refreshIdentityRouting).toHaveBeenCalledWith('did:dht:agent123');
+    expect(remainingBlocks).toBe(9);
+  });
+
+  it('skips agentDid registration on 1-block blind invites and registers directly on legacy nodes', async () => {
+    vi.mocked(ensureRegistrationForDids).mockClear();
+    const refreshIdentityRouting = vi.fn(async () => {});
+    const agent = {
+      agentDid: { uri: 'did:dht:agent456' },
+      rpc: { getServerInfo: vi.fn() },
+      sync: { refreshIdentityRouting },
+    } as any;
+
+    const minBlocks = await registerAgentDidForOnboarding({
+      agent,
+      dwnEndpoints: ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
+      blindEndpointsCount: 2,
+      totalBlocksPerEndpoint: 1,
+    });
+    expect(ensureRegistrationForDids).not.toHaveBeenCalled();
+    expect(refreshIdentityRouting).not.toHaveBeenCalled();
+    expect(minBlocks).toBe(1);
+
+    const legacyResult = await registerAgentDidForOnboarding({
+      agent,
+      dwnEndpoints: ['https://enbox-dwn.fly.dev'],
+      blindEndpointsCount: 0,
+    });
+    expect(ensureRegistrationForDids).toHaveBeenCalledWith(
+      agent,
+      ['https://enbox-dwn.fly.dev'],
+      ['did:dht:agent456'],
+    );
+    expect(refreshIdentityRouting).toHaveBeenCalledWith('did:dht:agent456');
+    expect(legacyResult).toBeUndefined();
   });
 });

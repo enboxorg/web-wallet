@@ -112,7 +112,7 @@ import {
 } from './connect-progress';
 import { DEFAULT_MINT_URL, previewInvite, type InvitePreview } from '@/lib/blind-tokens';
 import { claimAndStoreInvite } from '@/enbox/blind-token-vault';
-import { computeInitialStorageBlocks, detectBlindTokenEndpoints } from './starter-storage-handoff';
+import { computeInitialStorageBlocks, detectBlindTokenEndpoints, registerAgentDidForOnboarding } from './starter-storage-handoff';
 
 type Phase = 'loading' | 'scanning' | 'request' | 'verify' | 'authorizing' | 'connected' | 'error';
 
@@ -986,6 +986,13 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       });
       storageBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, blindEndpoints.length);
     }
+
+    storageBlocksPerEndpoint = await registerAgentDidForOnboarding({
+      agent: liveAgent,
+      dwnEndpoints: defaultDwnEndpoints,
+      blindEndpointsCount: blindEndpoints.length,
+      totalBlocksPerEndpoint: storageBlocksPerEndpoint,
+    });
 
     setStatusMessage('Setting up your profile...');
     const identity = storageBlocksPerEndpoint

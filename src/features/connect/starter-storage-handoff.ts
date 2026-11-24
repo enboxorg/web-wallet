@@ -3,6 +3,8 @@ import {
   fetchEndpointBlindTokenInfo,
   parseKeyId,
 } from '@/lib/blind-tokens';
+import { ensureRegistrationForDids } from '@/enbox/registration';
+import type { EnboxAgent } from '@/enbox/types';
 
 export interface OpenerStarterAvailability {
   credits: number;
@@ -23,6 +25,45 @@ export function computeInitialStorageBlocks(totalCredits: number, blindEndpoints
     return 1;
   }
   return Math.min(STARTER_MAX_BLOCKS_PER_ENDPOINT, Math.max(1, Math.floor(totalCredits / blindEndpointsCount)));
+}
+
+/**
+ * Register the agent/vault DID after vault creation & credit import so blind-token-v1
+ * DWNs have storage tokens in the vault first. When 2+ blocks per node are available
+ * (e.g. Starter Pack), dedicate 1 block/node to the vault/sync DID and leave the rest
+ * for the primary identity DID; on minimal 1-block invites, skip agent registration so
+ * the full allocation goes to the user's primary identity.
+ */
+export async function registerAgentDidForOnboarding(params: {
+  agent: EnboxAgent;
+  dwnEndpoints: string[];
+  blindEndpointsCount: number;
+  totalBlocksPerEndpoint?: number;
+}): Promise<number | undefined> {
+  const { agent, dwnEndpoints, blindEndpointsCount, totalBlocksPerEndpoint } = params;
+  if (
+    dwnEndpoints.length === 0
+    || !agent.agentDid?.uri
+    || typeof agent.rpc?.getServerInfo !== 'function'
+  ) {
+    return totalBlocksPerEndpoint;
+  }
+
+  if (blindEndpointsCount === 0) {
+    await ensureRegistrationForDids(agent, dwnEndpoints, [agent.agentDid.uri]);
+    await agent.sync?.refreshIdentityRouting?.(agent.agentDid.uri).catch(() => {});
+    return totalBlocksPerEndpoint;
+  }
+
+  if (totalBlocksPerEndpoint && totalBlocksPerEndpoint >= 2) {
+    await ensureRegistrationForDids(agent, dwnEndpoints, [agent.agentDid.uri], {
+      storageBlocksPerEndpoint: 1,
+    });
+    await agent.sync?.refreshIdentityRouting?.(agent.agentDid.uri).catch(() => {});
+    return totalBlocksPerEndpoint - 1;
+  }
+
+  return totalBlocksPerEndpoint;
 }
 
 /**

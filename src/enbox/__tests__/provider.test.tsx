@@ -1054,9 +1054,9 @@ describe('EnboxAuthProvider restore flow', () => {
       const [options] = authMocks.create.mock.calls[0];
       expect(options).toEqual(expect.objectContaining({
         identitySyncModules: TEST_IDENTITY_SYNC_MODULES,
-        registration: expect.objectContaining({ persistTokens: true }),
         sync: 'live',
       }));
+      expect(options.registration).toBeUndefined();
     });
   });
 

@@ -45,6 +45,7 @@ import {
 } from './auth-effects';
 import { runEnboxPromise, runEnboxSync } from './effect/runtime';
 import { queryKeys } from './queries/query-keys';
+import { ensureRegistrationForDids } from './registration';
 
 const AUTH_FINALIZATION_TIMEOUT_MS = 10_000;
 const AUTH_SHUTDOWN_WAIT_TIMEOUT_MS = 3_000;
@@ -502,6 +503,19 @@ export const EnboxAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const session = await runEnboxPromise(
         restoreFromPhraseEffect(auth, recoveryPhrase, password, options),
       );
+
+      if (
+        options?.dwnEndpoints
+        && options.dwnEndpoints.length > 0
+        && session.agent.agentDid?.uri
+        && typeof session.agent.secrets?.get === 'function'
+      ) {
+        await ensureRegistrationForDids(
+          session.agent,
+          normalizeDwnEndpoints(options.dwnEndpoints),
+          [session.agent.agentDid.uri],
+        );
+      }
 
       await finishAuthentication(auth, session.agent, password, signal);
     });

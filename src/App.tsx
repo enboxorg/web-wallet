@@ -26,6 +26,7 @@ import { claimAndStoreInvite } from '@/enbox/blind-token-vault';
 import {
   computeInitialStorageBlocks,
   detectBlindTokenEndpoints,
+  registerAgentDidForOnboarding,
 } from '@/features/connect/starter-storage-handoff';
 import {
   canUsePasskeyUnlock,
@@ -249,8 +250,8 @@ function AuthGate() {
       }
       try {
         const recoveryPhrase = await connect(pin, dwnEndpoints);
+        const liveAgent = useAuthStore.getState().agent;
         if (inviteCode) {
-          const liveAgent = useAuthStore.getState().agent;
           if (!liveAgent) {
             throw new Error('Wallet was created, but applying your storage invite requires an unlocked agent.');
           }
@@ -259,10 +260,23 @@ function AuthGate() {
             mintUrl: DEFAULT_MINT_URL,
             inviteCode,
           });
-          setPendingInitialStorageBlocks(
-            computeInitialStorageBlocks(redeemed.addedCredits, Math.max(1, blindEndpoints.length)),
-          );
+          const totalBlocks = computeInitialStorageBlocks(redeemed.addedCredits, Math.max(1, blindEndpoints.length));
+          const identityBlocks = await registerAgentDidForOnboarding({
+            agent: liveAgent,
+            dwnEndpoints,
+            blindEndpointsCount: blindEndpoints.length,
+            totalBlocksPerEndpoint: totalBlocks,
+          });
+          setPendingInitialStorageBlocks(identityBlocks ?? 0);
         } else {
+          if (liveAgent) {
+            const blindEndpoints = await detectBlindTokenEndpoints(dwnEndpoints);
+            await registerAgentDidForOnboarding({
+              agent: liveAgent,
+              dwnEndpoints,
+              blindEndpointsCount: blindEndpoints.length,
+            });
+          }
           setPendingInitialStorageBlocks(0);
         }
         if (recoveryPhrase) {

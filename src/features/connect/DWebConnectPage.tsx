@@ -80,6 +80,7 @@ import {
   computeInitialStorageBlocks,
   detectBlindTokenEndpoints,
   probeOpenerStarterCredits,
+  registerAgentDidForOnboarding,
   type OpenerStarterAvailability,
 } from './starter-storage-handoff';
 
@@ -499,6 +500,12 @@ export default function DWebConnectPage() {
     }
 
     setStatusMessage('Setting up your profile...');
+    storageBlocksPerEndpoint = await registerAgentDidForOnboarding({
+      agent: liveAgent,
+      dwnEndpoints: defaultDwnEndpoints,
+      blindEndpointsCount: blindEndpoints.length,
+      totalBlocksPerEndpoint: storageBlocksPerEndpoint,
+    });
     const identity = storageBlocksPerEndpoint
       ? await autoCreateIdentity(liveAgent, defaultDwnEndpoints, { storageBlocksPerEndpoint })
       : await autoCreateIdentity(liveAgent, defaultDwnEndpoints);
