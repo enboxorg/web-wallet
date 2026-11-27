@@ -7,30 +7,50 @@ import { useAuthStore } from '@/stores/auth-store';
 import { getIdentitySyncTargets, reconcileIdentitySync } from '../identity-sync';
 import { queryKeys } from '../queries/query-keys';
 
+function getOwnerDids(identities: unknown[] | undefined): string[] {
+  return getIdentitySyncTargets(identities ?? [])
+    .filter((target) => target.delegateDid === undefined)
+    .map((target) => target.connectedDid);
+}
+
 export function useIdentitySyncReconciliation(identities: unknown[] | undefined): void {
   const agent = useAuthStore((state) => state.agent);
   const queryClient = useQueryClient();
   const runningRef = useRef(false);
   const rerunRef = useRef(false);
+  const externalRerunRef = useRef(false);
+  const unmountedRef = useRef(false);
+  const reconciledByAgentRef = useRef(new WeakMap<object, Set<string>>());
   const latestRef = useRef({ agent, identities });
   latestRef.current = { agent, identities };
 
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
+
   const identityKey = useMemo(() => {
-    const ownerDids = getIdentitySyncTargets(identities ?? [])
-      .filter((target) => target.delegateDid === undefined)
-      .map((target) => target.connectedDid)
-      .sort();
+    const ownerDids = getOwnerDids(identities).sort();
     return ownerDids.length === 0 ? '' : JSON.stringify(ownerDids);
   }, [identities]);
 
   useEffect(() => {
-    if (!agent || !identityKey) {
+    if (!agent) {
+      return;
+    }
+    if (!identityKey) {
+      // Clear reconciled DIDs when the last identity is deleted so re-importing
+      // the same DID later in this session reconciles cleanly.
+      reconciledByAgentRef.current.get(agent)?.clear();
       return;
     }
 
     async function run(): Promise<void> {
       if (runningRef.current) {
         rerunRef.current = true;
+        externalRerunRef.current = true;
         return;
       }
 
@@ -39,38 +59,111 @@ export function useIdentitySyncReconciliation(identities: unknown[] | undefined)
       try {
         do {
           rerunRef.current = false;
+          if (externalRerunRef.current) {
+            retriesRemaining = 1;
+            externalRerunRef.current = false;
+          }
           const latest = latestRef.current;
-          if (!latest.agent || !latest.identities?.length) {
+          const activeAgent = latest.agent;
+          if (
+            unmountedRef.current
+            || !activeAgent
+            || !latest.identities?.length
+            || useAuthStore.getState().agent !== activeAgent
+          ) {
             return;
           }
 
-          const result = await reconcileIdentitySync(
-            latest.agent,
-            latest.identities,
-          );
+          let reconciled = reconciledByAgentRef.current.get(activeAgent);
+          if (reconciled === undefined) {
+            reconciled = new Set<string>();
+            reconciledByAgentRef.current.set(activeAgent, reconciled);
+          }
 
-          if (result.changedDids.length > 0) {
-            queryClient.invalidateQueries({ queryKey: queryKeys.identities.all });
-            for (const did of result.changedDids) {
-              queryClient.invalidateQueries({
-                queryKey: queryKeys.identities.profile(did),
-              });
+          const currentOwnerDids = new Set<string>();
+          const unreconciledIdentities: unknown[] = [];
+          const attemptedOwnerDids: string[] = [];
+          const seenUnreconciled = new Set<string>();
+          for (const identity of latest.identities) {
+            const ownerDid = getOwnerDids([identity])[0];
+            if (ownerDid === undefined) {
+              continue;
+            }
+            currentOwnerDids.add(ownerDid);
+            if (!reconciled.has(ownerDid) && !seenUnreconciled.has(ownerDid)) {
+              seenUnreconciled.add(ownerDid);
+              unreconciledIdentities.push(identity);
+              attemptedOwnerDids.push(ownerDid);
             }
           }
-          if (result.failedDids.length > 0) {
-            if (retriesRemaining > 0) {
-              retriesRemaining -= 1;
-              rerunRef.current = true;
-            } else {
-              toast.error('Failed to set up one or more identities. Reload the wallet to retry.');
+          for (const did of reconciled) {
+            if (!currentOwnerDids.has(did)) {
+              reconciled.delete(did);
             }
+          }
+          if (unreconciledIdentities.length === 0) {
+            return;
+          }
+
+          try {
+            const result = await reconcileIdentitySync(
+              activeAgent,
+              unreconciledIdentities,
+            );
+            if (unmountedRef.current) {
+              return;
+            }
+            if (useAuthStore.getState().agent !== activeAgent) {
+              if (rerunRef.current) {
+                continue;
+              }
+              return;
+            }
+
+            const latestOwnerDids = new Set(getOwnerDids(latestRef.current.identities));
+            if (latestOwnerDids.size === 0) {
+              reconciled.clear();
+            } else {
+              const failedSet = new Set(result.failedDids);
+              for (const did of attemptedOwnerDids) {
+                if (!failedSet.has(did) && latestOwnerDids.has(did)) {
+                  reconciled.add(did);
+                }
+              }
+            }
+
+            if (result.changedDids.length > 0) {
+              queryClient.invalidateQueries({ queryKey: queryKeys.identities.all });
+              for (const did of result.changedDids) {
+                queryClient.invalidateQueries({
+                  queryKey: queryKeys.identities.profile(did),
+                });
+              }
+            }
+            if (result.failedDids.length > 0) {
+              if (retriesRemaining > 0) {
+                retriesRemaining -= 1;
+                rerunRef.current = true;
+              } else {
+                toast.error('Failed to set up one or more identities. Reload the wallet to retry.');
+              }
+            }
+          } catch (error) {
+            if (unmountedRef.current) {
+              return;
+            }
+            if (useAuthStore.getState().agent !== activeAgent) {
+              if (rerunRef.current) {
+                continue;
+              }
+              return;
+            }
+            console.error('Identity reconciliation failed:', error);
+            toast.error(
+              'Couldn’t finish setting up a new profile. Reload the wallet to retry.',
+            );
           }
         } while (rerunRef.current);
-      } catch (error) {
-        console.error('Identity reconciliation failed:', error);
-        toast.error(
-          'Couldn’t finish setting up a new profile. Reload the wallet to retry.',
-        );
       } finally {
         runningRef.current = false;
       }
