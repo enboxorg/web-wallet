@@ -2,9 +2,12 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 
 import {
   claimOpenerStarterCredits,
+  claimRemoteStarterCredits,
   computeInitialStorageBlocks,
   detectBlindTokenEndpoints,
+  parseStarterHandoffToken,
   probeOpenerStarterCredits,
+  probeRemoteStarterCredits,
   registerAgentDidForOnboarding,
 } from '../starter-storage-handoff';
 import { ensureRegistrationForDids } from '@/enbox/registration';
@@ -236,5 +239,70 @@ describe('starter-storage-handoff', () => {
     );
     expect(refreshIdentityRouting).toHaveBeenCalledWith('did:dht:agent456');
     expect(legacyResult).toBeUndefined();
+  });
+
+  it('parses, probes, and claims remote starter storage credit handoff tokens safely', async () => {
+    expect(parseStarterHandoffToken('abcdefghijklmnop')).toEqual({
+      handoffId: 'abcdefghijklmnop',
+      apiBase: 'https://api.briand.app',
+    });
+
+    const localEncoded = 'aHR0cDovLzEyNy4wLjAuMTo4Nzg3'; // http://127.0.0.1:8787
+    expect(parseStarterHandoffToken(`abcdefghijklmnop.${localEncoded}`)).toEqual({
+      handoffId: 'abcdefghijklmnop',
+      apiBase: 'http://127.0.0.1:8787',
+    });
+
+    const evilEncoded = 'aHR0cHM6Ly9ldmlsLmV4YW1wbGU'; // https://evil.example
+    expect(parseStarterHandoffToken(`abcdefghijklmnop.${evilEncoded}`)).toBeNull();
+    expect(parseStarterHandoffToken('bad')).toBeNull();
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === 'https://api.briand.app/api/onboarding/storage-handoff/abcdefghijklmnop' && (!init?.method || init.method === 'GET')) {
+        return new Response(
+          JSON.stringify({
+            available: true,
+            claimed: false,
+            credits: 4,
+            blocksPerEndpoint: 2,
+            storageMbPerNode: 100,
+            expiresAt: '2026-12-01T00:00:00.000Z',
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === 'https://api.briand.app/api/onboarding/storage-handoff/abcdefghijklmnop/claim' && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            mintUrl: 'https://mint.enbox.id',
+            blocksPerEndpoint: 2,
+            tokens: [
+              { kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' },
+              { kid: 'gateway:bad', msg: 'm2', sig: 's2' },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    const probed = await probeRemoteStarterCredits('abcdefghijklmnop', fetchMock as unknown as typeof fetch);
+    expect(probed).toEqual({
+      handoffId: 'abcdefghijklmnop',
+      apiBase: 'https://api.briand.app',
+      credits: 4,
+      blocksPerEndpoint: 2,
+      storageMbPerNode: 100,
+      expiresAt: '2026-12-01T00:00:00.000Z',
+    });
+
+    const claimed = await claimRemoteStarterCredits('abcdefghijklmnop', fetchMock as unknown as typeof fetch);
+    expect(claimed).toEqual({
+      mintUrl: 'https://mint.enbox.id',
+      blocksPerEndpoint: 2,
+      tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
+    });
   });
 });

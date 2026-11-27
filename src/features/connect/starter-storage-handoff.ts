@@ -18,6 +18,69 @@ export interface OpenerStarterClaimResult {
   blocksPerEndpoint: number;
 }
 
+export interface RemoteStarterAvailability {
+  handoffId: string;
+  apiBase: string;
+  credits: number;
+  blocksPerEndpoint: number;
+  storageMbPerNode: number;
+  expiresAt: string;
+}
+
+const DEFAULT_STARTER_HANDOFF_API_BASE = 'https://api.briand.app';
+const ALLOWED_STARTER_HANDOFF_ORIGINS = new Set([
+  'https://api.briand.app',
+  'https://briand-api.fly.dev',
+]);
+const HANDOFF_ID_PATTERN = /^[A-Za-z0-9_-]{12,64}$/;
+
+function decodeBase64Url(input: string): string | null {
+  try {
+    const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+    const binary = atob(normalized + pad);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedStarterHandoffApiOrigin(origin: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.origin !== origin) return false;
+  if (ALLOWED_STARTER_HANDOFF_ORIGINS.has(origin)) return true;
+  const localHost = typeof window === 'undefined'
+    || ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+  if (localHost && parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) {
+    return true;
+  }
+  return false;
+}
+
+export function parseStarterHandoffToken(
+  token: string,
+): { handoffId: string; apiBase: string } | null {
+  const trimmed = token.trim();
+  if (!trimmed) return null;
+  const parts = trimmed.split('.');
+  if (parts.length > 2) return null;
+  const [handoffId, encodedOrigin] = parts;
+  if (!handoffId || !HANDOFF_ID_PATTERN.test(handoffId)) return null;
+  if (!encodedOrigin) {
+    return { handoffId, apiBase: DEFAULT_STARTER_HANDOFF_API_BASE };
+  }
+  const decoded = decodeBase64Url(encodedOrigin);
+  if (!decoded || !isAllowedStarterHandoffApiOrigin(decoded)) return null;
+  return { handoffId, apiBase: decoded };
+}
+
 const STARTER_MAX_BLOCKS_PER_ENDPOINT = 10;
 
 export function computeInitialStorageBlocks(totalCredits: number, blindEndpointsCount: number): number {
@@ -259,4 +322,80 @@ export function claimOpenerStarterCredits(
       reject(err instanceof Error ? err : new Error('Failed to request starter storage credits.'));
     }
   });
+}
+
+export async function probeRemoteStarterCredits(
+  token: string,
+  fetchFn: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<RemoteStarterAvailability | null> {
+  const parsed = parseStarterHandoffToken(token);
+  if (!parsed || signal?.aborted) return null;
+  try {
+    const response = await fetchFn(
+      `${parsed.apiBase}/api/onboarding/storage-handoff/${encodeURIComponent(parsed.handoffId)}`,
+      { signal },
+    );
+    if (!response.ok) return null;
+    const data = await response.json() as Record<string, unknown> | null;
+    if (!data || data.available !== true || data.claimed === true) return null;
+    const credits = Number(data.credits);
+    const blocksPerEndpoint = Number(data.blocksPerEndpoint);
+    const storageMbPerNode = Number(data.storageMbPerNode);
+    const expiresAt = typeof data.expiresAt === 'string' ? data.expiresAt : '';
+    if (!Number.isFinite(credits) || credits <= 0) return null;
+    return {
+      handoffId: parsed.handoffId,
+      apiBase: parsed.apiBase,
+      credits,
+      blocksPerEndpoint: Number.isFinite(blocksPerEndpoint) && blocksPerEndpoint > 0 ? blocksPerEndpoint : 1,
+      storageMbPerNode: Number.isFinite(storageMbPerNode) && storageMbPerNode > 0 ? storageMbPerNode : 50,
+      expiresAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function claimRemoteStarterCredits(
+  token: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<OpenerStarterClaimResult> {
+  const parsed = parseStarterHandoffToken(token);
+  if (!parsed) {
+    throw new Error('Starter storage credit link is invalid.');
+  }
+  const response = await fetchFn(
+    `${parsed.apiBase}/api/onboarding/storage-handoff/${encodeURIComponent(parsed.handoffId)}/claim`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    },
+  );
+  if (!response.ok) {
+    throw new Error('Starter storage credits expired or are no longer available. Enter your invite code instead.');
+  }
+  const data = await response.json() as Record<string, unknown> | null;
+  const mintUrl = typeof data?.mintUrl === 'string' ? data.mintUrl : '';
+  const rawTokens = Array.isArray(data?.tokens) ? data.tokens : [];
+  const blocksPerEndpoint = Number(data?.blocksPerEndpoint);
+
+  const validTokens: BlindToken[] = [];
+  for (const item of rawTokens) {
+    if (!item || typeof item !== 'object') continue;
+    const t = item as Partial<BlindToken>;
+    const keyInfo = typeof t.kid === 'string' ? parseKeyId(t.kid) : null;
+    if (keyInfo?.aud === 'mint' && typeof t.msg === 'string' && typeof t.sig === 'string') {
+      validTokens.push({ kid: t.kid!, msg: t.msg, sig: t.sig });
+    }
+  }
+  if (validTokens.length === 0) {
+    throw new Error('No valid starter storage credits were received from the app.');
+  }
+  return {
+    mintUrl,
+    tokens: validTokens,
+    blocksPerEndpoint: Number.isFinite(blocksPerEndpoint) && blocksPerEndpoint > 0 ? blocksPerEndpoint : 1,
+  };
 }
