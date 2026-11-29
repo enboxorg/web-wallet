@@ -587,4 +587,52 @@ describe('identity mutations', () => {
 
     expect(mocks.profileRepo.profile.avatar.set).not.toHaveBeenCalled();
   });
+
+  it('persists a trimmed persona rename via setMetadataName and skips redundant writes when unchanged or blank', async () => {
+    const did = 'did:dht:existing';
+    const agent = createAgent(did);
+    agent.identity.get.mockResolvedValueOnce({ metadata: { name: 'Personal' } } as never);
+
+    await updateIdentityProfile(agent, {
+      did,
+      persona     : '  Work  ',
+      displayName : 'Alice',
+    });
+
+    expect(agent.identity.setMetadataName).toHaveBeenCalledTimes(1);
+    expect(agent.identity.setMetadataName).toHaveBeenCalledWith({
+      didUri : did,
+      name   : 'Work',
+    });
+
+    // Retry safety: if live metadata already matches the trimmed persona, skip setMetadataName.
+    agent.identity.setMetadataName.mockClear();
+    agent.identity.get.mockResolvedValueOnce({ metadata: { name: 'Work' } } as never);
+    await updateIdentityProfile(agent, {
+      did,
+      persona     : 'Work',
+      displayName : 'Alice',
+    });
+    expect(agent.identity.setMetadataName).not.toHaveBeenCalled();
+
+    // Blank or omitted persona must not invoke setMetadataName.
+    await updateIdentityProfile(agent, {
+      did,
+      persona     : '   ',
+      displayName : 'Alice',
+    });
+    expect(agent.identity.setMetadataName).not.toHaveBeenCalled();
+
+    // If identity.get fails transiently, still attempt setMetadataName.
+    agent.identity.get.mockRejectedValueOnce(new Error('lookup unavailable'));
+    await updateIdentityProfile(agent, {
+      did,
+      persona     : 'Gaming',
+      displayName : 'Alice',
+    });
+    expect(agent.identity.setMetadataName).toHaveBeenCalledWith({
+      didUri : did,
+      name   : 'Gaming',
+    });
+  });
 });
