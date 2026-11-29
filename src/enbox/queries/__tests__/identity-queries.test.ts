@@ -236,6 +236,23 @@ describe('fetchPermissions', () => {
     expect(permissions).toEqual([grant]);
   });
 
+  it('forwards activeOnly to agent.permissions.fetchGrants when requested', async () => {
+    const grant = { id: 'grant-active-1' };
+    const fetchGrants = vi.fn(async () => [{ grant, message: {} }]);
+
+    const permissions = await fetchPermissions({
+      permissions: { fetchGrants },
+    } as never, 'did:dht:alice', { activeOnly: true });
+
+    expect(fetchGrants).toHaveBeenCalledWith({
+      author       : 'did:dht:alice',
+      target       : 'did:dht:alice',
+      checkRevoked : true,
+      activeOnly   : true,
+    });
+    expect(permissions).toEqual([grant]);
+  });
+
   it('fetches isolated grant history without filtering revocations', async () => {
     const grant = { id: 'revoked-grant-1' };
     const fetchGrants = vi.fn(async () => [{ grant, message: {} }]);
