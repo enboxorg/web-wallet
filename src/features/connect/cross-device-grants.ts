@@ -8,6 +8,7 @@ import {
 } from '@enbox/agent';
 import type { ConnectPermissionRequest, ConnectRequest } from '@enbox/connect';
 
+import { mergePermissionRequestsByModule } from '@/components/connect/connect-scope-display';
 import { fetchModules } from '@/enbox/queries/identity-queries';
 import { queryKeys } from '@/enbox/queries/query-keys';
 import type { EnboxAgent } from '@/enbox/types';
@@ -122,6 +123,7 @@ export function planOriginGrantInheritance(params: {
   verifiedOrigin: string | undefined;
   activePermissions: readonly DwnPermissionGrant[] | undefined;
   requestedPermissions: readonly ConnectPermissionRequest[];
+  installedModuleUris?: ReadonlySet<string>;
   allowLocalHttp?: boolean;
   now?: Date;
 }): OriginGrantInheritancePlan {
@@ -158,6 +160,9 @@ export function planOriginGrantInheritance(params: {
   const dedupedByKey = new Map<string, ConnectGrantScopeShape>();
   for (const sessionGroup of matchingSessions) {
     for (const scope of activeGrantsForGroup(sessionGroup.grants, nowMs)) {
+      if (params.installedModuleUris !== undefined && (!scope.module || !params.installedModuleUris.has(scope.module))) {
+        continue;
+      }
       if (requestedScopes.some((requested) => scopeCovers(requested, scope))) continue;
       const key = scopeKey(scope);
       if (!dedupedByKey.has(key)) {
@@ -230,6 +235,7 @@ export function planOriginGrantFanOut(params: {
       && normalizeVerifiedOrigin(group.session.origin, originOptions) === normalizedOrigin,
     );
 
+  const mergedRequestedPermissions = mergePermissionRequestsByModule([...params.requestedPermissions]);
   const targets: CrossDeviceFanOutTarget[] = [];
   const moduleUriSet = new Set<string>();
 
@@ -239,10 +245,19 @@ export function planOriginGrantFanOut(params: {
     const heldScopes = activeGrantsForGroup(sibling.grants, nowMs);
     const missingPermissionRequests: ConnectPermissionRequest[] = [];
 
-    for (const req of params.requestedPermissions) {
-      const missingScopes = req.permissionScopes.filter((scope) =>
-        isSupportedConnectGrantScope(scope)
-        && !heldScopes.some((held) => scopeCovers(held, scope)),
+    for (const req of mergedRequestedPermissions) {
+      const missingByKey = new Map<string, ConnectGrantScopeShape>();
+      for (const scope of req.permissionScopes) {
+        if (!isSupportedConnectGrantScope(scope)) continue;
+        if (heldScopes.some((held) => scopeCovers(held, scope))) continue;
+        const key = scopeKey(scope);
+        if (!missingByKey.has(key)) {
+          missingByKey.set(key, scope);
+        }
+      }
+      const missingCandidates = [...missingByKey.values()];
+      const missingScopes = missingCandidates.filter((scope) =>
+        !missingCandidates.some((other) => other !== scope && scopeCovers(other, scope)),
       );
       if (missingScopes.length > 0) {
         missingPermissionRequests.push({

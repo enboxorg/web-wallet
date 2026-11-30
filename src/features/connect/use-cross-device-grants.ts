@@ -4,6 +4,7 @@ import type { ConnectPermissionRequest, ConnectRequest } from '@enbox/connect';
 
 import type { CrossDeviceSyncOptionsProps } from '@/components/connect/CrossDeviceSyncOption';
 import type { OwnerPermissionsResult } from '@/enbox/hooks/use-all-permissions';
+import { useModules } from '@/enbox/hooks/use-modules';
 import { usePermissions } from '@/enbox/hooks/use-permissions';
 import type { EnboxAgent } from '@/enbox/types';
 import type { ConnectRefreshDetection, RefreshAccessSplit } from './connect-refresh';
@@ -87,6 +88,21 @@ export function useCrossDeviceGrants({
     { activeOnly: true },
   );
 
+  const shouldQueryInstalledModules = request !== undefined
+    && !isRefresh
+    && !authenticationOnly
+    && !needsOnboarding
+    && Boolean(verifiedOrigin)
+    && Boolean(approvalDid);
+  const {
+    data: installedModules,
+    isLoading: installedModulesLoading,
+  } = useModules(shouldQueryInstalledModules ? approvalDid : '');
+  const installedModuleUris = useMemo(
+    () => (installedModules ? new Set(installedModules.map((module) => module.uri)) : undefined),
+    [installedModules],
+  );
+
   // On refresh, `useAllPermissions` already loaded non-revoked grants for every
   // owner DID, so derive active permissions for `approvalDid` without issuing a
   // duplicate DWN query.
@@ -113,11 +129,13 @@ export function useCrossDeviceGrants({
       verifiedOrigin,
       activePermissions,
       requestedPermissions,
+      installedModuleUris,
     });
   }, [
     activePermissions,
     approvalDid,
     authenticationOnly,
+    installedModuleUris,
     isRefresh,
     needsOnboarding,
     requestedPermissions,
@@ -158,6 +176,7 @@ export function useCrossDeviceGrants({
   const checkPending = !needsOnboarding && (
     originCheckPending
     || (canVerifyOrigin && !isRefresh && !authenticationOnly && fetchActivePermissions && Boolean(approvalDid) && queriedPermissionsLoading)
+    || (shouldQueryInstalledModules && installedModulesLoading)
   );
 
   const originDisplay = !authenticationOnly && !needsOnboarding && approvalDid && verifiedOrigin

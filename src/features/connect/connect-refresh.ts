@@ -162,6 +162,9 @@ export function detectConnectRefresh(
   for (const bundle of latest.session.bundles) {
     const bundleScopes: ConnectGrantScopeShape[] = [];
     for (const grant of bundle.grants) {
+      if (bundle !== latestBundle && timestamp(grant.dateExpires) <= nowMs) {
+        continue;
+      }
       const scope = grant.scope as ConnectGrantScopeShape;
       if (newerBundleScopes.some((newer) => scopeCovers(newer, scope))) {
         continue;

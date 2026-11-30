@@ -35,6 +35,8 @@ const mocks = vi.hoisted(() => {
     permissions: [] as any[],
     permissionsByDid: undefined as Record<string, any[]> | undefined,
     permissionsLoading: false,
+    installedModules: undefined as Array<{ uri: string }> | undefined,
+    installedModulesLoading: false,
     allPermissions: [] as any[],
     allPermissionsPending: false,
     allPermissionsError: false,
@@ -93,6 +95,14 @@ vi.mock('@/enbox/hooks/use-permissions', () => ({
   usePermissions: (did: string) => ({
     data      : did ? (mocks.permissionsByDid?.[did] ?? mocks.permissions) : [],
     isLoading : did ? mocks.permissionsLoading : false,
+    isError   : false,
+  }),
+}));
+
+vi.mock('@/enbox/hooks/use-modules', () => ({
+  useModules: (did: string) => ({
+    data      : did ? mocks.installedModules : undefined,
+    isLoading : did ? mocks.installedModulesLoading : false,
     isError   : false,
   }),
 }));
@@ -226,6 +236,8 @@ describe('DWebConnectPage', () => {
     mocks.permissions = [];
     mocks.permissionsByDid = undefined;
     mocks.permissionsLoading = false;
+    mocks.installedModules = undefined;
+    mocks.installedModulesLoading = false;
     mocks.allPermissions = [];
     mocks.allPermissionsPending = false;
     mocks.allPermissionsError = false;

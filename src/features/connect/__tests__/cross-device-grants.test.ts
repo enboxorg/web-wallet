@@ -539,4 +539,67 @@ describe('cross-device-grants', () => {
       releaseStalled?.();
     }
   });
+
+  it('filters planOriginGrantInheritance by installedModuleUris when provided', () => {
+    const requested = [makePermissionRequest(BRIAND_URI, ['Read'])];
+    const activePermissions: DwnPermissionGrant[] = [
+      makeGrant({ id: 'g-places', grantee: 'did:jwk:dev-a', module: PLACES_URI, method: 'Read' }),
+      makeGrant({ id: 'g-notes', grantee: 'did:jwk:dev-a', module: NOTES_URI, method: 'Read' }),
+    ];
+
+    const filtered = planOriginGrantInheritance({
+      verifiedOrigin       : 'https://briand.app',
+      activePermissions,
+      requestedPermissions : requested,
+      installedModuleUris  : new Set([PLACES_URI]),
+      now                  : new Date('2026-11-30T00:00:00.000Z'),
+    });
+    expect(filtered.modules.map((module) => module.moduleUri)).toEqual([PLACES_URI]);
+
+    const noneInstalled = planOriginGrantInheritance({
+      verifiedOrigin       : 'https://briand.app',
+      activePermissions,
+      requestedPermissions : requested,
+      installedModuleUris  : new Set(),
+      now                  : new Date('2026-11-30T00:00:00.000Z'),
+    });
+    expect(noneInstalled.modules).toEqual([]);
+  });
+
+  it('merges duplicate module requests, deduplicates scopes, and collapses covered narrow scopes in planOriginGrantFanOut', () => {
+    const requested: ConnectPermissionRequest[] = [
+      {
+        moduleDefinition : makeDefinition(PLACES_URI),
+        permissionScopes : [
+          { interface: 'Records', method: 'Read', module: PLACES_URI, modulePath: 'item' },
+          { interface: 'Records', method: 'Write', module: PLACES_URI },
+        ],
+      },
+      {
+        moduleDefinition : makeDefinition(PLACES_URI),
+        permissionScopes : [
+          { interface: 'Records', method: 'Read', module: PLACES_URI },
+          { interface: 'Records', method: 'Write', module: PLACES_URI },
+        ],
+      },
+    ];
+    const activePermissions: DwnPermissionGrant[] = [
+      makeGrant({ id: 'gd1', grantee: 'did:jwk:dev-d', module: BRIAND_URI, method: 'Read' }),
+    ];
+
+    const plan = planOriginGrantFanOut({
+      verifiedOrigin       : 'https://briand.app',
+      activePermissions,
+      requestedPermissions : requested,
+      now                  : new Date('2026-11-30T00:00:00.000Z'),
+    });
+
+    expect(plan.targets).toHaveLength(1);
+    expect(plan.targets[0].permissionRequests).toHaveLength(1);
+    expect(plan.targets[0].permissionRequests[0].moduleDefinition.module).toBe(PLACES_URI);
+    expect(plan.targets[0].permissionRequests[0].permissionScopes).toEqual([
+      { interface: 'Records', method: 'Write', module: PLACES_URI },
+      { interface: 'Records', method: 'Read', module: PLACES_URI },
+    ]);
+  });
 });

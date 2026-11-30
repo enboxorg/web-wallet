@@ -83,6 +83,8 @@ const mocks = vi.hoisted(() => ({
   allPermissionsError: false,
   permissions: [] as any[],
   permissionsLoading: false,
+  installedModules: undefined as Array<{ uri: string }> | undefined,
+  installedModulesLoading: false,
   identitiesPending: false,
   identitiesError: false,
   identities: [
@@ -147,6 +149,14 @@ vi.mock('@/enbox/hooks/use-permissions', () => ({
   usePermissions: (did: string) => ({
     data      : did ? mocks.permissions : [],
     isLoading : did ? mocks.permissionsLoading : false,
+    isError   : false,
+  }),
+}));
+
+vi.mock('@/enbox/hooks/use-modules', () => ({
+  useModules: (did: string) => ({
+    data      : did ? mocks.installedModules : undefined,
+    isLoading : did ? mocks.installedModulesLoading : false,
     isError   : false,
   }),
 }));
@@ -282,6 +292,8 @@ describe('AppConnectPage', () => {
     mocks.allPermissionsError = false;
     mocks.permissions = [];
     mocks.permissionsLoading = false;
+    mocks.installedModules = undefined;
+    mocks.installedModulesLoading = false;
     mocks.identitiesPending = false;
     mocks.identitiesError = false;
     mocks.identities = [{
