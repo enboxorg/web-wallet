@@ -997,4 +997,105 @@ describe('DWebConnectPage', () => {
     releaseApproval('sealed-response-jwe');
     expect(await screen.findByText('Connected!')).toBeInTheDocument();
   });
+
+  it('offers opt-out cross-device inheritance for previously approved collections and passes afterPrimaryApproval when kept checked', async () => {
+    const extraGrant = {
+      ...existingSessionGrant('did:dht:alice', 'did:jwk:dev-a'),
+      id    : 'grant-notes',
+      scope : {
+        interface : 'Records',
+        method    : 'Read',
+        module    : 'https://example.com/modules/notes',
+      },
+    };
+    mocks.permissions = [extraGrant];
+
+    render(<DWebConnectPage />);
+
+    const checkbox = await screen.findByRole('checkbox', {
+      name: /Also carry over 1 previously approved collection for app\.example/i,
+    });
+    expect(checkbox).toBeChecked();
+    expect(screen.getByText(/Notes\./i)).toBeInTheDocument();
+
+    const approve = await screen.findByRole('button', { name: 'Approve' });
+    await waitFor(() => expect(approve).toBeEnabled());
+    fireEvent.click(approve);
+
+    await waitFor(() => expect(mocks.approvePopupConnectRequest).toHaveBeenCalledOnce());
+    const options = mocks.approvePopupConnectRequest.mock.calls[0][6];
+    expect(typeof options?.afterPrimaryApproval).toBe('function');
+  });
+
+  it('omits cross-device inheritance when the owner unchecks the option before approving', async () => {
+    const baseGrant = existingSessionGrant('did:dht:alice', 'did:jwk:dev-a');
+    const extraGrant = {
+      ...baseGrant,
+      id    : 'grant-notes',
+      scope : {
+        interface : 'Records',
+        method    : 'Read',
+        module    : 'https://example.com/modules/notes',
+      },
+    };
+    // dev-a already holds the requested tasks scope, so fan-out does not apply —
+    // only the inheritance checkbox controls afterPrimaryApproval.
+    mocks.permissions = [baseGrant, extraGrant];
+
+    render(<DWebConnectPage />);
+
+    const checkbox = await screen.findByRole('checkbox', {
+      name: /Also carry over 1 previously approved collection for app\.example/i,
+    });
+    fireEvent.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+
+    const approve = await screen.findByRole('button', { name: 'Approve' });
+    await waitFor(() => expect(approve).toBeEnabled());
+    fireEvent.click(approve);
+
+    await waitFor(() => expect(mocks.approvePopupConnectRequest).toHaveBeenCalledOnce());
+    const options = mocks.approvePopupConnectRequest.mock.calls[0][6];
+    expect(options?.afterPrimaryApproval).toBeUndefined();
+  });
+
+  it('offers opt-out fan-out on refresh when another active verified-origin sibling exists', async () => {
+    mocks.transport.awaitRequest.mockResolvedValue({
+      ...connectRequest(),
+      requestType : 'refresh',
+      delegateDid : 'did:jwk:requesting-device',
+    });
+    mocks.allPermissions = [{
+      ownerDid        : 'did:dht:alice',
+      permissions     : [
+        // Requesting device does not yet hold Tasks, whereas sibling does not hold Tasks either
+        {
+          ...existingSessionGrant('did:dht:alice', 'did:jwk:requesting-device'),
+          id    : 'grant-base',
+          scope : { interface: 'Records', method: 'Read', module: 'https://example.com/modules/profile' },
+        },
+        {
+          ...existingSessionGrant('did:dht:alice', 'did:jwk:sibling-device'),
+          id    : 'grant-sibling',
+          scope : { interface: 'Records', method: 'Read', module: 'https://example.com/modules/profile' },
+        },
+      ],
+      revokedGrantIds : [],
+    }];
+    mocks.permissions = mocks.allPermissions[0].permissions;
+
+    render(<DWebConnectPage />);
+
+    const fanOutCheckbox = await screen.findByRole('checkbox', {
+      name: /Also approve on your 1 other active app\.example device/i,
+    });
+    expect(fanOutCheckbox).toBeChecked();
+
+    const allow = await screen.findByRole('button', { name: 'Allow access' });
+    await waitFor(() => expect(allow).toBeEnabled());
+    fireEvent.click(allow);
+
+    await waitFor(() => expect(mocks.approvePopupConnectRequest).toHaveBeenCalledOnce());
+    expect(typeof mocks.approvePopupConnectRequest.mock.calls[0][6]?.afterPrimaryApproval).toBe('function');
+  });
 });
