@@ -95,9 +95,6 @@ function rollbackLocalIdentityEffect(did: string, cause: unknown) {
 function pushIdentityChangesBestEffortEffect(did: string, timeoutMs = 4_000) {
   return Effect.gen(function* () {
     const agent = yield* CurrentAgent;
-    if (typeof agent.sync?.sync !== 'function') {
-      return;
-    }
     yield* Effect.tryPromise({
       try: () => withPromiseTimeout(
         () => agent.sync.sync('push', { did }),
@@ -465,9 +462,7 @@ export function updateIdentityProfileEffect(params: UpdateIdentityProfileParams)
         }
       }
 
-      if (typeof agent.sync?.sync === 'function') {
-        void agent.sync.sync('push', { did: params.did }).catch(() => {});
-      }
+      void agent.sync.sync('push', { did: params.did }).catch(() => {});
 
       yield* publishWalletEvent({
         _tag     : 'identity.profile.updated',

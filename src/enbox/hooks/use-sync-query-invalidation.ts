@@ -388,7 +388,7 @@ export function useSyncQueryInvalidation(
       void includeAgentDwnWakes(agentDid);
     }
 
-    if (typeof window !== 'undefined' && typeof currentAgent.sync?.sync === 'function') {
+    if (typeof window !== 'undefined') {
       let lastResumePullAt = 0;
       const pullOnResume = (): void => {
         if (cancelled) {
