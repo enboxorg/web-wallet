@@ -543,6 +543,33 @@ describe('connect-kernel', () => {
       expect(mocks.executeConnectApproval).not.toHaveBeenCalled();
     });
 
+    it('still seals and posts the primary redirect approval if afterPrimaryApproval throws', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await expect(
+          approveRedirectConnectRequest(
+            'did:dht:alice',
+            redirectRequest(),
+            3_600,
+            { id: 'agent-1' } as any,
+            [],
+            {
+              verifiedRedirectOrigin : 'https://app.example',
+              afterPrimaryApproval   : async () => {
+                throw new Error('Unexpected cross-device crash');
+              },
+            },
+          ),
+        ).resolves.toBeDefined();
+
+        expect(mocks.sealApprovedResponse).toHaveBeenCalledOnce();
+        expect(mocks.postRelayResponse).toHaveBeenCalledOnce();
+        expect(warnSpy).toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
     it('navigates with window.location.replace for trusted return URLs and rejects unsafe schemes or queries', () => {
       const replace = vi.fn();
       const originalLocation = window.location;
@@ -1003,6 +1030,31 @@ describe('connect-kernel', () => {
         verifiedRequesterOrigin: 'https://app.example',
         onProgress,
       }));
+    });
+
+    it('still seals and returns the primary popup approval if afterPrimaryApproval throws', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await expect(
+          approvePopupConnectRequest(
+            'did:dht:alice',
+            connectRequest({ reply: { mode: 'post_message' } }),
+            'https://app.example',
+            3_600,
+            { id: 'agent-1' } as any,
+            [],
+            {
+              afterPrimaryApproval: async () => {
+                throw new Error('Unexpected cross-device crash');
+              },
+            },
+          ),
+        ).resolves.toBe('sealed-response-jwe');
+        expect(mocks.sealApprovedResponse).toHaveBeenCalledOnce();
+        expect(warnSpy).toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
   });
 

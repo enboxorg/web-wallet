@@ -78,7 +78,11 @@ async function approveAndSeal({ handshakeKey, responseSecret, afterPrimaryApprov
   }
   const approval = await executeConnectApproval(params);
   if (afterPrimaryApproval !== undefined) {
-    await afterPrimaryApproval({ delegateDid: approval.delegateDid });
+    try {
+      await afterPrimaryApproval({ delegateDid: approval.delegateDid });
+    } catch (error) {
+      console.warn('Post-approval cross-device hook failed (primary approval still succeeded):', error);
+    }
   }
   return ConnectProvider.sealApprovedResponse({
     request, providerDid, approval, signer: approval.responseSigner, handshakeKey, responseSecret,

@@ -59,7 +59,6 @@ import {
   denyConnectRequest,
   fetchConnectRequest,
   getRelayCallbackUrl,
-  isTrustedDappOrigin,
   navigateToRedirectReturn,
   startRelayVerificationHandshake,
   verifyRedirectAppOrigin,
@@ -83,6 +82,7 @@ import { usePermissions } from '@/enbox/hooks/use-permissions';
 import { runEnboxPromise } from '@/enbox/effect/runtime';
 import { publishWalletEvent } from '@/enbox/effect/wallet-events';
 import { cn, truncateDid } from '@/lib/utils';
+import { getScopeLabel } from '@/lib/module-names';
 import { sanitizeDisplayText } from '@/lib/display-text';
 import { autoCreateIdentity } from '@/lib/auto-identity';
 import {
@@ -180,6 +180,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   const [handshakeError, setHandshakeError] = useState<string | null>(null);
   const [handshakeRetryKey, setHandshakeRetryKey] = useState(0);
   const [redirectOriginVerified, setRedirectOriginVerified] = useState(false);
+  const [redirectOriginCheckPending, setRedirectOriginCheckPending] = useState(false);
   const [redirectReturnUrl, setRedirectReturnUrl] = useState<string>();
   const [relayConfirmed, setRelayConfirmed] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
@@ -283,29 +284,31 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     : nonRefreshApprovalDid;
 
   const verifiedOrigin = useMemo(() => {
-    if (
-      isRedirectReply
-      && redirectOriginVerified
-      && redirectTargetOrigin
-      && isTrustedDappOrigin(redirectTargetOrigin)
-    ) {
-      return redirectTargetOrigin;
+    if (!isRedirectReply || !redirectOriginVerified || !redirectTargetOrigin) {
+      return undefined;
     }
-    if (
-      isRefresh
-      && refreshDetection.matchState === 'matched'
-      && isVerifiedOriginSession(refreshDetection.matchedSession?.session)
-    ) {
-      return normalizeVerifiedOrigin(refreshDetection.matchedSession?.session.origin);
+    const normalizedRedirectOrigin = normalizeVerifiedOrigin(redirectTargetOrigin);
+    if (!normalizedRedirectOrigin) return undefined;
+    if (isRefresh && refreshDetection.matchState === 'matched') {
+      const matchedSession = refreshDetection.matchedSession?.session;
+      if (
+        isVerifiedOriginSession(matchedSession)
+        && normalizeVerifiedOrigin(matchedSession?.origin) !== normalizedRedirectOrigin
+      ) {
+        return undefined;
+      }
     }
-    return undefined;
+    return normalizedRedirectOrigin;
   }, [isRedirectReply, isRefresh, redirectOriginVerified, redirectTargetOrigin, refreshDetection]);
   const verifiedOriginDisplay = verifiedOrigin
     ? verifiedOrigin.replace(/^https:\/\//i, '')
     : undefined;
 
-  const { data: selectedPermissions } = usePermissions(
-    connectionRequest === undefined || authenticationOnly || !verifiedOrigin ? '' : approvalDid,
+  const {
+    data: selectedPermissions,
+    isLoading: selectedPermissionsLoading,
+  } = usePermissions(
+    connectionRequest === undefined || authenticationOnly || !isRedirectReply ? '' : approvalDid,
     { activeOnly: true },
   );
 
@@ -338,13 +341,27 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     verifiedOrigin,
   ]);
 
+  const inheritedModuleItems = useMemo(
+    () => (inheritancePlan?.modules ?? []).map((item) => ({
+      moduleUri        : item.moduleUri,
+      actions          : [...new Set(item.scopes.map((scope) => getScopeLabel(scope)))],
+      extendsRequested : item.extendsRequested,
+    })),
+    [inheritancePlan],
+  );
+
   const fanOutPlan = useMemo(() => {
+    const fanOutRequests = isRefresh
+      ? (refreshSplit?.added ?? EMPTY_PERMISSION_REQUESTS)
+      : permissionRequests;
     if (
       authenticationOnly
       || needsOnboarding
+      || !isRedirectReply
+      || !redirectOriginVerified
       || !verifiedOrigin
       || !approvalDid
-      || !permissionRequests.length
+      || !fanOutRequests.length
     ) {
       return undefined;
     }
@@ -352,15 +369,18 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       verifiedOrigin,
       activePermissions    : selectedPermissions,
       excludeDelegateDid   : isRefresh ? connectionRequest?.delegateDid : undefined,
-      requestedPermissions : permissionRequests,
+      requestedPermissions : fanOutRequests,
     });
   }, [
     approvalDid,
     authenticationOnly,
     connectionRequest?.delegateDid,
+    isRedirectReply,
     isRefresh,
     needsOnboarding,
     permissionRequests,
+    redirectOriginVerified,
+    refreshSplit,
     selectedPermissions,
     verifiedOrigin,
   ]);
@@ -392,6 +412,9 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     moduleSetupStatuses,
     overrideAcknowledged ? new Set(overridableModules) : new Set(),
   );
+  const crossDeviceCheckPending = isRedirectReply
+    && !needsOnboarding
+    && (redirectOriginCheckPending || (!authenticationOnly && Boolean(approvalDid) && selectedPermissionsLoading));
 
   // Auto-select first identity
   useEffect(() => {
@@ -470,9 +493,13 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   // (not `phase`) so StrictMode remounts and inline-onboarding retries reuse the
   // same primed promise without flickering or re-fetching.
   useEffect(() => {
-    if (!isRedirectReply || !connectionRequest || redirectReturnUrl !== undefined) return;
+    if (!isRedirectReply || !connectionRequest || redirectReturnUrl !== undefined) {
+      setRedirectOriginCheckPending(false);
+      return;
+    }
     let cancelled = false;
     setRedirectOriginVerified(false);
+    setRedirectOriginCheckPending(true);
     const primed = primedOriginVerificationRef.current?.request === connectionRequest
       ? primedOriginVerificationRef.current.promise
       : undefined;
@@ -488,10 +515,12 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       (result) => {
         if (cancelled) return;
         setRedirectOriginVerified(result?.verified === true);
+        setRedirectOriginCheckPending(false);
       },
       () => {
         if (cancelled) return;
         setRedirectOriginVerified(false);
+        setRedirectOriginCheckPending(false);
       },
     );
 
@@ -628,6 +657,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     setVerificationHandshake(undefined);
     setHandshakeError(null);
     setRedirectOriginVerified(false);
+    setRedirectOriginCheckPending(request.reply.mode === 'redirect');
     setRedirectReturnUrl(undefined);
     setPendingApprovalDid(undefined);
     setRelayConfirmed(false);
@@ -651,6 +681,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     setVerificationHandshake(undefined);
     setHandshakeError(null);
     setRedirectOriginVerified(false);
+    setRedirectOriginCheckPending(false);
     setRedirectReturnUrl(undefined);
     setPendingApprovalDid(undefined);
     setRelayConfirmed(false);
@@ -773,10 +804,11 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
         && inheritExistingAccess
         && (inheritancePlan?.modules.length ?? 0) > 0;
       const shouldFanOut = activeRequest.requestType !== 'authenticate'
+        && params.mode === 'redirect'
+        && redirectOriginVerified
         && verifiedOrigin !== undefined
         && syncToOtherDevices
-        && (fanOutPlan?.targets.length ?? 0) > 0
-        && (params.mode === 'redirect' ? redirectOriginVerified : isRefresh);
+        && (fanOutPlan?.targets.length ?? 0) > 0;
       const afterPrimaryApproval = (shouldInherit || shouldFanOut) && verifiedOrigin
         ? async ({ delegateDid }: { delegateDid: string }) => {
           await applyCrossDeviceGrants({
@@ -786,6 +818,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
             approvedSessionTtlSeconds : sessionDurationSeconds,
             primaryDelegateDid        : delegateDid,
             primaryRequest            : activeRequest,
+            approvedModuleOverrides   : overrides,
             inheritance               : shouldInherit ? inheritancePlan : undefined,
             fanOut                    : shouldFanOut ? fanOutPlan : undefined,
             onProgress                : (label) => setStatusMessage(label),
@@ -1448,11 +1481,12 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                   split={refreshSplit}
                 />
 
-                {!authenticationOnly && !needsOnboarding && verifiedOriginDisplay && approvalDid && fanOutPlan && fanOutPlan.targets.length > 0 && (
+                {!authenticationOnly && !needsOnboarding && isRedirectReply && redirectOriginVerified && verifiedOriginDisplay && approvalDid && fanOutPlan && fanOutPlan.targets.length > 0 && (
                   <CrossDeviceSyncOption
                     mode="fanout"
                     originDisplay={verifiedOriginDisplay}
                     deviceCount={fanOutPlan.targets.length}
+                    moduleUris={fanOutPlan.moduleUris}
                     checked={syncToOtherDevices}
                     onChange={setSyncToOtherDevices}
                   />
@@ -1502,11 +1536,11 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                   />
                 )}
 
-                {!authenticationOnly && !needsOnboarding && isRedirectReply && redirectOriginVerified && verifiedOriginDisplay && approvalDid && inheritancePlan && inheritancePlan.modules.length > 0 && (
+                {!authenticationOnly && !needsOnboarding && isRedirectReply && redirectOriginVerified && verifiedOriginDisplay && approvalDid && inheritedModuleItems.length > 0 && (
                   <CrossDeviceSyncOption
                     mode="inherit"
                     originDisplay={verifiedOriginDisplay}
-                    moduleUris={inheritancePlan.modules.map((item) => item.moduleUri)}
+                    inheritedModules={inheritedModuleItems}
                     checked={inheritExistingAccess}
                     onChange={setInheritExistingAccess}
                   />
@@ -1517,6 +1551,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                     mode="fanout"
                     originDisplay={verifiedOriginDisplay}
                     deviceCount={fanOutPlan.targets.length}
+                    moduleUris={fanOutPlan.moduleUris}
                     checked={syncToOtherDevices}
                     onChange={setSyncToOtherDevices}
                   />
@@ -1578,7 +1613,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                       ? setShowOverrideConfirm(true)
                       : handleApproveAction()
                   }
-                  disabled={!approvalDid || !moduleSetupReady || (isRefresh && !refreshReady)}
+                  disabled={!approvalDid || !moduleSetupReady || crossDeviceCheckPending || (isRefresh && !refreshReady)}
                 >
                   <Check className="size-4" />
                   {isRefresh

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { DwnPermissionsModule, type DwnPermissionGrant } from '@enbox/agent';
-import type { ConnectPermissionRequest } from '@enbox/connect';
+import { DwnPermissionsModule, inspectConnectModule, type DwnPermissionGrant } from '@enbox/agent';
+import { assertConnectPermissionRequests, type ConnectPermissionRequest } from '@enbox/connect';
+import { getRequestedModuleDefinitionsConflictMessage } from '../module-install';
 
 const mocks = vi.hoisted(() => ({
   executeConnectApproval : vi.fn(),
@@ -104,9 +105,11 @@ describe('cross-device-grants', () => {
     ]);
   });
 
-  it('validates trusted origins and verified-origin sessions strictly', () => {
+  it('validates trusted origins, restricts loopback http when disabled, and checks verified-origin sessions strictly', () => {
     expect(normalizeVerifiedOrigin('https://briand.app/chat')).toBe('https://briand.app');
     expect(normalizeVerifiedOrigin('http://localhost:5173/path')).toBe('http://localhost:5173');
+    expect(normalizeVerifiedOrigin('http://localhost:5173/path', { allowLocalHttp: false })).toBeUndefined();
+    expect(normalizeVerifiedOrigin('https://briand.app/chat', { allowLocalHttp: false })).toBe('https://briand.app');
     expect(normalizeVerifiedOrigin('http://briand.app')).toBeUndefined();
 
     expect(isVerifiedOriginSession({
@@ -249,11 +252,13 @@ describe('cross-device-grants', () => {
           {
             delegateDid        : 'did:jwk:failing-sibling',
             session            : { id: 's1', createdAt: '2026-11-20T00:00:00Z', expiresAt: '2999-01-01T00:00:00Z', transport: 'postMessage', origin: 'https://briand.app' },
+            expiresAt          : '2999-01-01T00:00:00Z',
             permissionRequests : [makePermissionRequest(NOTES_URI, ['Read'])],
           },
           {
             delegateDid        : 'did:jwk:healthy-sibling',
             session            : { id: 's2', createdAt: '2026-11-21T00:00:00Z', expiresAt: '2999-01-01T00:00:00Z', transport: 'postMessage', origin: 'https://briand.app' },
+            expiresAt          : '2999-01-01T00:00:00Z',
             permissionRequests : [makePermissionRequest(NOTES_URI, ['Read'])],
           },
         ],
@@ -282,5 +287,254 @@ describe('cross-device-grants', () => {
     });
     expect(onProgress).toHaveBeenCalledWith('Syncing previously approved collections...');
     expect(onProgress).toHaveBeenCalledWith('Updating your other active devices...');
+  });
+
+  it('strips wallet-managed $keyAgreement and $encryption from installed modules so real SDK validation passes (C1)', async () => {
+    const installedEncryptedPlaces = {
+      ...makeDefinition(PLACES_URI),
+      $keyAgreement: { publicKeyJwk: { kty: 'OKP', crv: 'X25519', x: 'root-pub' } },
+      structure    : {
+        item: {
+          $keyAgreement : { publicKeyJwk: { kty: 'OKP', crv: 'X25519', x: 'item-pub' } },
+          $encryption   : { rootKeyId: 'enc-1' },
+        },
+      },
+    };
+    mocks.fetchModules.mockResolvedValue([
+      { uri: PLACES_URI, published: false, definition: installedEncryptedPlaces },
+    ]);
+
+    const inspectionResults: string[] = [];
+    const inspectionAgent = {
+      dwn: {} as any,
+      processDwnRequest: vi.fn(async () => ({
+        reply: { status: { code: 200, detail: 'OK' }, entries: [] },
+      })),
+    };
+
+    mocks.executeConnectApproval.mockImplementation(async (params: any) => {
+      assertConnectPermissionRequests(params.request.permissionRequests);
+      expect(getRequestedModuleDefinitionsConflictMessage(
+        params.request.permissionRequests.map((req: ConnectPermissionRequest) => req.moduleDefinition),
+      )).toBeUndefined();
+
+      for (const req of params.request.permissionRequests) {
+        const inspected = await inspectConnectModule({
+          agent      : inspectionAgent as any,
+          ownerDid   : 'did:dht:alice',
+          definition : req.moduleDefinition,
+        });
+        inspectionResults.push(inspected.status);
+      }
+
+      return { delegateDid: params.request.delegateDid };
+    });
+
+    const summary = await applyCrossDeviceGrants({
+      agent                     : inspectionAgent as any,
+      ownerDid                  : 'did:dht:alice',
+      verifiedOrigin            : 'https://briand.app',
+      approvedSessionTtlSeconds : 604_800,
+      primaryDelegateDid        : 'did:jwk:new-device',
+      primaryRequest            : {
+        appName        : 'Briand',
+        clientMetadata : { origin: 'https://briand.app' },
+      },
+      inheritance: {
+        verifiedOrigin     : 'https://briand.app',
+        sourceSessionCount : 1,
+        modules            : [
+          {
+            moduleUri        : PLACES_URI,
+            scopes           : [{ interface: 'Records', method: 'Read', module: PLACES_URI }],
+            extendsRequested : false,
+          },
+        ],
+      },
+    });
+
+    expect(summary.inheritedModules).toEqual([PLACES_URI]);
+    expect(inspectionResults).toEqual(['install']);
+  });
+
+  it('falls back to per-module inheritance when a batched inheritance approval rejects (C1)', async () => {
+    mocks.executeConnectApproval.mockImplementation(async (params: any) => {
+      const requestedUris = params.request.permissionRequests.map(
+        (req: ConnectPermissionRequest) => req.moduleDefinition.module,
+      );
+      if (requestedUris.length > 1 || requestedUris[0] === PLACES_URI) {
+        throw new Error('Places module conflict');
+      }
+      return { delegateDid: params.request.delegateDid };
+    });
+
+    const summary = await applyCrossDeviceGrants({
+      agent                     : { id: 'agent-1' } as any,
+      ownerDid                  : 'did:dht:alice',
+      verifiedOrigin            : 'https://briand.app',
+      approvedSessionTtlSeconds : 604_800,
+      primaryDelegateDid        : 'did:jwk:new-device',
+      primaryRequest            : {
+        appName        : 'Briand',
+        clientMetadata : { origin: 'https://briand.app' },
+      },
+      inheritance: {
+        verifiedOrigin     : 'https://briand.app',
+        sourceSessionCount : 1,
+        modules            : [
+          {
+            moduleUri        : NOTES_URI,
+            scopes           : [{ interface: 'Records', method: 'Read', module: NOTES_URI }],
+            extendsRequested : false,
+          },
+          {
+            moduleUri        : PLACES_URI,
+            scopes           : [{ interface: 'Records', method: 'Read', module: PLACES_URI }],
+            extendsRequested : false,
+          },
+        ],
+      },
+    });
+
+    expect(summary.inheritedModules).toEqual([NOTES_URI]);
+    expect(mocks.executeConnectApproval).toHaveBeenCalledTimes(3);
+  });
+
+  it('uses strict scope allowlist, collapses narrower scopes, and marks extendsRequested (M5, M6)', () => {
+    const requested = [makePermissionRequest(BRIAND_URI, ['Read'])];
+    const activePermissions: DwnPermissionGrant[] = [
+      // Already requested Read, plus extra Write on Briand -> extendsRequested: true
+      makeGrant({ id: 'g-briand-write', grantee: 'did:jwk:dev-a', module: BRIAND_URI, method: 'Write' }),
+      // Narrower path scope on Places in dev-a + module-wide Read in dev-b -> collapse to module-wide
+      {
+        ...makeGrant({ id: 'g-places-narrow', grantee: 'did:jwk:dev-a', module: PLACES_URI, method: 'Read' }),
+        scope: { interface: 'Records', method: 'Read', module: PLACES_URI, modulePath: 'item' },
+      } as unknown as DwnPermissionGrant,
+      makeGrant({ id: 'g-places-wide', grantee: 'did:jwk:dev-b', module: PLACES_URI, method: 'Read' }),
+      // Allowlisted Messages.Read & Modules.Query pass; unsupported Messages.Query dropped
+      makeGrant({ id: 'g-msg-read', grantee: 'did:jwk:dev-a', interfaceName: 'Messages', module: NOTES_URI, method: 'Read' }),
+      makeGrant({ id: 'g-mod-query', grantee: 'did:jwk:dev-a', interfaceName: 'Modules', module: NOTES_URI, method: 'Query' }),
+      makeGrant({ id: 'g-msg-query', grantee: 'did:jwk:dev-a', interfaceName: 'Messages', module: NOTES_URI, method: 'Query' }),
+    ];
+
+    const plan = planOriginGrantInheritance({
+      verifiedOrigin       : 'https://briand.app',
+      activePermissions,
+      requestedPermissions : requested,
+      now                  : new Date('2026-11-30T00:00:00.000Z'),
+    });
+
+    expect(plan.modules).toEqual([
+      {
+        moduleUri        : BRIAND_URI,
+        scopes           : [{ interface: 'Records', method: 'Write', module: BRIAND_URI }],
+        extendsRequested : true,
+      },
+      {
+        moduleUri        : NOTES_URI,
+        scopes           : [
+          { interface: 'Messages', method: 'Read', module: NOTES_URI },
+          { interface: 'Modules', method: 'Query', module: NOTES_URI },
+        ],
+        extendsRequested : false,
+      },
+      {
+        moduleUri        : PLACES_URI,
+        scopes           : [{ interface: 'Records', method: 'Read', module: PLACES_URI }],
+        extendsRequested : false,
+      },
+    ]);
+  });
+
+  it('filters covered siblings before applying maxTargets (M3)', () => {
+    const requested = [makePermissionRequest(PLACES_URI, ['Read'])];
+    const activePermissions: DwnPermissionGrant[] = [
+      // Newest sibling already holds Places Read -> should NOT consume maxTargets
+      makeGrant({ id: 'gc1', grantee: 'did:jwk:dev-newest', module: PLACES_URI, method: 'Read', createdAt: '2026-11-29T00:00:00.000Z' }),
+      // Older sibling needs Places Read -> must still be selected with maxTargets: 1
+      makeGrant({ id: 'gd1', grantee: 'did:jwk:dev-older', module: BRIAND_URI, method: 'Read', createdAt: '2026-11-25T00:00:00.000Z' }),
+    ];
+
+    const plan = planOriginGrantFanOut({
+      verifiedOrigin       : 'https://briand.app',
+      activePermissions,
+      requestedPermissions : requested,
+      maxTargets           : 1,
+      now                  : new Date('2026-11-30T00:00:00.000Z'),
+    });
+
+    expect(plan.targets.map((t) => t.delegateDid)).toEqual(['did:jwk:dev-older']);
+  });
+
+  it('clamps fan-out TTL to sibling remaining lifetime, forwards approvedModuleOverrides, and bounds fan-out latency (H3, M2, M6)', async () => {
+    const baseNow = new Date('2026-11-30T00:00:00.000Z');
+    const summary = await applyCrossDeviceGrants({
+      agent                     : { id: 'agent-1' } as any,
+      ownerDid                  : 'did:dht:alice',
+      verifiedOrigin            : 'https://briand.app',
+      approvedSessionTtlSeconds : 604_800,
+      approvedModuleOverrides   : [NOTES_URI, BRIAND_URI],
+      primaryDelegateDid        : 'did:jwk:new-device',
+      primaryRequest            : { appName: 'Briand', clientMetadata: { origin: 'https://briand.app' } },
+      now                       : baseNow,
+      fanOut                    : {
+        verifiedOrigin : 'https://briand.app',
+        moduleUris     : [NOTES_URI],
+        targets        : [
+          {
+            delegateDid        : 'did:jwk:short-lived',
+            session            : { id: 's1', createdAt: '2026-11-29T23:00:00Z', expiresAt: '2026-11-30T00:30:00.000Z', transport: 'postMessage', origin: 'https://briand.app' },
+            expiresAt          : '2026-11-30T00:30:00.000Z',
+            permissionRequests : [makePermissionRequest(NOTES_URI, ['Read'])],
+          },
+          {
+            delegateDid        : 'did:jwk:already-expired',
+            session            : { id: 's2', createdAt: '2026-11-20T00:00:00Z', expiresAt: '2026-11-29T00:00:00.000Z', transport: 'postMessage', origin: 'https://briand.app' },
+            expiresAt          : '2026-11-29T00:00:00.000Z',
+            permissionRequests : [makePermissionRequest(NOTES_URI, ['Read'])],
+          },
+        ],
+      },
+    });
+
+    expect(summary.fanOutSucceeded).toBe(1);
+    expect(mocks.executeConnectApproval).toHaveBeenCalledOnce();
+    expect(mocks.executeConnectApproval).toHaveBeenCalledWith(expect.objectContaining({
+      approvedSessionTtlSeconds : 1_800,
+      approvedModuleOverrides   : [NOTES_URI],
+      request                   : expect.objectContaining({ delegateDid: 'did:jwk:short-lived' }),
+    }));
+
+    // Verify fanOutBudgetMs stops waiting for a stalled sibling promptly.
+    let releaseStalled!: () => void;
+    mocks.executeConnectApproval.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { releaseStalled = resolve; }),
+    );
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await applyCrossDeviceGrants({
+        agent                     : { id: 'agent-1' } as any,
+        ownerDid                  : 'did:dht:alice',
+        verifiedOrigin            : 'https://briand.app',
+        approvedSessionTtlSeconds : 604_800,
+        primaryDelegateDid        : 'did:jwk:new-device',
+        primaryRequest            : { appName: 'Briand', clientMetadata: { origin: 'https://briand.app' } },
+        fanOutBudgetMs            : 25,
+        fanOut                    : {
+          verifiedOrigin : 'https://briand.app',
+          moduleUris     : [NOTES_URI],
+          targets        : [{
+            delegateDid        : 'did:jwk:stalled',
+            session            : { id: 's3', createdAt: '2026-11-20T00:00:00Z', expiresAt: '2999-01-01T00:00:00Z', transport: 'postMessage', origin: 'https://briand.app' },
+            expiresAt          : '2999-01-01T00:00:00Z',
+            permissionRequests : [makePermissionRequest(NOTES_URI, ['Read'])],
+          }],
+        },
+      });
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('budget'));
+    } finally {
+      warnSpy.mockRestore();
+      releaseStalled?.();
+    }
   });
 });

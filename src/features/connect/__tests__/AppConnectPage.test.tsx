@@ -81,6 +81,7 @@ const mocks = vi.hoisted(() => ({
   allPermissionsPending: false,
   allPermissionsError: false,
   permissions: [] as any[],
+  permissionsLoading: false,
   identitiesPending: false,
   identitiesError: false,
   identities: [
@@ -144,7 +145,7 @@ vi.mock('@/enbox/hooks/use-all-permissions', () => ({
 vi.mock('@/enbox/hooks/use-permissions', () => ({
   usePermissions: (did: string) => ({
     data      : did ? mocks.permissions : [],
-    isLoading : false,
+    isLoading : did ? mocks.permissionsLoading : false,
     isError   : false,
   }),
 }));
@@ -269,6 +270,7 @@ describe('AppConnectPage', () => {
     mocks.allPermissionsPending = false;
     mocks.allPermissionsError = false;
     mocks.permissions = [];
+    mocks.permissionsLoading = false;
     mocks.identitiesPending = false;
     mocks.identitiesError = false;
     mocks.identities = [{
@@ -1717,6 +1719,278 @@ describe('AppConnectPage', () => {
 
       await screen.findByRole('button', { name: 'Approve' });
       expect(screen.queryByRole('checkbox', { name: /previously approved/i })).not.toBeInTheDocument();
+    });
+
+    it('omits inheritance when unchecked on a verified redirect request', async () => {
+      mocks.permissions = [
+        {
+          id          : 'grant-wireguard',
+          grantor     : 'did:dht:alice',
+          grantee     : 'did:jwk:desktop-device',
+          dateGranted : '2026-11-20T00:00:00.000Z',
+          dateExpires : '2999-01-01T00:00:00.000Z',
+          scope       : {
+            interface : 'Records',
+            method    : 'Read',
+            module    : 'https://example.com/modules/wireguard-mesh',
+          },
+          connectSession: {
+            id        : 'session-desktop',
+            createdAt : '2026-11-20T00:00:00.000Z',
+            expiresAt : '2999-01-01T00:00:00.000Z',
+            appName   : 'Notes Mobile',
+            origin    : 'https://notes.example',
+            transport : 'postMessage',
+          },
+          revoke: vi.fn(),
+        },
+        {
+          id          : 'grant-places',
+          grantor     : 'did:dht:alice',
+          grantee     : 'did:jwk:desktop-device',
+          dateGranted : '2026-11-20T00:00:00.000Z',
+          dateExpires : '2999-01-01T00:00:00.000Z',
+          scope       : {
+            interface : 'Records',
+            method    : 'Read',
+            module    : 'https://enbox.id/modules/places/v1',
+          },
+          connectSession: {
+            id        : 'session-desktop',
+            createdAt : '2026-11-20T00:00:00.000Z',
+            expiresAt : '2999-01-01T00:00:00.000Z',
+            appName   : 'Notes Mobile',
+            origin    : 'https://notes.example',
+            transport : 'postMessage',
+          },
+          revoke: vi.fn(),
+        },
+      ];
+
+      setPageUrl(DEEP_LINK_FRAGMENT);
+      mocks.fetchConnectRequest.mockResolvedValue(redirectRequest);
+      mocks.verifyRedirectAppOrigin.mockResolvedValue({ origin: 'https://notes.example', verified: true });
+      mocks.approveRedirectConnectRequest.mockResolvedValue({
+        request   : redirectRequest,
+        returnUrl : 'https://notes.example/connect-callback#enbox_state=state-1&enbox_key=secret-key',
+      });
+
+      renderWithProviders(<AppConnectPage standalone />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
+
+      const checkbox = await screen.findByRole('checkbox', {
+        name: /Also carry over 1 previously approved collection for notes\.example/i,
+      });
+      fireEvent.click(checkbox);
+      expect(checkbox).not.toBeChecked();
+
+      const approve = await screen.findByRole('button', { name: 'Approve' });
+      await waitFor(() => expect(approve).toBeEnabled());
+      fireEvent.click(approve);
+
+      await waitFor(() => expect(mocks.approveRedirectConnectRequest).toHaveBeenCalledOnce());
+      expect(mocks.approveRedirectConnectRequest.mock.calls[0][5]?.afterPrimaryApproval).toBeUndefined();
+    });
+
+    it('offers fan-out on verified redirect refresh and blocks it when redirect is unverified or cross-origin (M1)', async () => {
+      const refreshPermissions = [
+        {
+          id          : 'grant-req',
+          grantor     : 'did:dht:alice',
+          grantee     : 'did:jwk:mobile-delegate',
+          dateGranted : '2026-11-20T00:00:00.000Z',
+          dateExpires : '2999-01-01T00:00:00.000Z',
+          scope       : { interface: 'Records', method: 'Read', module: 'https://enbox.id/modules/profile/v1' },
+          connectSession: {
+            id        : 'session-mobile',
+            createdAt : '2026-11-20T00:00:00.000Z',
+            expiresAt : '2999-01-01T00:00:00.000Z',
+            appName   : 'Notes Mobile',
+            origin    : 'https://notes.example',
+            transport : 'postMessage',
+          },
+          revoke: vi.fn(),
+        },
+        {
+          id          : 'grant-sibling',
+          grantor     : 'did:dht:alice',
+          grantee     : 'did:jwk:desktop-sibling',
+          dateGranted : '2026-11-20T00:00:00.000Z',
+          dateExpires : '2999-01-01T00:00:00.000Z',
+          scope       : { interface: 'Records', method: 'Read', module: 'https://enbox.id/modules/profile/v1' },
+          connectSession: {
+            id        : 'session-desktop',
+            createdAt : '2026-11-20T00:00:00.000Z',
+            expiresAt : '2999-01-01T00:00:00.000Z',
+            appName   : 'Notes',
+            origin    : 'https://notes.example',
+            transport : 'postMessage',
+          },
+          revoke: vi.fn(),
+        },
+      ];
+      const refreshRedirectRequest = {
+        ...redirectRequest,
+        requestType : 'refresh' as const,
+        delegateDid : 'did:jwk:mobile-delegate',
+      };
+      mocks.allPermissions = [{
+        ownerDid        : 'did:dht:alice',
+        permissions     : refreshPermissions,
+        revokedGrantIds : [],
+      }];
+      mocks.permissions = refreshPermissions;
+
+      // 1. Verified same-origin redirect refresh -> offers fan-out
+      setPageUrl(DEEP_LINK_FRAGMENT);
+      mocks.fetchConnectRequest.mockResolvedValue(refreshRedirectRequest);
+      mocks.verifyRedirectAppOrigin.mockResolvedValue({ origin: 'https://notes.example', verified: true });
+      mocks.approveRedirectConnectRequest.mockResolvedValue({
+        request   : refreshRedirectRequest,
+        returnUrl : 'https://notes.example/connect-callback#enbox_state=state-1&enbox_key=secret-key',
+      });
+
+      const { unmount: unmountVerified } = renderWithProviders(<AppConnectPage standalone />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
+      const fanOutCheckbox = await screen.findByRole('checkbox', {
+        name: /Also approve on your 1 other active notes\.example device/i,
+      });
+      expect(fanOutCheckbox).toBeChecked();
+
+      const allow = await screen.findByRole('button', { name: 'Allow access' });
+      await waitFor(() => expect(allow).toBeEnabled());
+      fireEvent.click(allow);
+      await waitFor(() => expect(mocks.approveRedirectConnectRequest).toHaveBeenCalledOnce());
+      expect(typeof mocks.approveRedirectConnectRequest.mock.calls[0][5]?.afterPrimaryApproval).toBe('function');
+      unmountVerified();
+
+      // 2. Unverified redirect refresh -> NEVER renders checkbox or attaches fan-out
+      vi.clearAllMocks();
+      __resetDeepLinkSessionForTests();
+      setPageUrl(DEEP_LINK_FRAGMENT);
+      mocks.fetchConnectRequest.mockResolvedValue(refreshRedirectRequest);
+      mocks.verifyRedirectAppOrigin.mockResolvedValue({ origin: 'https://notes.example', verified: false });
+      mocks.approveRedirectConnectRequest.mockResolvedValue({
+        request   : refreshRedirectRequest,
+        returnUrl : 'https://notes.example/connect-callback#enbox_state=state-1&enbox_key=secret-key',
+      });
+
+      const { unmount: unmountUnverified } = renderWithProviders(<AppConnectPage standalone />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
+      const unverifiedAllow = await screen.findByRole('button', { name: 'Allow access' });
+      await waitFor(() => expect(unverifiedAllow).toBeEnabled());
+      expect(screen.queryByRole('checkbox', { name: /other active/i })).not.toBeInTheDocument();
+      fireEvent.click(unverifiedAllow);
+      await waitFor(() => expect(mocks.approveRedirectConnectRequest).toHaveBeenCalledOnce());
+      expect(mocks.approveRedirectConnectRequest.mock.calls[0][5]?.afterPrimaryApproval).toBeUndefined();
+      unmountUnverified();
+
+      // 3. Cross-origin verified redirect refresh -> NEVER renders fan-out checkbox
+      vi.clearAllMocks();
+      __resetDeepLinkSessionForTests();
+      const crossOriginRequest = {
+        ...refreshRedirectRequest,
+        reply: {
+          ...refreshRedirectRequest.reply,
+          redirectUri: 'https://other.example/connect-callback',
+        },
+      };
+      setPageUrl(DEEP_LINK_FRAGMENT);
+      mocks.fetchConnectRequest.mockResolvedValue(crossOriginRequest);
+      mocks.verifyRedirectAppOrigin.mockResolvedValue({ origin: 'https://other.example', verified: true });
+
+      renderWithProviders(<AppConnectPage standalone />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
+      const crossOriginAllow = await screen.findByRole('button', { name: 'Allow access' });
+      await waitFor(() => expect(crossOriginAllow).toBeEnabled());
+      expect(screen.queryByRole('checkbox', { name: /other active/i })).not.toBeInTheDocument();
+    });
+
+    it('never offers cross-device fan-out for direct_post QR refreshes even when a verified-origin session exists (H1)', async () => {
+      const qrRefreshRequest = {
+        ...connectRequest,
+        requestType : 'refresh' as const,
+        delegateDid : 'did:jwk:desktop-device',
+      };
+      const verifiedSessions = [
+        {
+          id          : 'grant-desktop',
+          grantor     : 'did:dht:alice',
+          grantee     : 'did:jwk:desktop-device',
+          dateGranted : '2026-11-20T00:00:00.000Z',
+          dateExpires : '2999-01-01T00:00:00.000Z',
+          scope       : { interface: 'Records', method: 'Read', module: 'https://enbox.id/modules/profile/v1' },
+          connectSession: {
+            id        : 'session-desktop',
+            createdAt : '2026-11-20T00:00:00.000Z',
+            expiresAt : '2999-01-01T00:00:00.000Z',
+            appName   : 'Notes',
+            origin    : 'https://notes.example',
+            transport : 'postMessage',
+          },
+          revoke: vi.fn(),
+        },
+        {
+          id          : 'grant-sibling',
+          grantor     : 'did:dht:alice',
+          grantee     : 'did:jwk:sibling-device',
+          dateGranted : '2026-11-20T00:00:00.000Z',
+          dateExpires : '2999-01-01T00:00:00.000Z',
+          scope       : { interface: 'Records', method: 'Read', module: 'https://enbox.id/modules/profile/v1' },
+          connectSession: {
+            id        : 'session-sibling',
+            createdAt : '2026-11-20T00:00:00.000Z',
+            expiresAt : '2999-01-01T00:00:00.000Z',
+            appName   : 'Notes',
+            origin    : 'https://notes.example',
+            transport : 'postMessage',
+          },
+          revoke: vi.fn(),
+        },
+      ];
+      mocks.allPermissions = [{
+        ownerDid        : 'did:dht:alice',
+        permissions     : verifiedSessions,
+        revokedGrantIds : [],
+      }];
+      mocks.permissions = verifiedSessions;
+
+      setPageUrl(DEEP_LINK_FRAGMENT);
+      mocks.fetchConnectRequest.mockResolvedValue(qrRefreshRequest);
+      mocks.approveConnectRequest.mockImplementation(returnApprovedRequest);
+
+      renderWithProviders(<AppConnectPage />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
+
+      const allow = await screen.findByRole('button', { name: 'Allow access' });
+      await waitFor(() => expect(allow).toBeEnabled());
+      expect(screen.queryByRole('checkbox', { name: /other active/i })).not.toBeInTheDocument();
+
+      fireEvent.click(allow);
+      await confirmMatchingSymbols();
+
+      await waitFor(() => expect(mocks.approveConnectRequest).toHaveBeenCalledOnce());
+      expect(mocks.approveConnectRequest.mock.calls[0][6]?.afterPrimaryApproval).toBeUndefined();
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+    });
+
+    it('keeps Approve disabled while manifest verification is pending on a redirect request (H2)', async () => {
+      let resolveManifest!: (value: { origin: string; verified: boolean }) => void;
+      mocks.verifyRedirectAppOrigin.mockImplementation(
+        () => new Promise<{ origin: string; verified: boolean }>((resolve) => {
+          resolveManifest = resolve;
+        }),
+      );
+
+      setPageUrl(DEEP_LINK_FRAGMENT);
+      mocks.fetchConnectRequest.mockResolvedValue(redirectRequest);
+
+      renderWithProviders(<AppConnectPage standalone />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
+
+      const approve = await screen.findByRole('button', { name: 'Approve' });
+      expect(approve).toBeDisabled();
+
+      await act(async () => {
+        resolveManifest({ origin: 'https://notes.example', verified: true });
+      });
+
+      await waitFor(() => expect(approve).toBeEnabled());
+      expect(screen.getByText('Returns to verified app')).toBeInTheDocument();
     });
   });
 });

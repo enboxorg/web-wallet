@@ -14,6 +14,7 @@ import { buildPermissionSections } from '@/features/identities/tabs/permission-s
 import { isTrustedDappOrigin } from './connect-kernel';
 
 export const MAX_CROSS_DEVICE_FANOUT_TARGETS = 10;
+export const CROSS_DEVICE_FANOUT_BUDGET_MS = 15_000;
 const CROSS_DEVICE_FANOUT_CONCURRENCY = 2;
 
 type ScopeShape = DwnPermissionScope & {
@@ -27,6 +28,8 @@ type ScopeShape = DwnPermissionScope & {
 export interface InheritedModulePlan {
   moduleUri: string;
   scopes: DwnPermissionScope[];
+  /** True when the current connect request already includes scopes on this module. */
+  extendsRequested: boolean;
 }
 
 export interface OriginGrantInheritancePlan {
@@ -38,6 +41,7 @@ export interface OriginGrantInheritancePlan {
 export interface CrossDeviceFanOutTarget {
   delegateDid: string;
   session: ConnectSessionMetadata;
+  expiresAt: string;
   permissionRequests: ConnectPermissionRequest[];
 }
 
@@ -58,22 +62,38 @@ type PrimaryConnectRequest = Pick<
   'appName' | 'appIcon' | 'applicationId' | 'clientMetadata'
 >;
 
-export function normalizeVerifiedOrigin(origin: string | undefined): string | undefined {
+export function stripWalletManagedEncryptionKeys(definition: DwnModuleDefinition): DwnModuleDefinition {
+  return JSON.parse(
+    JSON.stringify(definition, (key, value: unknown): unknown =>
+      key === '$keyAgreement' || key === '$encryption' ? undefined : value,
+    ),
+  ) as DwnModuleDefinition;
+}
+
+export function normalizeVerifiedOrigin(
+  origin: string | undefined,
+  options?: { allowLocalHttp?: boolean },
+): string | undefined {
   if (!origin) return undefined;
+  const allowLocalHttp = options?.allowLocalHttp ?? import.meta.env.DEV;
   try {
     const parsed = new URL(origin);
     if (!isTrustedDappOrigin(parsed.origin)) return undefined;
+    if (!allowLocalHttp && parsed.protocol !== 'https:') return undefined;
     return parsed.origin;
   } catch {
     return undefined;
   }
 }
 
-export function isVerifiedOriginSession(session: ConnectSessionMetadata | undefined): boolean {
+export function isVerifiedOriginSession(
+  session: ConnectSessionMetadata | undefined,
+  options?: { allowLocalHttp?: boolean },
+): boolean {
   return Boolean(
     session
     && session.transport === 'postMessage'
-    && normalizeVerifiedOrigin(session.origin) !== undefined,
+    && normalizeVerifiedOrigin(session.origin, options) !== undefined,
   );
 }
 
@@ -85,16 +105,16 @@ function isSupportedConnectGrantScope(scope: unknown): scope is ScopeShape {
   if (candidate.module === DwnPermissionsModule.uri) return false;
 
   const method = candidate.method as string;
-  if (
-    candidate.interface === 'Records'
-    && (method === 'Query' || method === 'Subscribe' || method === 'Count')
-  ) {
-    return false;
+  if (candidate.interface === 'Records') {
+    return method === 'Read' || method === 'Write' || method === 'Delete';
   }
-  if (candidate.interface === 'Modules' && method === 'Configure') {
-    return false;
+  if (candidate.interface === 'Messages') {
+    return method === 'Read';
   }
-  return true;
+  if (candidate.interface === 'Modules') {
+    return method === 'Query';
+  }
+  return false;
 }
 
 function scopeCovers(granted: ScopeShape, requested: ScopeShape): boolean {
@@ -139,9 +159,13 @@ export function planOriginGrantInheritance(params: {
   verifiedOrigin: string | undefined;
   activePermissions: readonly DwnPermissionGrant[] | undefined;
   requestedPermissions: readonly ConnectPermissionRequest[];
+  allowLocalHttp?: boolean;
   now?: Date;
 }): OriginGrantInheritancePlan {
-  const normalizedOrigin = normalizeVerifiedOrigin(params.verifiedOrigin);
+  const originOptions = params.allowLocalHttp === undefined
+    ? undefined
+    : { allowLocalHttp: params.allowLocalHttp };
+  const normalizedOrigin = normalizeVerifiedOrigin(params.verifiedOrigin, originOptions);
   if (!normalizedOrigin || !params.activePermissions?.length) {
     return { verifiedOrigin: normalizedOrigin ?? '', modules: [], sourceSessionCount: 0 };
   }
@@ -151,8 +175,8 @@ export function planOriginGrantInheritance(params: {
   const matchingSessions = buildPermissionSections([...params.activePermissions], now)
     .activeSessions
     .filter((group) =>
-      isVerifiedOriginSession(group.session)
-      && normalizeVerifiedOrigin(group.session.origin) === normalizedOrigin,
+      isVerifiedOriginSession(group.session, originOptions)
+      && normalizeVerifiedOrigin(group.session.origin, originOptions) === normalizedOrigin,
     );
 
   if (matchingSessions.length === 0) {
@@ -162,6 +186,11 @@ export function planOriginGrantInheritance(params: {
   const requestedScopes = params.requestedPermissions
     .flatMap((req) => req.permissionScopes)
     .filter(isSupportedConnectGrantScope);
+  const requestedModuleUrisWithScopes = new Set(
+    params.requestedPermissions
+      .filter((req) => req.permissionScopes.some(isSupportedConnectGrantScope))
+      .map((req) => req.moduleDefinition.module),
+  );
 
   const dedupedByKey = new Map<string, ScopeShape>();
   for (const sessionGroup of matchingSessions) {
@@ -174,8 +203,14 @@ export function planOriginGrantInheritance(params: {
     }
   }
 
+  // Drop narrower modulePath/contextId scopes already covered by a broader inherited grant.
+  const candidates = [...dedupedByKey.values()];
+  const minimalScopes = candidates.filter((scope) =>
+    !candidates.some((other) => other !== scope && scopeCovers(other, scope)),
+  );
+
   const byModule = new Map<string, DwnPermissionScope[]>();
-  for (const scope of dedupedByKey.values()) {
+  for (const scope of minimalScopes) {
     const moduleUri = scope.module!;
     const list = byModule.get(moduleUri) ?? [];
     list.push(scope);
@@ -184,7 +219,11 @@ export function planOriginGrantInheritance(params: {
 
   const modules: InheritedModulePlan[] = [...byModule.entries()]
     .sort(([left], [right]) => left.localeCompare(right))
-    .map(([moduleUri, scopes]) => ({ moduleUri, scopes }));
+    .map(([moduleUri, scopes]) => ({
+      moduleUri,
+      scopes,
+      extendsRequested: requestedModuleUrisWithScopes.has(moduleUri),
+    }));
 
   return {
     verifiedOrigin     : normalizedOrigin,
@@ -204,31 +243,36 @@ export function planOriginGrantFanOut(params: {
   excludeDelegateDid?: string;
   requestedPermissions: readonly ConnectPermissionRequest[];
   maxTargets?: number;
+  allowLocalHttp?: boolean;
   now?: Date;
 }): OriginGrantFanOutPlan {
-  const normalizedOrigin = normalizeVerifiedOrigin(params.verifiedOrigin);
-  if (!normalizedOrigin || !params.activePermissions?.length || !params.requestedPermissions.length) {
+  const originOptions = params.allowLocalHttp === undefined
+    ? undefined
+    : { allowLocalHttp: params.allowLocalHttp };
+  const normalizedOrigin = normalizeVerifiedOrigin(params.verifiedOrigin, originOptions);
+  const maxTargets = params.maxTargets ?? MAX_CROSS_DEVICE_FANOUT_TARGETS;
+  if (!normalizedOrigin || !params.activePermissions?.length || !params.requestedPermissions.length || maxTargets <= 0) {
     return { verifiedOrigin: normalizedOrigin ?? '', targets: [], moduleUris: [] };
   }
 
   const now = params.now ?? new Date();
   const nowMs = now.getTime();
-  const maxTargets = params.maxTargets ?? MAX_CROSS_DEVICE_FANOUT_TARGETS;
 
   const siblingSessions = buildPermissionSections([...params.activePermissions], now)
     .activeSessions
     .filter((group) =>
       group.grantee !== params.excludeDelegateDid
       && group.grantee.startsWith('did:')
-      && isVerifiedOriginSession(group.session)
-      && normalizeVerifiedOrigin(group.session.origin) === normalizedOrigin,
-    )
-    .slice(0, maxTargets);
+      && isVerifiedOriginSession(group.session, originOptions)
+      && normalizeVerifiedOrigin(group.session.origin, originOptions) === normalizedOrigin,
+    );
 
   const targets: CrossDeviceFanOutTarget[] = [];
   const moduleUriSet = new Set<string>();
 
   for (const sibling of siblingSessions) {
+    if (targets.length >= maxTargets) break;
+
     const heldScopes = activeGrantsForGroup(sibling.grants, nowMs);
     const missingPermissionRequests: ConnectPermissionRequest[] = [];
 
@@ -250,6 +294,7 @@ export function planOriginGrantFanOut(params: {
       targets.push({
         delegateDid        : sibling.grantee,
         session            : sibling.session,
+        expiresAt          : sibling.dateExpires,
         permissionRequests : missingPermissionRequests,
       });
     }
@@ -275,11 +320,18 @@ export async function applyCrossDeviceGrants(params: {
   approvedSessionTtlSeconds: number;
   primaryDelegateDid: string;
   primaryRequest: PrimaryConnectRequest;
+  approvedModuleOverrides?: readonly string[];
   inheritance?: OriginGrantInheritancePlan;
   fanOut?: OriginGrantFanOutPlan;
+  fanOutBudgetMs?: number;
+  allowLocalHttp?: boolean;
+  now?: Date;
   onProgress?: (label: string) => void;
 }): Promise<CrossDeviceApplySummary> {
-  const normalizedOrigin = normalizeVerifiedOrigin(params.verifiedOrigin);
+  const originOptions = params.allowLocalHttp === undefined
+    ? undefined
+    : { allowLocalHttp: params.allowLocalHttp };
+  const normalizedOrigin = normalizeVerifiedOrigin(params.verifiedOrigin, originOptions);
   if (!normalizedOrigin) {
     return { inheritedModules: [], fanOutSucceeded: 0, fanOutFailed: 0 };
   }
@@ -290,7 +342,10 @@ export async function applyCrossDeviceGrants(params: {
     try {
       const installed = await fetchModules(params.agent, params.ownerDid);
       const definitionByUri = new Map<string, DwnModuleDefinition>(
-        installed.map((entry) => [entry.uri, entry.definition as DwnModuleDefinition]),
+        installed.map((entry) => [
+          entry.uri,
+          stripWalletManagedEncryptionKeys(entry.definition as DwnModuleDefinition),
+        ]),
       );
 
       const permissionRequests: ConnectPermissionRequest[] = [];
@@ -303,8 +358,8 @@ export async function applyCrossDeviceGrants(params: {
         });
       }
 
-      if (permissionRequests.length > 0) {
-        await executeConnectApproval({
+      const approveInherited = (requestsToApprove: ConnectPermissionRequest[]) =>
+        executeConnectApproval({
           agent                     : params.agent,
           providerDid               : params.ownerDid,
           approvedSessionTtlSeconds : params.approvedSessionTtlSeconds,
@@ -318,12 +373,36 @@ export async function applyCrossDeviceGrants(params: {
               ...params.primaryRequest.clientMetadata,
               origin: normalizedOrigin,
             },
-            delegateDid : params.primaryDelegateDid,
-            permissionRequests,
+            delegateDid        : params.primaryDelegateDid,
+            permissionRequests : requestsToApprove,
           },
         });
-        for (const req of permissionRequests) {
-          inheritedModules.push(req.moduleDefinition.module);
+
+      if (permissionRequests.length > 0) {
+        try {
+          await approveInherited(permissionRequests);
+          for (const req of permissionRequests) {
+            inheritedModules.push(req.moduleDefinition.module);
+          }
+        } catch (batchError) {
+          if (permissionRequests.length === 1) {
+            throw batchError;
+          }
+          console.warn(
+            'Batched cross-device grant inheritance failed; retrying per module:',
+            batchError,
+          );
+          for (const req of permissionRequests) {
+            try {
+              await approveInherited([req]);
+              inheritedModules.push(req.moduleDefinition.module);
+            } catch (moduleError) {
+              console.warn(
+                `Cross-device grant inheritance failed for ${req.moduleDefinition.module}:`,
+                moduleError,
+              );
+            }
+          }
         }
       }
     } catch (error) {
@@ -334,24 +413,49 @@ export async function applyCrossDeviceGrants(params: {
   let fanOutSucceeded = 0;
   let fanOutFailed = 0;
   const targets = params.fanOut?.targets ?? [];
-  if (targets.length > 0) {
+  const budgetMs = params.fanOutBudgetMs ?? CROSS_DEVICE_FANOUT_BUDGET_MS;
+  if (targets.length > 0 && budgetMs > 0) {
     params.onProgress?.('Updating your other active devices...');
     let cursor = 0;
+    let deadlineExceeded = false;
+    const deadlineMs = Date.now() + budgetMs;
+    const baseNowMs = params.now?.getTime();
     const workerCount = Math.min(CROSS_DEVICE_FANOUT_CONCURRENCY, targets.length);
-    await Promise.all(
+
+    const workerPool = Promise.all(
       Array.from({ length: workerCount }, async () => {
         for (;;) {
+          if (deadlineExceeded || Date.now() >= deadlineMs) break;
           const index = cursor++;
           if (index >= targets.length) break;
           const target = targets[index];
+
+          const targetExpiresMs = Date.parse(target.expiresAt);
+          const nowMs = baseNowMs ?? Date.now();
+          const remainingSeconds = Number.isFinite(targetExpiresMs)
+            ? Math.floor((targetExpiresMs - nowMs) / 1000)
+            : params.approvedSessionTtlSeconds;
+          if (remainingSeconds <= 0) continue;
+          const targetTtlSeconds = Math.min(params.approvedSessionTtlSeconds, remainingSeconds);
+
+          const targetModuleUris = new Set(
+            target.permissionRequests.map((req) => req.moduleDefinition.module),
+          );
+          const targetOverrides = params.approvedModuleOverrides?.filter((uri) =>
+            targetModuleUris.has(uri),
+          );
+
           try {
             await executeConnectApproval({
               agent                     : params.agent,
               providerDid               : params.ownerDid,
-              approvedSessionTtlSeconds : params.approvedSessionTtlSeconds,
-              transport                 : 'postMessage',
-              verifiedRequesterOrigin   : normalizedOrigin,
-              request                   : {
+              approvedSessionTtlSeconds : targetTtlSeconds,
+              ...(targetOverrides && targetOverrides.length > 0
+                ? { approvedModuleOverrides: targetOverrides }
+                : {}),
+              transport               : 'postMessage',
+              verifiedRequesterOrigin : normalizedOrigin,
+              request                 : {
                 appName       : target.session.appName ?? params.primaryRequest.appName,
                 appIcon       : target.session.appIcon ?? params.primaryRequest.appIcon,
                 applicationId : target.session.applicationId ?? params.primaryRequest.applicationId,
@@ -378,6 +482,31 @@ export async function applyCrossDeviceGrants(params: {
         }
       }),
     );
+    void workerPool.catch(() => {});
+
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<'timeout'>((resolve) => {
+      timeoutId = setTimeout(() => {
+        deadlineExceeded = true;
+        resolve('timeout');
+      }, budgetMs);
+    });
+
+    try {
+      const outcome = await Promise.race([
+        workerPool.then(() => 'done' as const),
+        timeoutPromise,
+      ]);
+      if (outcome === 'timeout') {
+        console.warn(
+          `Cross-device fan-out reached ${budgetMs}ms budget before finishing all sibling devices.`,
+        );
+      }
+    } finally {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+      }
+    }
   }
 
   return { inheritedModules, fanOutSucceeded, fanOutFailed };
