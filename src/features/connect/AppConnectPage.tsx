@@ -204,8 +204,10 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   const [onboardError, setOnboardError] = useState<string | null>(null);
   const [onboardBusy, setOnboardBusy] = useState(false);
   const [blindEndpoints, setBlindEndpoints] = useState<string[]>([]);
+  const [blindEndpointsCheckedKey, setBlindEndpointsCheckedKey] = useState<string | null>(null);
   const [starterHandoffToken, setStarterHandoffToken] = useState<string | undefined>(() => getDeepLinkStarterToken());
   const [remoteStarter, setRemoteStarter] = useState<RemoteStarterAvailability | null>(null);
+  const [remoteProbeCheckedToken, setRemoteProbeCheckedToken] = useState<string | null>(null);
   const [starterInviteCode, setStarterInviteCode] = useState('');
   const [starterInvitePreview, setStarterInvitePreview] = useState<InvitePreview | null>(null);
 
@@ -322,6 +324,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   useEffect(() => {
     if (!onboardingSupported) {
       setBlindEndpoints((prev) => (prev.length === 0 ? prev : []));
+      setBlindEndpointsCheckedKey(null);
       return;
     }
     const controller = new AbortController();
@@ -330,6 +333,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
         setBlindEndpoints((prev) =>
           prev.length === found.length && prev.every((v, i) => v === found[i]) ? prev : found,
         );
+        setBlindEndpointsCheckedKey(defaultEndpointsKey);
       }
     });
     return () => { controller.abort(); };
@@ -340,6 +344,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   useEffect(() => {
     if (!onboardingSupported || !starterHandoffToken || blindEndpoints.length === 0) {
       setRemoteStarter(null);
+      setRemoteProbeCheckedToken(null);
       return;
     }
     const controller = new AbortController();
@@ -347,11 +352,13 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       .then((found) => {
         if (!controller.signal.aborted) {
           setRemoteStarter(found);
+          setRemoteProbeCheckedToken(starterHandoffToken);
         }
       })
       .catch(() => {
         if (!controller.signal.aborted) {
           setRemoteStarter(null);
+          setRemoteProbeCheckedToken(starterHandoffToken);
         }
       });
     return () => { controller.abort(); };
@@ -971,37 +978,61 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   // after first render.
 
   type AppOnboardingFunding =
-    | { source: 'none' }
-    | { source: 'remote'; token: string }
-    | { source: 'manual'; inviteCode: string };
+    | { source: 'none'; blindEndpointsCount: 0 }
+    | { source: 'remote'; token: string; blindEndpointsCount: number }
+    | { source: 'manual'; inviteCode: string; blindEndpointsCount: number };
 
   async function ensureOnboardingFundingReady(): Promise<AppOnboardingFunding> {
-    if (blindEndpoints.length === 0) return { source: 'none' };
-    if (remoteStarter && starterHandoffToken) {
-      return { source: 'remote', token: starterHandoffToken };
+    const resolvedBlindEndpoints = blindEndpointsCheckedKey === defaultEndpointsKey
+      ? blindEndpoints
+      : await detectBlindTokenEndpoints(defaultDwnEndpoints);
+    if (blindEndpointsCheckedKey !== defaultEndpointsKey) {
+      setBlindEndpoints((prev) =>
+        prev.length === resolvedBlindEndpoints.length && prev.every((v, i) => v === resolvedBlindEndpoints[i])
+          ? prev
+          : resolvedBlindEndpoints,
+      );
+      setBlindEndpointsCheckedKey(defaultEndpointsKey);
+    }
+    if (resolvedBlindEndpoints.length === 0) {
+      return { source: 'none', blindEndpointsCount: 0 };
+    }
+
+    let resolvedRemoteStarter = remoteStarter;
+    if (!resolvedRemoteStarter && starterHandoffToken && remoteProbeCheckedToken !== starterHandoffToken) {
+      resolvedRemoteStarter = await probeRemoteStarterCredits(starterHandoffToken);
+      setRemoteStarter(resolvedRemoteStarter);
+      setRemoteProbeCheckedToken(starterHandoffToken);
+    }
+    if (resolvedRemoteStarter && starterHandoffToken) {
+      return { source: 'remote', token: starterHandoffToken, blindEndpointsCount: resolvedBlindEndpoints.length };
     }
     const trimmed = starterInviteCode.trim();
     if (!trimmed) {
       throw new Error(
-        `Enter an Enbox Node storage invite code first (${blindEndpoints.length} credits minimum for cloud nodes).`,
+        `Enter an Enbox Node storage invite code first (${resolvedBlindEndpoints.length} credits minimum for cloud nodes).`,
       );
     }
-    if (starterInvitePreview?.valid && starterInvitePreview.remainingUses > 0) {
-      return { source: 'manual', inviteCode: trimmed };
+    if (
+      starterInvitePreview?.valid
+      && starterInvitePreview.remainingUses > 0
+      && starterInvitePreview.credits >= resolvedBlindEndpoints.length
+    ) {
+      return { source: 'manual', inviteCode: trimmed, blindEndpointsCount: resolvedBlindEndpoints.length };
     }
     const preview = await previewInvite({ mintUrl: DEFAULT_MINT_URL, inviteCode: trimmed });
     if (!preview.valid || preview.remainingUses <= 0) {
       setStarterInvitePreview(null);
       throw new Error('This storage invite code is invalid, already used, or expired.');
     }
-    if (preview.credits < blindEndpoints.length) {
+    if (preview.credits < resolvedBlindEndpoints.length) {
       setStarterInvitePreview(null);
       throw new Error(
-        `This invite has ${preview.credits} credit${preview.credits === 1 ? '' : 's'}, but ${blindEndpoints.length} are needed for your cloud Enbox Nodes.`,
+        `This invite has ${preview.credits} credit${preview.credits === 1 ? '' : 's'}, but ${resolvedBlindEndpoints.length} are needed for your cloud Enbox Nodes.`,
       );
     }
     setStarterInvitePreview(preview);
-    return { source: 'manual', inviteCode: trimmed };
+    return { source: 'manual', inviteCode: trimmed, blindEndpointsCount: resolvedBlindEndpoints.length };
   }
 
   async function completeOnboardingAndConnect(
@@ -1044,19 +1075,19 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
         mintUrl: remoteClaim.mintUrl || DEFAULT_MINT_URL,
       });
       storageBlocksPerEndpoint = remoteClaim.blocksPerEndpoint;
-    } else if (funding.source === 'manual' && blindEndpoints.length > 0) {
+    } else if (funding.source === 'manual' && funding.blindEndpointsCount > 0) {
       setStatusMessage('Redeeming storage invite...');
       const redeemed = await claimAndStoreInvite(liveAgent, {
         mintUrl: DEFAULT_MINT_URL,
         inviteCode: funding.inviteCode,
       });
-      storageBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, blindEndpoints.length);
+      storageBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, funding.blindEndpointsCount);
     }
 
     storageBlocksPerEndpoint = await registerAgentDidForOnboarding({
       agent: liveAgent,
       dwnEndpoints: defaultDwnEndpoints,
-      blindEndpointsCount: blindEndpoints.length,
+      blindEndpointsCount: funding.blindEndpointsCount,
       totalBlocksPerEndpoint: storageBlocksPerEndpoint,
     });
 

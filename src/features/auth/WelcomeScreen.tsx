@@ -55,6 +55,7 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [dwnEndpoints, setDwnEndpoints] = useState<string[]>(getConfiguredDwnEndpoints);
   const [blindEndpoints, setBlindEndpoints] = useState<string[]>([]);
+  const [blindEndpointsCheckedKey, setBlindEndpointsCheckedKey] = useState<string | null>(null);
   const [inviteCode, setInviteCode] = useState('');
   const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
 
@@ -69,6 +70,7 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
         setBlindEndpoints((prev) =>
           prev.length === found.length && prev.every((v, i) => v === found[i]) ? prev : found,
         );
+        setBlindEndpointsCheckedKey(endpointsKey);
       }
     });
     return () => { controller.abort(); };
@@ -76,14 +78,25 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
   }, [endpointsKey]);
 
   const ensureInviteReady = useCallback(async (): Promise<string | undefined> => {
-    if (blindEndpoints.length === 0) return undefined;
+    const resolvedBlindEndpoints = blindEndpointsCheckedKey === endpointsKey
+      ? blindEndpoints
+      : await detectBlindTokenEndpoints(dwnEndpoints);
+    if (blindEndpointsCheckedKey !== endpointsKey) {
+      setBlindEndpoints((prev) =>
+        prev.length === resolvedBlindEndpoints.length && prev.every((v, i) => v === resolvedBlindEndpoints[i])
+          ? prev
+          : resolvedBlindEndpoints,
+      );
+      setBlindEndpointsCheckedKey(endpointsKey);
+    }
+    if (resolvedBlindEndpoints.length === 0) return undefined;
     const trimmed = inviteCode.trim();
     if (!trimmed) {
       throw new Error(
-        `Enter an Enbox Node storage invite code first (${blindEndpoints.length} credits minimum for cloud nodes).`,
+        `Enter an Enbox Node storage invite code first (${resolvedBlindEndpoints.length} credits minimum for cloud nodes).`,
       );
     }
-    if (invitePreview?.valid && invitePreview.remainingUses > 0) {
+    if (invitePreview?.valid && invitePreview.remainingUses > 0 && invitePreview.credits >= resolvedBlindEndpoints.length) {
       return trimmed;
     }
     const preview = await previewInvite({ mintUrl: DEFAULT_MINT_URL, inviteCode: trimmed });
@@ -91,15 +104,15 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
       setInvitePreview(null);
       throw new Error('This storage invite code is invalid, already used, or expired.');
     }
-    if (preview.credits < blindEndpoints.length) {
+    if (preview.credits < resolvedBlindEndpoints.length) {
       setInvitePreview(null);
       throw new Error(
-        `This invite has ${preview.credits} credit${preview.credits === 1 ? '' : 's'}, but ${blindEndpoints.length} are needed for your cloud Enbox Nodes.`,
+        `This invite has ${preview.credits} credit${preview.credits === 1 ? '' : 's'}, but ${resolvedBlindEndpoints.length} are needed for your cloud Enbox Nodes.`,
       );
     }
     setInvitePreview(preview);
     return trimmed;
-  }, [blindEndpoints.length, inviteCode, invitePreview]);
+  }, [blindEndpoints, blindEndpointsCheckedKey, dwnEndpoints, endpointsKey, inviteCode, invitePreview]);
 
   const finishSetup = useCallback(
     async (password: string, viaPasskey: boolean, resolvedInvite?: string) => {

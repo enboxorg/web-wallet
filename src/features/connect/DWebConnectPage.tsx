@@ -130,7 +130,9 @@ export default function DWebConnectPage() {
   const [onboardError, setOnboardError] = useState<string | null>(null);
   const [onboardBusy, setOnboardBusy] = useState(false);
   const [blindEndpoints, setBlindEndpoints] = useState<string[]>([]);
+  const [blindEndpointsCheckedKey, setBlindEndpointsCheckedKey] = useState<string | null>(null);
   const [openerStarter, setOpenerStarter] = useState<OpenerStarterAvailability | null>(null);
+  const [openerProbeCheckedKey, setOpenerProbeCheckedKey] = useState<string | null>(null);
   const [starterInviteCode, setStarterInviteCode] = useState('');
   const [starterInvitePreview, setStarterInvitePreview] = useState<InvitePreview | null>(null);
 
@@ -425,39 +427,62 @@ export default function DWebConnectPage() {
   // after first render.
 
   type OnboardingFunding =
-    | { source: 'none' }
-    | { source: 'opener' }
-    | { source: 'manual'; inviteCode: string };
+    | { source: 'none'; blindEndpointsCount: 0 }
+    | { source: 'opener'; blindEndpointsCount: number }
+    | { source: 'manual'; inviteCode: string; blindEndpointsCount: number };
 
   async function ensureOnboardingFundingReady(): Promise<OnboardingFunding> {
-    if (blindEndpoints.length === 0) {
-      return { source: 'none' };
+    const resolvedBlindEndpoints = blindEndpointsCheckedKey === defaultEndpointsKey
+      ? blindEndpoints
+      : await detectBlindTokenEndpoints(defaultDwnEndpoints);
+    if (blindEndpointsCheckedKey !== defaultEndpointsKey) {
+      setBlindEndpoints((prev) =>
+        prev.length === resolvedBlindEndpoints.length && prev.every((v, i) => v === resolvedBlindEndpoints[i])
+          ? prev
+          : resolvedBlindEndpoints,
+      );
+      setBlindEndpointsCheckedKey(defaultEndpointsKey);
     }
-    if (openerStarter && origin) {
-      return { source: 'opener' };
+    if (resolvedBlindEndpoints.length === 0) {
+      return { source: 'none', blindEndpointsCount: 0 };
+    }
+
+    let resolvedOpenerStarter = openerStarter;
+    const probeKey = `${origin}|${resolvedBlindEndpoints.length}`;
+    if (!resolvedOpenerStarter && origin && openerProbeCheckedKey !== probeKey) {
+      resolvedOpenerStarter = await probeOpenerStarterCredits(origin, resolvedBlindEndpoints.length);
+      setOpenerStarter(resolvedOpenerStarter);
+      setOpenerProbeCheckedKey(probeKey);
+    }
+    if (resolvedOpenerStarter && origin) {
+      return { source: 'opener', blindEndpointsCount: resolvedBlindEndpoints.length };
     }
     const trimmed = starterInviteCode.trim();
     if (!trimmed) {
       throw new Error(
-        `Enter an Enbox Node storage invite code first (${blindEndpoints.length} credits minimum for cloud nodes).`,
+        `Enter an Enbox Node storage invite code first (${resolvedBlindEndpoints.length} credits minimum for cloud nodes).`,
       );
     }
-    if (starterInvitePreview?.valid && starterInvitePreview.remainingUses > 0) {
-      return { source: 'manual', inviteCode: trimmed };
+    if (
+      starterInvitePreview?.valid
+      && starterInvitePreview.remainingUses > 0
+      && starterInvitePreview.credits >= resolvedBlindEndpoints.length
+    ) {
+      return { source: 'manual', inviteCode: trimmed, blindEndpointsCount: resolvedBlindEndpoints.length };
     }
     const preview = await previewInvite({ mintUrl: DEFAULT_MINT_URL, inviteCode: trimmed });
     if (!preview.valid || preview.remainingUses <= 0) {
       setStarterInvitePreview(null);
       throw new Error('This storage invite code is invalid, already used, or expired.');
     }
-    if (preview.credits < blindEndpoints.length) {
+    if (preview.credits < resolvedBlindEndpoints.length) {
       setStarterInvitePreview(null);
       throw new Error(
-        `This invite has ${preview.credits} credit${preview.credits === 1 ? '' : 's'}, but ${blindEndpoints.length} are needed for your cloud Enbox Nodes.`,
+        `This invite has ${preview.credits} credit${preview.credits === 1 ? '' : 's'}, but ${resolvedBlindEndpoints.length} are needed for your cloud Enbox Nodes.`,
       );
     }
     setStarterInvitePreview(preview);
-    return { source: 'manual', inviteCode: trimmed };
+    return { source: 'manual', inviteCode: trimmed, blindEndpointsCount: resolvedBlindEndpoints.length };
   }
 
   async function completeOnboardingAndConnect(
@@ -484,7 +509,7 @@ export default function DWebConnectPage() {
     let storageBlocksPerEndpoint: number | undefined;
     if (funding.source === 'opener') {
       setStatusMessage('Adding storage credits...');
-      const claim = await claimOpenerStarterCredits(origin, blindEndpoints.length);
+      const claim = await claimOpenerStarterCredits(origin, funding.blindEndpointsCount);
       await importMintCredits(liveAgent, {
         tokens: claim.tokens,
         mintUrl: claim.mintUrl || DEFAULT_MINT_URL,
@@ -496,14 +521,14 @@ export default function DWebConnectPage() {
         mintUrl: DEFAULT_MINT_URL,
         inviteCode: funding.inviteCode,
       });
-      storageBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, blindEndpoints.length);
+      storageBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, funding.blindEndpointsCount);
     }
 
     setStatusMessage('Setting up your profile...');
     storageBlocksPerEndpoint = await registerAgentDidForOnboarding({
       agent: liveAgent,
       dwnEndpoints: defaultDwnEndpoints,
-      blindEndpointsCount: blindEndpoints.length,
+      blindEndpointsCount: funding.blindEndpointsCount,
       totalBlocksPerEndpoint: storageBlocksPerEndpoint,
     });
     const identity = storageBlocksPerEndpoint
@@ -621,6 +646,7 @@ export default function DWebConnectPage() {
   useEffect(() => {
     if (!onboardingSupported) {
       setBlindEndpoints((prev) => (prev.length === 0 ? prev : []));
+      setBlindEndpointsCheckedKey(null);
       return;
     }
     const controller = new AbortController();
@@ -629,6 +655,7 @@ export default function DWebConnectPage() {
         setBlindEndpoints((prev) =>
           prev.length === found.length && prev.every((v, i) => v === found[i]) ? prev : found,
         );
+        setBlindEndpointsCheckedKey(defaultEndpointsKey);
       }
     });
     return () => { controller.abort(); };
@@ -639,12 +666,17 @@ export default function DWebConnectPage() {
   useEffect(() => {
     if (!onboardingSupported || !origin || blindEndpoints.length === 0) {
       setOpenerStarter((prev) => (prev === null ? prev : null));
+      setOpenerProbeCheckedKey(null);
       return;
     }
     let cancelled = false;
+    const probeKey = `${origin}|${blindEndpoints.length}`;
     setOpenerStarter(null);
     void probeOpenerStarterCredits(origin, blindEndpoints.length).then((avail) => {
-      if (!cancelled) setOpenerStarter(avail);
+      if (!cancelled) {
+        setOpenerStarter(avail);
+        setOpenerProbeCheckedKey(probeKey);
+      }
     });
     return () => { cancelled = true; };
   }, [onboardingSupported, origin, blindEndpoints.length]);

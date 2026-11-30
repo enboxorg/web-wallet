@@ -1353,7 +1353,9 @@ describe('AppConnectPage', () => {
         expect(mocks.autoCreateIdentity).toHaveBeenCalledWith(mocks.agent, ['https://dwn.example'], {
           storageBlocksPerEndpoint: 2,
         });
-        expect(await screen.findByText('1234')).toBeInTheDocument();
+        expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
+        await confirmMatchingSymbols();
+        expect(await screen.findByText('Connected!')).toBeInTheDocument();
       } finally {
         fetchSpy.mockRestore();
       }
