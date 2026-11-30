@@ -45,6 +45,8 @@ import {
 } from './auth-effects';
 import { runEnboxPromise, runEnboxSync } from './effect/runtime';
 import { queryKeys } from './queries/query-keys';
+import { ensureRegistrationForDids } from './registration';
+import { detectBlindTokenEndpoints } from '@/features/connect/starter-storage-handoff';
 
 const AUTH_FINALIZATION_TIMEOUT_MS = 10_000;
 const AUTH_SHUTDOWN_WAIT_TIMEOUT_MS = 3_000;
@@ -502,6 +504,27 @@ export const EnboxAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const session = await runEnboxPromise(
         restoreFromPhraseEffect(auth, recoveryPhrase, password, options),
       );
+
+      if (
+        options?.dwnEndpoints
+        && options.dwnEndpoints.length > 0
+        && session.agent.agentDid?.uri
+        && typeof session.agent.secrets?.get === 'function'
+      ) {
+        const normalized = normalizeDwnEndpoints(options.dwnEndpoints);
+        // On a fresh device restore there are no local blind-token credits yet, so
+        // only register non-blind-token override endpoints eagerly; blind-token
+        // endpoints preserve existing remote tenancy and can be topped up after unlock.
+        const blindOnly = new Set(await detectBlindTokenEndpoints(normalized));
+        const registerable = normalized.filter((ep) => !blindOnly.has(ep));
+        if (registerable.length > 0) {
+          await ensureRegistrationForDids(
+            session.agent,
+            registerable,
+            [session.agent.agentDid.uri],
+          );
+        }
+      }
 
       await finishAuthentication(auth, session.agent, password, signal);
     });

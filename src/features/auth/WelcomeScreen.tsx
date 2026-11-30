@@ -18,12 +18,16 @@ import { Button } from '@/components/ui/Button';
 import { PinInput } from '@/components/ui/PinInput';
 import { Loader } from '@/components/ui/Loader';
 import { DwnEndpointEditor } from '@/components/ui/DwnEndpointEditor';
+import { StarterStorageInviteBox } from '@/components/connect/StarterStorageInviteBox';
 import { PIN_LENGTH } from '@/lib/constants';
 import {
   getConfiguredDwnEndpoints,
   getDwnEndpointValidationError,
 } from '@/lib/dwn-endpoints';
 import { markJustOnboarded } from '@/lib/auto-identity';
+import type { InvitePreview } from '@/lib/blind-tokens';
+import { validateStarterInviteCode } from '@/features/connect/starter-storage-handoff';
+import { useBlindTokenEndpoints } from '@/features/connect/use-blind-token-endpoints';
 import {
   createPasskeyVault,
   isPasskeyVaultUnsupportedError,
@@ -34,7 +38,7 @@ import { EnboxLogo } from './EnboxLogo';
 import { cn } from '@/lib/utils';
 
 export interface WelcomeScreenProps {
-  onSetup: (password: string, dwnEndpoints: string[]) => Promise<string | undefined>;
+  onSetup: (password: string, dwnEndpoints: string[], inviteCode?: string) => Promise<string | undefined>;
   isLoading: boolean;
   error: string | null;
   onSwitchToRestore?: () => void;
@@ -51,14 +55,36 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [dwnEndpoints, setDwnEndpoints] = useState<string[]>(getConfiguredDwnEndpoints);
+  const { blindEndpoints, resolveBlindEndpoints } = useBlindTokenEndpoints(dwnEndpoints);
+  const [inviteCode, setInviteCode] = useState('');
+  const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
 
   const endpointsInvalid = getDwnEndpointValidationError(dwnEndpoints) !== null;
 
+  const ensureInviteReady = useCallback(async (): Promise<string | undefined> => {
+    const resolvedBlindEndpoints = await resolveBlindEndpoints();
+    if (resolvedBlindEndpoints.length === 0) return undefined;
+    try {
+      const validated = await validateStarterInviteCode({
+        inviteCode,
+        blindEndpointsCount: resolvedBlindEndpoints.length,
+        cachedPreview: invitePreview,
+      });
+      setInvitePreview(validated.preview);
+      return validated.inviteCode;
+    } catch (err) {
+      setInvitePreview(null);
+      throw err;
+    }
+  }, [inviteCode, invitePreview, resolveBlindEndpoints]);
+
   const finishSetup = useCallback(
-    async (password: string, viaPasskey: boolean) => {
-      setStatusMessage('Creating your wallet...');
+    async (password: string, viaPasskey: boolean, resolvedInvite?: string) => {
+      setStatusMessage(
+        resolvedInvite ? 'Creating your wallet and applying invite...' : 'Creating your wallet...',
+      );
       markJustOnboarded();
-      await onSetup(password, dwnEndpoints);
+      await (resolvedInvite ? onSetup(password, dwnEndpoints, resolvedInvite) : onSetup(password, dwnEndpoints));
       if (!viaPasskey) {
         markPinAuthMethod();
       }
@@ -72,7 +98,8 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
     setLocalError(null);
     setBusy(true);
     try {
-      await createPasskeyVault((password) => finishSetup(password, true));
+      const resolvedInvite = await ensureInviteReady();
+      await createPasskeyVault((password) => finishSetup(password, true, resolvedInvite));
     } catch (err) {
       setStatusMessage(null);
       if (isPasskeyVaultUnsupportedError(err)) {
@@ -86,7 +113,7 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
     } finally {
       setBusy(false);
     }
-  }, [busy, isLoading, finishSetup]);
+  }, [busy, isLoading, ensureInviteReady, finishSetup]);
 
   const handlePinCreated = useCallback((value: string) => {
     setPin(value);
@@ -103,7 +130,8 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
       setConfirmError(null);
       setBusy(true);
       try {
-        await finishSetup(pin, false);
+        const resolvedInvite = await ensureInviteReady();
+        await finishSetup(pin, false, resolvedInvite);
       } catch (err) {
         setStatusMessage(null);
         setLocalError(err instanceof Error ? err.message : 'Failed to create wallet');
@@ -113,7 +141,7 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
         setBusy(false);
       }
     },
-    [pin, finishSetup],
+    [pin, ensureInviteReady, finishSetup],
   );
 
   const displayedError = localError ?? error;
@@ -136,6 +164,19 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
                 One profile for all your apps, kept on your device.
               </p>
             </div>
+
+            {blindEndpoints.length > 0 && (
+              <StarterStorageInviteBox
+                blindEndpointCount={blindEndpoints.length}
+                inviteCode={inviteCode}
+                onInviteCodeChange={(code) => {
+                  setInviteCode(code);
+                  setLocalError(null);
+                }}
+                preview={invitePreview}
+                onPreviewChange={setInvitePreview}
+              />
+            )}
 
             <div className="flex w-full flex-col gap-3">
               <Button

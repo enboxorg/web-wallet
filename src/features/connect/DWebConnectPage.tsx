@@ -6,6 +6,7 @@ import type { ConnectPermissionRequest, ConnectRequest } from '@enbox/connect';
 
 import { Button } from '@/components/ui/Button';
 import { Loader } from '@/components/ui/Loader';
+import { StarterStorageOnboardingSection } from '@/components/connect/StarterStorageInviteBox';
 import {
   ConsentBrandBar,
   ConsentDecisionBar,
@@ -71,6 +72,15 @@ import {
   SLOW_APPROVAL_HINT,
   useSlowOperationHint,
 } from './connect-progress';
+import type { InvitePreview } from '@/lib/blind-tokens';
+import {
+  applyOnboardingStorageFunding,
+  claimOpenerStarterCredits,
+  probeOpenerStarterCredits,
+  validateStarterInviteCode,
+  type OpenerStarterAvailability,
+} from './starter-storage-handoff';
+import { useBlindTokenEndpoints } from './use-blind-token-endpoints';
 
 type Phase = 'waiting' | 'request' | 'connecting' | 'done' | 'error' | 'not-popup';
 
@@ -117,6 +127,10 @@ export default function DWebConnectPage() {
   const [onboardPinError, setOnboardPinError] = useState<string | null>(null);
   const [onboardError, setOnboardError] = useState<string | null>(null);
   const [onboardBusy, setOnboardBusy] = useState(false);
+  const [openerStarter, setOpenerStarter] = useState<OpenerStarterAvailability | null>(null);
+  const [openerProbeCheckedKey, setOpenerProbeCheckedKey] = useState<string | null>(null);
+  const [starterInviteCode, setStarterInviteCode] = useState('');
+  const [starterInvitePreview, setStarterInvitePreview] = useState<InvitePreview | null>(null);
 
   const isPopup = useMemo(() => !!window.opener, []);
   const permissions = connectRequest?.permissionRequests ?? EMPTY_PERMISSION_REQUESTS;
@@ -408,9 +422,45 @@ export default function DWebConnectPage() {
   // over the freshest request state, which arrives via the transport
   // after first render.
 
+  type OnboardingFunding =
+    | { source: 'none'; blindEndpointsCount: 0 }
+    | { source: 'opener'; blindEndpointsCount: number }
+    | { source: 'manual'; inviteCode: string; blindEndpointsCount: number };
+
+  async function ensureOnboardingFundingReady(): Promise<OnboardingFunding> {
+    const resolvedBlindEndpoints = await resolveBlindEndpoints();
+    if (resolvedBlindEndpoints.length === 0) {
+      return { source: 'none', blindEndpointsCount: 0 };
+    }
+
+    let resolvedOpenerStarter = openerStarter;
+    const probeKey = `${origin}|${resolvedBlindEndpoints.length}`;
+    if (!resolvedOpenerStarter && origin && openerProbeCheckedKey !== probeKey) {
+      resolvedOpenerStarter = await probeOpenerStarterCredits(origin, resolvedBlindEndpoints.length);
+      setOpenerStarter(resolvedOpenerStarter);
+      setOpenerProbeCheckedKey(probeKey);
+    }
+    if (resolvedOpenerStarter && origin) {
+      return { source: 'opener', blindEndpointsCount: resolvedBlindEndpoints.length };
+    }
+    try {
+      const validated = await validateStarterInviteCode({
+        inviteCode: starterInviteCode,
+        blindEndpointsCount: resolvedBlindEndpoints.length,
+        cachedPreview: starterInvitePreview,
+      });
+      setStarterInvitePreview(validated.preview);
+      return { source: 'manual', inviteCode: validated.inviteCode, blindEndpointsCount: resolvedBlindEndpoints.length };
+    } catch (err) {
+      setStarterInvitePreview(null);
+      throw err;
+    }
+  }
+
   async function completeOnboardingAndConnect(
     vaultPassword: string,
     viaPasskey: boolean,
+    funding: OnboardingFunding,
   ) {
     setPhase('connecting');
     setStatusMessage('Creating your wallet...');
@@ -428,8 +478,27 @@ export default function DWebConnectPage() {
       throw new Error('Wallet was created but could not be unlocked.');
     }
 
+    let storageFunding: Parameters<typeof applyOnboardingStorageFunding>[0]['funding'] = { source: 'none' };
+    if (funding.source === 'opener') {
+      setStatusMessage('Adding storage credits...');
+      const claim = await claimOpenerStarterCredits(origin, funding.blindEndpointsCount);
+      storageFunding = { source: 'tokens', claim };
+    } else if (funding.source === 'manual') {
+      storageFunding = { source: 'invite', inviteCode: funding.inviteCode };
+    }
+
+    const storageBlocksPerEndpoint = await applyOnboardingStorageFunding({
+      agent: liveAgent,
+      dwnEndpoints: defaultDwnEndpoints,
+      blindEndpointsCount: funding.blindEndpointsCount,
+      funding: storageFunding,
+      onStatus: setStatusMessage,
+    });
+
     setStatusMessage('Setting up your profile...');
-    const identity = await autoCreateIdentity(liveAgent, defaultDwnEndpoints);
+    const identity = storageBlocksPerEndpoint
+      ? await autoCreateIdentity(liveAgent, defaultDwnEndpoints, { storageBlocksPerEndpoint })
+      : await autoCreateIdentity(liveAgent, defaultDwnEndpoints);
     const approvalDid = identity.did.uri;
     // Standalone/popup onboarding runs without <WalletBackgroundServices>, so
     // update the identities cache immediately to prevent a stale empty [] read.
@@ -450,8 +519,9 @@ export default function DWebConnectPage() {
     setOnboardError(null);
     setOnboardBusy(true);
     try {
+      const funding = await ensureOnboardingFundingReady();
       await createPasskeyVault(
-        (password) => completeOnboardingAndConnect(password, true),
+        (password) => completeOnboardingAndConnect(password, true, funding),
       );
     } catch (err) {
       setPhase('request');
@@ -481,7 +551,8 @@ export default function DWebConnectPage() {
     setOnboardPinError(null);
     setOnboardBusy(true);
     try {
-      await completeOnboardingAndConnect(onboardPin, false);
+      const funding = await ensureOnboardingFundingReady();
+      await completeOnboardingAndConnect(onboardPin, false, funding);
     } catch (err) {
       setPhase('request');
       setStatusMessage('');
@@ -534,6 +605,29 @@ export default function DWebConnectPage() {
     && needsOnboarding
     && (connectRequest === undefined
       || connectRequest.supportedDidMethods.includes('did:dht'));
+
+  const { blindEndpoints, resolveBlindEndpoints } = useBlindTokenEndpoints(
+    defaultDwnEndpoints,
+    onboardingSupported,
+  );
+
+  useEffect(() => {
+    if (!onboardingSupported || !origin || blindEndpoints.length === 0) {
+      setOpenerStarter((prev) => (prev === null ? prev : null));
+      setOpenerProbeCheckedKey(null);
+      return;
+    }
+    let cancelled = false;
+    const probeKey = `${origin}|${blindEndpoints.length}`;
+    setOpenerStarter(null);
+    void probeOpenerStarterCredits(origin, blindEndpoints.length).then((avail) => {
+      if (!cancelled) {
+        setOpenerStarter(avail);
+        setOpenerProbeCheckedKey(probeKey);
+      }
+    });
+    return () => { cancelled = true; };
+  }, [onboardingSupported, origin, blindEndpoints.length]);
   const checkedModuleSetupStatuses = useModuleSetupStatuses(
     approvalDid,
     agent as NonNullable<typeof agent>,
@@ -717,11 +811,25 @@ export default function DWebConnectPage() {
                       : 'This sign-in requires an existing profile. Restore the wallet that owns it, or open the correct wallet, then try again.'}
                   </ConsentNotice>
                 ) : onboardingSupported ? (
-                  <ConsentOnboardingIntro>
-                    We'll set up your Enbox wallet and a fresh profile on this device,
-                    then connect it to {displayAppName ?? requesterLabel}. You can customise
-                    your profile any time.
-                  </ConsentOnboardingIntro>
+                  <div className="space-y-3">
+                    <ConsentOnboardingIntro>
+                      We&apos;ll set up your Enbox wallet and a fresh profile on this device,
+                      then connect it to {displayAppName ?? requesterLabel}. You can customise
+                      your profile any time.
+                    </ConsentOnboardingIntro>
+                    <StarterStorageOnboardingSection
+                      blindEndpointCount={blindEndpoints.length}
+                      starterStorageMbPerNode={openerStarter?.storageMbPerNode}
+                      appLabel={displayAppName ?? requesterLabel}
+                      inviteCode={starterInviteCode}
+                      onInviteCodeChange={(code) => {
+                        setStarterInviteCode(code);
+                        setOnboardError(null);
+                      }}
+                      preview={starterInvitePreview}
+                      onPreviewChange={setStarterInvitePreview}
+                    />
+                  </div>
                 ) : identityOptions.length > 0 ? (
                   <ConsentProfilePicker
                     id="dweb-connect-identity"

@@ -38,7 +38,11 @@ export type DeepLinkOutcome =
   };
 
 /** One deep-link ceremony: the fetch promise plus its settled outcome. */
-export type DeepLinkSession = { promise: Promise<DeepLinkOutcome>; settled?: DeepLinkOutcome };
+export type DeepLinkSession = {
+  promise: Promise<DeepLinkOutcome>;
+  settled?: DeepLinkOutcome;
+  starterHandoffToken?: string;
+};
 
 // Module-cached deep-link session. The sealed pointer is single-use and
 // the fragment is stripped from the URL after the first parse, so any
@@ -47,6 +51,26 @@ export type DeepLinkSession = { promise: Promise<DeepLinkOutcome>; settled?: Dee
 // must adopt the in-flight or fetched request instead of falling back
 // to the scanner or refetching a consumed pointer.
 let deepLinkSession: DeepLinkSession | undefined;
+let deepLinkStarterToken: string | undefined;
+
+const STARTER_HANDOFF_TOKEN_PATTERN = /^[A-Za-z0-9_.-]{12,320}$/;
+
+/** Extracts an optional starter storage handoff token (`?st=`) from a connect URL. */
+export function extractStarterHandoffToken(urlOrHref: string): string | undefined {
+  try {
+    const base = typeof window !== 'undefined' ? window.location.origin : 'https://wallet.enbox.id';
+    const parsed = new URL(urlOrHref, base);
+    const token = parsed.searchParams.get('st')?.trim();
+    return token && STARTER_HANDOFF_TOKEN_PATTERN.test(token) ? token : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Returns any starter storage handoff token captured from the current connect deep link. */
+export function getDeepLinkStarterToken(): string | undefined {
+  return deepLinkSession?.starterHandoffToken ?? deepLinkStarterToken;
+}
 
 /**
  * True when the current URL carries connect deep-link parameters.
@@ -90,11 +114,19 @@ export function primeConnectDeepLink(): DeepLinkSession | undefined {
     // Fall through to the invalid-URI outcome below.
   }
 
-  // Strip the sensitive fragment from the URL (and history) immediately.
+  const starterHandoffToken = extractStarterHandoffToken(window.location.href);
+  if (starterHandoffToken) {
+    deepLinkStarterToken = starterHandoffToken;
+  }
+
+  // Strip the sensitive fragment and single-use handoff token from the URL immediately.
+  const sanitizedUrl = new URL(window.location.href);
+  sanitizedUrl.searchParams.delete('st');
+  sanitizedUrl.hash = '';
   window.history.replaceState(
     window.history.state,
     '',
-    `${window.location.pathname}${window.location.search}`,
+    `${sanitizedUrl.pathname}${sanitizedUrl.search}`,
   );
 
   const promise: Promise<DeepLinkOutcome> = (async () => {
@@ -125,7 +157,7 @@ export function primeConnectDeepLink(): DeepLinkSession | undefined {
     }
   })();
 
-  const session: DeepLinkSession = { promise };
+  const session: DeepLinkSession = { promise, ...(starterHandoffToken ? { starterHandoffToken } : {}) };
   deepLinkSession = session;
   void promise.then((outcome) => {
     session.settled = outcome;
@@ -142,6 +174,7 @@ export function getConnectDeepLinkSession(): DeepLinkSession | undefined {
 /** Ends the deep-link ceremony (deny, done, or explicit retry). */
 export function clearDeepLinkSession(): void {
   deepLinkSession = undefined;
+  deepLinkStarterToken = undefined;
 }
 
 /** Test-only: reset the module session between cases. */

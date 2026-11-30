@@ -20,6 +20,8 @@ import type { Jwk } from '@enbox/crypto';
 
 import {
   clearDeepLinkSession,
+  extractStarterHandoffToken,
+  getDeepLinkStarterToken,
   hasActiveConnectDeepLink,
   primeConnectDeepLink,
   type DeepLinkOutcome,
@@ -28,6 +30,7 @@ import {
 import { Button } from '@/components/ui/Button';
 import { Loader } from '@/components/ui/Loader';
 import { ErrorAlert } from '@/components/ui/ErrorAlert';
+import { StarterStorageOnboardingSection } from '@/components/connect/StarterStorageInviteBox';
 import {
   PermissionDisplay,
 } from '@/components/connect/PermissionDisplay';
@@ -102,17 +105,22 @@ import {
   CONNECT_SESSION_APPROVAL_DEFAULT_TTL_SECONDS,
   resolveConnectSessionApprovalDurationSeconds,
 } from './connect-session-duration';
-import {
-  claimConnectDecision,
-  requireConnectApprovalContext,
-  resetConnectDecision,
-} from './connect-decision';
+import { claimConnectDecision, requireConnectApprovalContext, resetConnectDecision } from './connect-decision';
 import { getConnectErrorMessage } from './connect-error';
 import {
   formatConnectApprovalPhase,
   SLOW_APPROVAL_HINT,
   useSlowOperationHint,
 } from './connect-progress';
+import type { InvitePreview } from '@/lib/blind-tokens';
+import {
+  applyOnboardingStorageFunding,
+  claimRemoteStarterCredits,
+  probeRemoteStarterCredits,
+  validateStarterInviteCode,
+  type RemoteStarterAvailability,
+} from './starter-storage-handoff';
+import { useBlindTokenEndpoints } from './use-blind-token-endpoints';
 
 type Phase = 'loading' | 'scanning' | 'request' | 'verify' | 'authorizing' | 'connected' | 'error';
 
@@ -193,6 +201,11 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   const [onboardPinError, setOnboardPinError] = useState<string | null>(null);
   const [onboardError, setOnboardError] = useState<string | null>(null);
   const [onboardBusy, setOnboardBusy] = useState(false);
+  const [starterHandoffToken, setStarterHandoffToken] = useState<string | undefined>(() => getDeepLinkStarterToken());
+  const [remoteStarter, setRemoteStarter] = useState<RemoteStarterAvailability | null>(null);
+  const [remoteProbeCheckedToken, setRemoteProbeCheckedToken] = useState<string | null>(null);
+  const [starterInviteCode, setStarterInviteCode] = useState('');
+  const [starterInvitePreview, setStarterInvitePreview] = useState<InvitePreview | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -301,6 +314,34 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     && needsOnboarding
     && (connectionRequest === undefined
       || connectionRequest.supportedDidMethods.includes('did:dht'));
+
+  const { blindEndpoints, resolveBlindEndpoints } = useBlindTokenEndpoints(
+    defaultDwnEndpoints,
+    onboardingSupported,
+  );
+
+  useEffect(() => {
+    if (!onboardingSupported || !starterHandoffToken || blindEndpoints.length === 0) {
+      setRemoteStarter(null);
+      setRemoteProbeCheckedToken(null);
+      return;
+    }
+    const controller = new AbortController();
+    void probeRemoteStarterCredits(starterHandoffToken, undefined, controller.signal)
+      .then((found) => {
+        if (!controller.signal.aborted) {
+          setRemoteStarter(found);
+          setRemoteProbeCheckedToken(starterHandoffToken);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setRemoteStarter(null);
+          setRemoteProbeCheckedToken(starterHandoffToken);
+        }
+      });
+    return () => { controller.abort(); };
+  }, [onboardingSupported, starterHandoffToken, blindEndpoints.length]);
   const checkedModuleSetupStatuses = useModuleSetupStatuses(
     approvalDid,
     agent as NonNullable<typeof agent>,
@@ -617,6 +658,10 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
 
   async function processConnectUri(uri: string) {
     try {
+      const token = extractStarterHandoffToken(uri);
+      if (token) {
+        setStarterHandoffToken(token);
+      }
       const parsed = parseWalletConnectUri(uri);
       if (!parsed) {
         throw new Error('Invalid connection URI: missing request_uri or encryption_key');
@@ -646,6 +691,10 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     const adopt = (outcome: DeepLinkOutcome): void => {
       if (cancelled) return;
       setIsDeepLinkCeremony(true);
+      const deepLinkToken = session?.starterHandoffToken ?? getDeepLinkStarterToken();
+      if (deepLinkToken) {
+        setStarterHandoffToken((prev) => prev ?? deepLinkToken);
+      }
       if ('request' in outcome) {
         adoptConnectRequest(outcome.request, outcome.redirectOriginVerification);
       } else {
@@ -907,12 +956,58 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   // over the freshest request state, which arrives via the deep link
   // after first render.
 
+  type AppOnboardingFunding =
+    | { source: 'none'; blindEndpointsCount: 0 }
+    | { source: 'remote'; token: string; blindEndpointsCount: number }
+    | { source: 'manual'; inviteCode: string; blindEndpointsCount: number };
+
+  async function ensureOnboardingFundingReady(): Promise<AppOnboardingFunding> {
+    const resolvedBlindEndpoints = await resolveBlindEndpoints();
+    if (resolvedBlindEndpoints.length === 0) {
+      return { source: 'none', blindEndpointsCount: 0 };
+    }
+
+    let resolvedRemoteStarter = remoteStarter;
+    if (!resolvedRemoteStarter && starterHandoffToken && remoteProbeCheckedToken !== starterHandoffToken) {
+      resolvedRemoteStarter = await probeRemoteStarterCredits(starterHandoffToken);
+      setRemoteStarter(resolvedRemoteStarter);
+      setRemoteProbeCheckedToken(starterHandoffToken);
+    }
+    if (resolvedRemoteStarter && starterHandoffToken) {
+      return { source: 'remote', token: starterHandoffToken, blindEndpointsCount: resolvedBlindEndpoints.length };
+    }
+    try {
+      const validated = await validateStarterInviteCode({
+        inviteCode: starterInviteCode,
+        blindEndpointsCount: resolvedBlindEndpoints.length,
+        cachedPreview: starterInvitePreview,
+      });
+      setStarterInvitePreview(validated.preview);
+      return { source: 'manual', inviteCode: validated.inviteCode, blindEndpointsCount: resolvedBlindEndpoints.length };
+    } catch (err) {
+      setStarterInvitePreview(null);
+      throw err;
+    }
+  }
+
   async function completeOnboardingAndConnect(
     vaultPassword: string,
     viaPasskey: boolean,
+    funding: AppOnboardingFunding,
   ) {
     setPhase('authorizing');
     setStatusMessage('Creating your wallet...');
+
+    let remoteClaim: Awaited<ReturnType<typeof claimRemoteStarterCredits>> | undefined;
+    if (funding.source === 'remote') {
+      try {
+        remoteClaim = await claimRemoteStarterCredits(funding.token);
+      } catch (err) {
+        setRemoteStarter(null);
+        setStarterHandoffToken(undefined);
+        throw err;
+      }
+    }
 
     const recoveryPhrase = await connectVault(vaultPassword, defaultDwnEndpoints);
     if (!viaPasskey) {
@@ -927,8 +1022,22 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       throw new Error('Wallet was created but could not be unlocked.');
     }
 
+    const storageBlocksPerEndpoint = await applyOnboardingStorageFunding({
+      agent: liveAgent,
+      dwnEndpoints: defaultDwnEndpoints,
+      blindEndpointsCount: funding.blindEndpointsCount,
+      funding: remoteClaim
+        ? { source: 'tokens', claim: remoteClaim }
+        : funding.source === 'manual'
+          ? { source: 'invite', inviteCode: funding.inviteCode }
+          : { source: 'none' },
+      onStatus: setStatusMessage,
+    });
+
     setStatusMessage('Setting up your profile...');
-    const identity = await autoCreateIdentity(liveAgent, defaultDwnEndpoints);
+    const identity = storageBlocksPerEndpoint
+      ? await autoCreateIdentity(liveAgent, defaultDwnEndpoints, { storageBlocksPerEndpoint })
+      : await autoCreateIdentity(liveAgent, defaultDwnEndpoints);
     const approvalDid = identity.did.uri;
     // Standalone onboarding runs without <WalletBackgroundServices>, so update
     // the identities cache immediately to prevent AuthGate from reading a stale
@@ -954,8 +1063,9 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     setOnboardError(null);
     setOnboardBusy(true);
     try {
+      const funding = await ensureOnboardingFundingReady();
       await createPasskeyVault(
-        (password) => completeOnboardingAndConnect(password, true),
+        (password) => completeOnboardingAndConnect(password, true, funding),
       );
     } catch (err) {
       setPhase('request');
@@ -985,7 +1095,8 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     setOnboardPinError(null);
     setOnboardBusy(true);
     try {
-      await completeOnboardingAndConnect(onboardPin, false);
+      const funding = await ensureOnboardingFundingReady();
+      await completeOnboardingAndConnect(onboardPin, false, funding);
     } catch (err) {
       setPhase('request');
       setStatusMessage('Authorizing...');
@@ -1381,11 +1492,25 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                       : 'This sign-in requires an existing profile. Restore the wallet that owns it, or open the correct wallet, then try again.'}
                   </ConsentNotice>
                 ) : onboardingSupported ? (
-                  <ConsentOnboardingIntro>
-                    We'll set up your wallet and a fresh profile on this phone, then
-                    connect it to {displayAppName ?? 'the app'}. You can
-                    customise your profile any time.
-                  </ConsentOnboardingIntro>
+                  <div className="space-y-3">
+                    <ConsentOnboardingIntro>
+                      We&apos;ll set up your wallet and a fresh profile on this phone, then
+                      connect it to {displayAppName ?? 'the app'}. You can
+                      customise your profile any time.
+                    </ConsentOnboardingIntro>
+                    <StarterStorageOnboardingSection
+                      blindEndpointCount={blindEndpoints.length}
+                      starterStorageMbPerNode={remoteStarter?.storageMbPerNode}
+                      appLabel={displayAppName ?? 'app'}
+                      inviteCode={starterInviteCode}
+                      onInviteCodeChange={(code) => {
+                        setStarterInviteCode(code);
+                        setOnboardError(null);
+                      }}
+                      preview={starterInvitePreview}
+                      onPreviewChange={setStarterInvitePreview}
+                    />
+                  </div>
                 ) : identityOptions.length > 0 ? (
                   <ConsentProfilePicker
                     id="app-connect-identity"

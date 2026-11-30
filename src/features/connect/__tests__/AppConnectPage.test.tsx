@@ -78,6 +78,7 @@ const mocks = vi.hoisted(() => ({
   autoCreateIdentity: vi.fn(),
   createPasskeyVault: vi.fn(),
   publishWalletEvent: vi.fn(),
+  importMintCredits: vi.fn(),
   allPermissions: [] as any[],
   allPermissionsPending: false,
   allPermissionsError: false,
@@ -186,6 +187,11 @@ vi.mock('../cross-device-grants', async (importOriginal) => ({
 vi.mock('../module-install', async (importOriginal) => ({
   ...await importOriginal<typeof import('../module-install')>(),
   queryModuleSetupStatus: mocks.queryModuleSetupStatus,
+}));
+
+vi.mock('@/enbox/blind-token-vault', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/enbox/blind-token-vault')>(),
+  importMintCredits: mocks.importMintCredits,
 }));
 
 vi.mock('qr-scanner', () => ({
@@ -1287,6 +1293,72 @@ describe('AppConnectPage', () => {
 
       await screen.findByText(/None of your profiles are supported/i);
       expect(screen.queryByRole('button', { name: /create wallet & connect/i })).not.toBeInTheDocument();
+    });
+
+    it('auto-claims remote starter storage credits from ?st= handoff on QR onboarding without manual invite entry', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url === 'https://dwn.example/info') {
+          return new Response(
+            JSON.stringify({ registrationRequirements: ['blind-token-v1'] }),
+            { status: 200 },
+          );
+        }
+        if (url === 'https://api.briand.app/api/onboarding/storage-handoff/handoffToken123456' && (!init?.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify({
+              available: true,
+              claimed: false,
+              credits: 4,
+              blocksPerEndpoint: 2,
+              storageMbPerNode: 100,
+              expiresAt: '2026-12-01T00:00:00.000Z',
+            }),
+            { status: 200 },
+          );
+        }
+        if (url === 'https://api.briand.app/api/onboarding/storage-handoff/handoffToken123456/claim' && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              mintUrl: 'https://mint.enbox.id',
+              blocksPerEndpoint: 2,
+              tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('Not found', { status: 404 });
+      });
+
+      mocks.importMintCredits.mockResolvedValue(undefined);
+      try {
+        setPageUrl(`?st=handoffToken123456${DEEP_LINK_FRAGMENT}`);
+        renderWithProviders(<AppConnectPage />, {
+          initialRoute: `/connect/app?st=handoffToken123456${DEEP_LINK_FRAGMENT}`,
+        });
+
+        expect(await screen.findByText('Starter cloud storage ready')).toBeInTheDocument();
+        expect(screen.getByText('100 MiB/yr')).toBeInTheDocument();
+        expect(window.location.search).toBe('');
+        expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: /create wallet & connect/i }));
+
+        await waitFor(() => {
+          expect(mocks.importMintCredits).toHaveBeenCalledWith(mocks.agent, {
+            tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
+            mintUrl: 'https://mint.enbox.id',
+          });
+        });
+        expect(mocks.autoCreateIdentity).toHaveBeenCalledWith(mocks.agent, ['https://dwn.example'], {
+          storageBlocksPerEndpoint: 2,
+        });
+        expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
+        await confirmMatchingSymbols();
+        expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      } finally {
+        fetchSpy.mockRestore();
+      }
     });
   });
 

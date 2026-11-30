@@ -7,7 +7,6 @@ import { normalizeDwnEndpoints } from '@/lib/dwn-endpoints';
 import { withPromiseTimeout } from '@/lib/promise-timeout';
 import { DwnRegistrationError, sdkError } from './effect/errors';
 import { fetchWithEffectSignal, withNetworkPolicy } from './effect/network-policy';
-import { runEnboxPromise } from './effect/runtime';
 import { IDENTITY_SYNC_MODULES } from './modules';
 import type { WalletRestoreOptions } from './types';
 
@@ -61,12 +60,9 @@ export function createWalletAuthManagerEffect(
       const createPromise = AuthManager.create({
         identitySyncModules: IDENTITY_SYNC_MODULES,
         // AuthManager owns background sync startup and session-bound cleanup.
+        // Tenant registration (including blind-token-v1 DWNs whose credits are
+        // claimed after vault initialization) is handled by `src/enbox/registration.ts`.
         sync: 'live',
-        registration: {
-          onProviderAuthRequired: (request: ProviderAuthParams) =>
-            runEnboxPromise(resolveProviderAuthEffect(request)),
-          persistTokens: true,
-        },
       });
       return withPromiseTimeout(
         () => createPromise,
