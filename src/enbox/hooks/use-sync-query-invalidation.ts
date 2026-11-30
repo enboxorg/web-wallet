@@ -26,6 +26,7 @@ import {
 } from '../effect/wallet-events';
 
 const INVALIDATION_DEBOUNCE_MS = 250;
+const RESUME_PULL_COOLDOWN_MS = 5_000;
 
 type PendingInvalidations = {
   identities: boolean;
@@ -385,6 +386,32 @@ export function useSyncQueryInvalidation(
 
     if (typeof agentDid === 'string' && agentDid.length > 0) {
       void includeAgentDwnWakes(agentDid);
+    }
+
+    if (typeof window !== 'undefined') {
+      let lastResumePullAt = 0;
+      const pullOnResume = (): void => {
+        if (cancelled) {
+          return;
+        }
+        const now = Date.now();
+        if (now - lastResumePullAt < RESUME_PULL_COOLDOWN_MS) {
+          return;
+        }
+        lastResumePullAt = now;
+        void currentAgent.sync.sync('pull').catch(() => {});
+      };
+      const onVisibilityChange = (): void => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+          pullOnResume();
+        }
+      };
+      window.addEventListener('focus', pullOnResume);
+      document?.addEventListener('visibilitychange', onVisibilityChange);
+      removeListeners.push(() => {
+        window.removeEventListener('focus', pullOnResume);
+        document?.removeEventListener('visibilitychange', onVisibilityChange);
+      });
     }
 
     const subscriptions = identityTargets.map(

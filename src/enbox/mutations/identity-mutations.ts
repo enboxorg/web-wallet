@@ -25,6 +25,7 @@ import { installModulesEffect } from '../modules';
 import { ensureIdentitySyncOptionsEffect } from '../identity-sync';
 import { ensureRegistrationEffect } from '../registration';
 import { normalizeDwnEndpoints, WALLET_URL } from '@/lib/dwn-endpoints';
+import { withPromiseTimeout } from '@/lib/promise-timeout';
 import {
   DuplicateIdentityError,
   IdentityNotFoundError,
@@ -89,6 +90,20 @@ function rollbackLocalIdentityEffect(did: string, cause: unknown) {
     ))),
     Effect.flatMap(() => Effect.fail(cause)),
   );
+}
+
+function pushIdentityChangesBestEffortEffect(did: string, timeoutMs = 4_000) {
+  return Effect.gen(function* () {
+    const agent = yield* CurrentAgent;
+    yield* Effect.tryPromise({
+      try: () => withPromiseTimeout(
+        () => agent.sync.sync('push', { did }),
+        timeoutMs,
+        () => new Error('Identity sync push timed out'),
+      ),
+      catch: (err) => err,
+    }).pipe(Effect.catchAll(() => Effect.void));
+  });
 }
 
 function createProfileApi(enbox: Enbox) {
@@ -326,6 +341,10 @@ export function createIdentityEffect(params: CreateIdentityParams) {
         // 8. Create wallet record
         yield* createWalletRecordBestEffortEffect(did, 'Failed to create wallet record:');
 
+        // Push initial profile/avatar/hero immediately so connected apps (and
+        // popups that close right after approval) see the new profile in real time.
+        yield* pushIdentityChangesBestEffortEffect(did);
+
         yield* publishWalletEvent({ _tag: 'identity.created', did });
         yield* publishWalletEvent({
           _tag     : 'identity.profile.updated',
@@ -442,6 +461,8 @@ export function updateIdentityProfileEffect(params: UpdateIdentityProfileParams)
           }
         }
       }
+
+      void agent.sync.sync('push', { did: params.did }).catch(() => {});
 
       yield* publishWalletEvent({
         _tag     : 'identity.profile.updated',
