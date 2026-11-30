@@ -487,7 +487,7 @@ export function approveConnectRequestEffect(
   handshakeKey: Jwk,
   approvedSessionTtlSeconds: number,
   approvedModuleOverrides: readonly string[] = [],
-  options?: ConnectApprovalOptions,
+  options?: Pick<ConnectApprovalOptions, 'onProgress'>,
 ) {
   const prepared = captureApprovalInput('connect.submitConnectResponse', () => {
     // Only the original fetched object carries the verified relay origin.
@@ -511,7 +511,6 @@ export function approveConnectRequestEffect(
       providerDid: selectedDid,
       approvedSessionTtlSeconds,
       ...(options?.onProgress === undefined ? {} : { onProgress: options.onProgress }),
-      ...(options?.afterPrimaryApproval === undefined ? {} : { afterPrimaryApproval: options.afterPrimaryApproval }),
     };
   });
   return Effect.flatMap(prepared, (captured) =>
@@ -526,7 +525,7 @@ export function approveConnectRequest(
   approvedSessionTtlSeconds: number,
   agent: EnboxAgent,
   approvedModuleOverrides: readonly string[] = [],
-  options?: ConnectApprovalOptions,
+  options?: Pick<ConnectApprovalOptions, 'onProgress'>,
 ): Promise<ConnectRequest> {
   return runEnboxPromise(
     approveConnectRequestEffect(

@@ -23,16 +23,14 @@ import { AuthenticationDisplay } from '@/components/connect/AuthenticationDispla
 import { RenewSessionDisplay } from '@/components/connect/RenewSessionDisplay';
 import { RefreshUnavailableDisplay } from '@/components/connect/RefreshUnavailableDisplay';
 import { ModuleOverrideConfirmDialog } from '@/components/connect/ModuleOverrideConfirmDialog';
-import { CrossDeviceSyncOption } from '@/components/connect/CrossDeviceSyncOption';
+import { CrossDeviceSyncOptions } from '@/components/connect/CrossDeviceSyncOption';
 import { useAuth } from '@/enbox/hooks/use-auth';
 import { useAuthStore } from '@/stores/auth-store';
 import { useBackupSeedStore } from '@/stores/backup-seed-store';
 import { useIdentities } from '@/enbox/hooks/use-identities';
 import { queryKeys } from '@/enbox/queries/query-keys';
 import { useAllPermissions } from '@/enbox/hooks/use-all-permissions';
-import { usePermissions } from '@/enbox/hooks/use-permissions';
 import { truncateDid } from '@/lib/utils';
-import { getScopeLabel } from '@/lib/module-names';
 import { autoCreateIdentity } from '@/lib/auto-identity';
 import {
   createPasskeyVault,
@@ -42,11 +40,8 @@ import {
 import { runEnboxPromise } from '@/enbox/effect/runtime';
 import { publishWalletEvent } from '@/enbox/effect/wallet-events';
 import { approvePopupConnectRequest, assertConnectAuthenticationOrigin, isTrustedDappOrigin } from './connect-kernel';
-import {
-  applyCrossDeviceGrants,
-  planOriginGrantFanOut,
-  planOriginGrantInheritance,
-} from './cross-device-grants';
+import { invalidateConnectApprovalQueries } from './cross-device-grants';
+import { useCrossDeviceGrants } from './use-cross-device-grants';
 import {
   isDidSupportedByRequest,
   preflightConnectRequest,
@@ -115,8 +110,6 @@ export default function DWebConnectPage() {
   // definition, plus the final confirmation gate before the reconfigure runs.
   const [overrideAcknowledged, setOverrideAcknowledged] = useState(false);
   const [showOverrideConfirm, setShowOverrideConfirm] = useState(false);
-  const [inheritExistingAccess, setInheritExistingAccess] = useState(true);
-  const [syncToOtherDevices, setSyncToOtherDevices] = useState(true);
 
   // Inline onboarding state (no wallet yet)
   const [onboardStep, setOnboardStep] = useState<OnboardStep>('idle');
@@ -198,46 +191,20 @@ export default function DWebConnectPage() {
   const approvalDid = isRefresh
     ? (refreshReady ? refreshDetection.pinnedOwnerDid ?? '' : '')
     : nonRefreshApprovalDid;
-  const {
-    data: selectedPermissions,
-    isLoading: selectedPermissionsLoading,
-  } = usePermissions(
-    connectRequest === undefined || authenticationOnly ? '' : approvalDid,
-    { activeOnly: true },
-  );
-
-  const inheritancePlan = useMemo(() => {
-    if (isRefresh || authenticationOnly || needsOnboarding || !approvalDid || !origin) return undefined;
-    return planOriginGrantInheritance({
-      verifiedOrigin       : origin,
-      activePermissions    : selectedPermissions,
-      requestedPermissions : permissions,
-    });
-  }, [approvalDid, authenticationOnly, isRefresh, needsOnboarding, origin, permissions, selectedPermissions]);
-
-  const inheritedModuleItems = useMemo(
-    () => (inheritancePlan?.modules ?? []).map((item) => ({
-      moduleUri        : item.moduleUri,
-      actions          : [...new Set(item.scopes.map((scope) => getScopeLabel(scope)))],
-      extendsRequested : item.extendsRequested,
-    })),
-    [inheritancePlan],
-  );
-
-  const fanOutPlan = useMemo(() => {
-    const fanOutRequests = isRefresh
-      ? (refreshSplit?.added ?? EMPTY_PERMISSION_REQUESTS)
-      : permissions;
-    if (authenticationOnly || needsOnboarding || !approvalDid || !origin || !fanOutRequests.length) {
-      return undefined;
-    }
-    return planOriginGrantFanOut({
-      verifiedOrigin       : origin,
-      activePermissions    : selectedPermissions,
-      excludeDelegateDid   : isRefresh ? connectRequest?.delegateDid : undefined,
-      requestedPermissions : fanOutRequests,
-    });
-  }, [approvalDid, authenticationOnly, connectRequest?.delegateDid, isRefresh, needsOnboarding, origin, permissions, refreshSplit, selectedPermissions]);
+  const crossDevice = useCrossDeviceGrants({
+    canVerifyOrigin        : true,
+    candidateOrigin        : origin,
+    fetchActivePermissions : true,
+    isRefresh,
+    refreshDetection,
+    refreshSplit,
+    allPermissionsData     : allPermissions.data,
+    authenticationOnly,
+    needsOnboarding,
+    approvalDid,
+    request                : connectRequest,
+    requestedPermissions   : permissions,
+  });
 
   // Auto-select first identity
   useEffect(() => {
@@ -259,8 +226,6 @@ export default function DWebConnectPage() {
   useEffect(() => {
     setOverrideAcknowledged(false);
     setShowOverrideConfirm(false);
-    setInheritExistingAccess(true);
-    setSyncToOtherDevices(true);
   }, [approvalDid, connectRequest]);
 
   // Not opened as a popup
@@ -362,28 +327,14 @@ export default function DWebConnectPage() {
       // session revocation grants, and returns the sealed response for the
       // transport to post back.
       const overrides = overrideAcknowledged ? overridableModules : [];
-      const shouldInherit = activeRequest.requestType !== 'authenticate'
-        && inheritExistingAccess
-        && (inheritancePlan?.modules.length ?? 0) > 0;
-      const shouldFanOut = activeRequest.requestType !== 'authenticate'
-        && syncToOtherDevices
-        && (fanOutPlan?.targets.length ?? 0) > 0;
-      const afterPrimaryApproval = (shouldInherit || shouldFanOut)
-        ? async ({ delegateDid }: { delegateDid: string }) => {
-          await applyCrossDeviceGrants({
-            agent                     : liveAgent,
-            ownerDid                  : approveAsDid,
-            verifiedOrigin            : transport.dappOrigin,
-            approvedSessionTtlSeconds : sessionDurationSeconds,
-            primaryDelegateDid        : delegateDid,
-            primaryRequest            : activeRequest,
-            approvedModuleOverrides   : overrides,
-            inheritance               : shouldInherit ? inheritancePlan : undefined,
-            fanOut                    : shouldFanOut ? fanOutPlan : undefined,
-            onProgress                : (label) => setStatusMessage(label),
-          });
-        }
-        : undefined;
+      const afterPrimaryApproval = crossDevice.buildAfterPrimaryApproval({
+        agent                     : liveAgent,
+        ownerDid                  : approveAsDid,
+        approvedSessionTtlSeconds : sessionDurationSeconds,
+        primaryRequest            : activeRequest,
+        approvedModuleOverrides   : overrides,
+        onProgress                : (label) => setStatusMessage(label),
+      });
 
       setStatusMessage(
         activeRequest.requestType === 'authenticate' ? 'Confirming sign-in...' : 'Authorizing...',
@@ -419,10 +370,7 @@ export default function DWebConnectPage() {
       // delivered success with an error screen.
       try {
         if (activeRequest.requestType !== 'authenticate') {
-          void queryClient?.invalidateQueries({ queryKey: queryKeys.identities.permissions(approveAsDid) });
-          void queryClient?.invalidateQueries({ queryKey: queryKeys.identities.permissionHistory(approveAsDid) });
-          void queryClient?.invalidateQueries({ queryKey: queryKeys.identities.modules(approveAsDid) });
-          void queryClient?.invalidateQueries({ queryKey: queryKeys.identities.activity(approveAsDid) });
+          invalidateConnectApprovalQueries(queryClient, approveAsDid);
           void runEnboxPromise(publishWalletEvent({
             _tag         : 'connect.approved',
             origin,
@@ -576,8 +524,8 @@ export default function DWebConnectPage() {
   // ── Derived display values ────────────────────────────────────
 
   const existingSessions = useMemo(() =>
-    findMatchingActiveConnectSessions(selectedPermissions, { origin, appName }),
-  [selectedPermissions, origin, appName]);
+    findMatchingActiveConnectSessions(crossDevice.activePermissions, { origin, appName }),
+  [crossDevice.activePermissions, origin, appName]);
   const slowConnectHint = useSlowOperationHint(phase === 'connecting');
   // Auto-created identities are did:dht — only offer inline onboarding
   // when the requester accepts that method.
@@ -608,10 +556,6 @@ export default function DWebConnectPage() {
     moduleSetupStatuses,
     overrideAcknowledged ? new Set(overridableModules) : new Set(),
   );
-  const crossDeviceCheckPending = !authenticationOnly
-    && !needsOnboarding
-    && Boolean(approvalDid)
-    && selectedPermissionsLoading;
   const requesterLabel = origin || 'Unknown origin';
   const hasDataAccess = permissions.some((permission) => permission.permissionScopes.length > 0);
   const requestSummary = authenticationOnly
@@ -747,35 +691,22 @@ export default function DWebConnectPage() {
             )}
 
             {isRefresh ? (
-              <>
-                <RenewSessionDisplay
-                  appName={displayAppName ?? 'this app'}
-                  permissions={permissions}
-                  detection={refreshDetection}
-                  lookupPending={refreshLookupPending}
-                  lookupError={refreshLookupError}
-                  ownerLabel={refreshOwnerOption?.label}
-                  ownerSupported={refreshOwnerOption !== undefined}
-                  moduleSetupStatuses={moduleSetupStatuses}
-                  requesterLabel={requesterLabel}
-                  sessionDurationSeconds={sessionDurationSeconds}
-                  requestedSessionTtlSeconds={connectRequest?.requestedSessionTtlSeconds}
-                  onSessionDurationSecondsChange={setSessionDurationSeconds}
-                  onRetryModuleSetup={() => setModuleSetupRetryKey((key) => key + 1)}
-                  split={refreshSplit}
-                />
-
-                {!authenticationOnly && !needsOnboarding && approvalDid && fanOutPlan && fanOutPlan.targets.length > 0 && (
-                  <CrossDeviceSyncOption
-                    mode="fanout"
-                    originDisplay={originDisplay}
-                    deviceCount={fanOutPlan.targets.length}
-                    moduleUris={fanOutPlan.moduleUris}
-                    checked={syncToOtherDevices}
-                    onChange={setSyncToOtherDevices}
-                  />
-                )}
-              </>
+              <RenewSessionDisplay
+                appName={displayAppName ?? 'this app'}
+                permissions={permissions}
+                detection={refreshDetection}
+                lookupPending={refreshLookupPending}
+                lookupError={refreshLookupError}
+                ownerLabel={refreshOwnerOption?.label}
+                ownerSupported={refreshOwnerOption !== undefined}
+                moduleSetupStatuses={moduleSetupStatuses}
+                requesterLabel={requesterLabel}
+                sessionDurationSeconds={sessionDurationSeconds}
+                requestedSessionTtlSeconds={connectRequest?.requestedSessionTtlSeconds}
+                onSessionDurationSecondsChange={setSessionDurationSeconds}
+                onRetryModuleSetup={() => setModuleSetupRetryKey((key) => key + 1)}
+                split={refreshSplit}
+              />
             ) : (
               <>
                 {/* Identity section */}
@@ -821,27 +752,6 @@ export default function DWebConnectPage() {
                   />
                 )}
 
-                {!authenticationOnly && !needsOnboarding && approvalDid && inheritedModuleItems.length > 0 && (
-                  <CrossDeviceSyncOption
-                    mode="inherit"
-                    originDisplay={originDisplay}
-                    inheritedModules={inheritedModuleItems}
-                    checked={inheritExistingAccess}
-                    onChange={setInheritExistingAccess}
-                  />
-                )}
-
-                {!authenticationOnly && !needsOnboarding && approvalDid && fanOutPlan && fanOutPlan.targets.length > 0 && (
-                  <CrossDeviceSyncOption
-                    mode="fanout"
-                    originDisplay={originDisplay}
-                    deviceCount={fanOutPlan.targets.length}
-                    moduleUris={fanOutPlan.moduleUris}
-                    checked={syncToOtherDevices}
-                    onChange={setSyncToOtherDevices}
-                  />
-                )}
-
                 <ModuleOverrideConfirmDialog
                   open={showOverrideConfirm}
                   modules={overridableModules}
@@ -853,6 +763,8 @@ export default function DWebConnectPage() {
                 />
               </>
             )}
+
+            <CrossDeviceSyncOptions {...crossDevice.optionsProps} />
 
             {onboardError && (
               <p className="text-center text-sm text-error" role="alert">
@@ -897,7 +809,7 @@ export default function DWebConnectPage() {
                       ? setShowOverrideConfirm(true)
                       : handleApprove()
                   }
-                  disabled={!approvalDid || !moduleSetupReady || crossDeviceCheckPending || (isRefresh && !refreshReady)}
+                  disabled={!approvalDid || !moduleSetupReady || crossDevice.checkPending || (isRefresh && !refreshReady)}
                 >
                   <Check className="size-4" />
                   {isRefresh

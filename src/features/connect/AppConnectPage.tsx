@@ -36,7 +36,7 @@ import { RenewSessionDisplay } from '@/components/connect/RenewSessionDisplay';
 import { RefreshUnavailableDisplay } from '@/components/connect/RefreshUnavailableDisplay';
 import { ModuleOverrideConfirmDialog } from '@/components/connect/ModuleOverrideConfirmDialog';
 import { VerificationEmojiGrid } from '@/components/connect/VerificationEmojiGrid';
-import { CrossDeviceSyncOption } from '@/components/connect/CrossDeviceSyncOption';
+import { CrossDeviceSyncOptions } from '@/components/connect/CrossDeviceSyncOption';
 import {
   ConsentDecisionBar,
   ConsentNotice,
@@ -66,23 +66,20 @@ import {
   type ConnectApprovalOptions,
 } from './connect-kernel';
 import {
-  applyCrossDeviceGrants,
+  invalidateConnectApprovalQueries,
   isVerifiedOriginSession,
   normalizeVerifiedOrigin,
-  planOriginGrantFanOut,
-  planOriginGrantInheritance,
 } from './cross-device-grants';
+import { useCrossDeviceGrants } from './use-cross-device-grants';
 import { useAuth } from '@/enbox/hooks/use-auth';
 import { useAuthStore } from '@/stores/auth-store';
 import { useBackupSeedStore } from '@/stores/backup-seed-store';
 import { useIdentities } from '@/enbox/hooks/use-identities';
 import { queryKeys } from '@/enbox/queries/query-keys';
 import { useAllPermissions } from '@/enbox/hooks/use-all-permissions';
-import { usePermissions } from '@/enbox/hooks/use-permissions';
 import { runEnboxPromise } from '@/enbox/effect/runtime';
 import { publishWalletEvent } from '@/enbox/effect/wallet-events';
 import { cn, truncateDid } from '@/lib/utils';
-import { getScopeLabel } from '@/lib/module-names';
 import { sanitizeDisplayText } from '@/lib/display-text';
 import { autoCreateIdentity } from '@/lib/auto-identity';
 import {
@@ -189,8 +186,6 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   // definition, plus the final confirmation gate before the reconfigure runs.
   const [overrideAcknowledged, setOverrideAcknowledged] = useState(false);
   const [showOverrideConfirm, setShowOverrideConfirm] = useState(false);
-  const [inheritExistingAccess, setInheritExistingAccess] = useState(true);
-  const [syncToOtherDevices, setSyncToOtherDevices] = useState(true);
 
   // Inline onboarding state (no wallet yet — deep-link arrivals only)
   const [onboardStep, setOnboardStep] = useState<OnboardStep>('idle');
@@ -283,107 +278,21 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     ? (refreshReady ? refreshDetection.pinnedOwnerDid ?? '' : '')
     : nonRefreshApprovalDid;
 
-  const verifiedOrigin = useMemo(() => {
-    if (!isRedirectReply || !redirectOriginVerified || !redirectTargetOrigin) {
-      return undefined;
-    }
-    const normalizedRedirectOrigin = normalizeVerifiedOrigin(redirectTargetOrigin);
-    if (!normalizedRedirectOrigin) return undefined;
-    if (isRefresh && refreshDetection.matchState === 'matched') {
-      const matchedSession = refreshDetection.matchedSession?.session;
-      if (
-        isVerifiedOriginSession(matchedSession)
-        && normalizeVerifiedOrigin(matchedSession?.origin) !== normalizedRedirectOrigin
-      ) {
-        return undefined;
-      }
-    }
-    return normalizedRedirectOrigin;
-  }, [isRedirectReply, isRefresh, redirectOriginVerified, redirectTargetOrigin, refreshDetection]);
-  const verifiedOriginDisplay = verifiedOrigin
-    ? verifiedOrigin.replace(/^https:\/\//i, '')
-    : undefined;
-
-  const {
-    data: selectedPermissions,
-    isLoading: selectedPermissionsLoading,
-  } = usePermissions(
-    connectionRequest === undefined || authenticationOnly || !isRedirectReply ? '' : approvalDid,
-    { activeOnly: true },
-  );
-
-  const inheritancePlan = useMemo(() => {
-    if (
-      isRefresh
-      || authenticationOnly
-      || needsOnboarding
-      || !isRedirectReply
-      || !redirectOriginVerified
-      || !verifiedOrigin
-      || !approvalDid
-    ) {
-      return undefined;
-    }
-    return planOriginGrantInheritance({
-      verifiedOrigin,
-      activePermissions    : selectedPermissions,
-      requestedPermissions : permissionRequests,
-    });
-  }, [
-    approvalDid,
-    authenticationOnly,
-    isRedirectReply,
+  const crossDevice = useCrossDeviceGrants({
+    canVerifyOrigin        : isRedirectReply && redirectOriginVerified,
+    candidateOrigin        : redirectTargetOrigin,
+    originCheckPending     : isRedirectReply && redirectOriginCheckPending,
+    fetchActivePermissions : isRedirectReply,
     isRefresh,
-    needsOnboarding,
-    permissionRequests,
-    redirectOriginVerified,
-    selectedPermissions,
-    verifiedOrigin,
-  ]);
-
-  const inheritedModuleItems = useMemo(
-    () => (inheritancePlan?.modules ?? []).map((item) => ({
-      moduleUri        : item.moduleUri,
-      actions          : [...new Set(item.scopes.map((scope) => getScopeLabel(scope)))],
-      extendsRequested : item.extendsRequested,
-    })),
-    [inheritancePlan],
-  );
-
-  const fanOutPlan = useMemo(() => {
-    const fanOutRequests = isRefresh
-      ? (refreshSplit?.added ?? EMPTY_PERMISSION_REQUESTS)
-      : permissionRequests;
-    if (
-      authenticationOnly
-      || needsOnboarding
-      || !isRedirectReply
-      || !redirectOriginVerified
-      || !verifiedOrigin
-      || !approvalDid
-      || !fanOutRequests.length
-    ) {
-      return undefined;
-    }
-    return planOriginGrantFanOut({
-      verifiedOrigin,
-      activePermissions    : selectedPermissions,
-      excludeDelegateDid   : isRefresh ? connectionRequest?.delegateDid : undefined,
-      requestedPermissions : fanOutRequests,
-    });
-  }, [
-    approvalDid,
-    authenticationOnly,
-    connectionRequest?.delegateDid,
-    isRedirectReply,
-    isRefresh,
-    needsOnboarding,
-    permissionRequests,
-    redirectOriginVerified,
+    refreshDetection,
     refreshSplit,
-    selectedPermissions,
-    verifiedOrigin,
-  ]);
+    allPermissionsData     : allPermissions.data,
+    authenticationOnly,
+    needsOnboarding,
+    approvalDid,
+    request                : connectionRequest,
+    requestedPermissions   : permissionRequests,
+  });
 
   // Auto-created profiles use did:dht — only offer inline onboarding
   // when the requester accepts that method.
@@ -412,9 +321,6 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     moduleSetupStatuses,
     overrideAcknowledged ? new Set(overridableModules) : new Set(),
   );
-  const crossDeviceCheckPending = isRedirectReply
-    && !needsOnboarding
-    && (redirectOriginCheckPending || (!authenticationOnly && Boolean(approvalDid) && selectedPermissionsLoading));
 
   // Auto-select first identity
   useEffect(() => {
@@ -434,8 +340,6 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   useEffect(() => {
     setOverrideAcknowledged(false);
     setShowOverrideConfirm(false);
-    setInheritExistingAccess(true);
-    setSyncToOtherDevices(true);
   }, [approvalDid, connectionRequest]);
 
   // Navigation guard during connect flow
@@ -797,37 +701,28 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
         activeRequest.requestType === 'authenticate' ? 'Confirming sign-in...' : 'Authorizing...',
       );
       const overrides = overrideAcknowledged ? overridableModules : [];
-      const shouldInherit = activeRequest.requestType !== 'authenticate'
-        && params.mode === 'redirect'
-        && redirectOriginVerified
-        && verifiedOrigin !== undefined
-        && inheritExistingAccess
-        && (inheritancePlan?.modules.length ?? 0) > 0;
-      const shouldFanOut = activeRequest.requestType !== 'authenticate'
-        && params.mode === 'redirect'
-        && redirectOriginVerified
-        && verifiedOrigin !== undefined
-        && syncToOtherDevices
-        && (fanOutPlan?.targets.length ?? 0) > 0;
-      const afterPrimaryApproval = (shouldInherit || shouldFanOut) && verifiedOrigin
-        ? async ({ delegateDid }: { delegateDid: string }) => {
-          await applyCrossDeviceGrants({
-            agent                     : liveAgent,
-            ownerDid                  : approveAsDid,
-            verifiedOrigin,
-            approvedSessionTtlSeconds : sessionDurationSeconds,
-            primaryDelegateDid        : delegateDid,
-            primaryRequest            : activeRequest,
-            approvedModuleOverrides   : overrides,
-            inheritance               : shouldInherit ? inheritancePlan : undefined,
-            fanOut                    : shouldFanOut ? fanOutPlan : undefined,
-            onProgress                : (label) => setStatusMessage(label),
-          });
-        }
+      const afterPrimaryApproval = params.mode === 'redirect'
+        ? crossDevice.buildAfterPrimaryApproval({
+          agent                     : liveAgent,
+          ownerDid                  : approveAsDid,
+          approvedSessionTtlSeconds : sessionDurationSeconds,
+          primaryRequest            : activeRequest,
+          approvedModuleOverrides   : overrides,
+          onProgress                : (label) => setStatusMessage(label),
+        })
         : undefined;
+      const matchedSession = refreshDetection.matchedSession?.session;
+      const matchedRefreshOriginVerified = !isRefresh
+        || (
+          refreshDetection.matchState === 'matched'
+          && isVerifiedOriginSession(matchedSession, { allowLocalHttp: true })
+          && normalizeVerifiedOrigin(matchedSession?.origin, { allowLocalHttp: true })
+            === redirectTargetOrigin
+        );
       const verifiedRedirectOrigin = params.mode === 'redirect'
         && redirectOriginVerified
         && redirectTargetOrigin
+        && matchedRefreshOriginVerified
         ? redirectTargetOrigin
         : undefined;
       const approvalOptions: ConnectApprovalOptions = {
@@ -864,7 +759,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
           sessionDurationSeconds,
           liveAgent,
           overrides,
-          approvalOptions,
+          { onProgress: approvalOptions.onProgress },
         );
       }
 
@@ -873,10 +768,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       // remain an additional best-effort invalidation path.
       try {
         if (completedRequest.requestType !== 'authenticate') {
-          void queryClient.invalidateQueries({ queryKey: queryKeys.identities.permissions(approveAsDid) });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.identities.permissionHistory(approveAsDid) });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.identities.modules(approveAsDid) });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.identities.activity(approveAsDid) });
+          invalidateConnectApprovalQueries(queryClient, approveAsDid);
           void runEnboxPromise(publishWalletEvent({
             _tag         : 'connect.approved',
             origin       : (params.mode === 'redirect' ? redirectTargetOrigin : undefined)
@@ -1463,35 +1355,22 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
             )}
 
             {isRefresh ? (
-              <>
-                <RenewSessionDisplay
-                  appName={displayAppName ?? 'this app'}
-                  permissions={connectionRequest.permissionRequests}
-                  detection={refreshDetection}
-                  lookupPending={refreshLookupPending}
-                  lookupError={refreshLookupError}
-                  ownerLabel={refreshOwnerOption?.label}
-                  ownerSupported={refreshOwnerOption !== undefined}
-                  moduleSetupStatuses={moduleSetupStatuses}
-                  requesterLabel={accessRequesterLabel}
-                  sessionDurationSeconds={sessionDurationSeconds}
-                  requestedSessionTtlSeconds={connectionRequest.requestedSessionTtlSeconds}
-                  onSessionDurationSecondsChange={setSessionDurationSeconds}
-                  onRetryModuleSetup={() => setModuleSetupRetryKey((key) => key + 1)}
-                  split={refreshSplit}
-                />
-
-                {!authenticationOnly && !needsOnboarding && isRedirectReply && redirectOriginVerified && verifiedOriginDisplay && approvalDid && fanOutPlan && fanOutPlan.targets.length > 0 && (
-                  <CrossDeviceSyncOption
-                    mode="fanout"
-                    originDisplay={verifiedOriginDisplay}
-                    deviceCount={fanOutPlan.targets.length}
-                    moduleUris={fanOutPlan.moduleUris}
-                    checked={syncToOtherDevices}
-                    onChange={setSyncToOtherDevices}
-                  />
-                )}
-              </>
+              <RenewSessionDisplay
+                appName={displayAppName ?? 'this app'}
+                permissions={connectionRequest.permissionRequests}
+                detection={refreshDetection}
+                lookupPending={refreshLookupPending}
+                lookupError={refreshLookupError}
+                ownerLabel={refreshOwnerOption?.label}
+                ownerSupported={refreshOwnerOption !== undefined}
+                moduleSetupStatuses={moduleSetupStatuses}
+                requesterLabel={accessRequesterLabel}
+                sessionDurationSeconds={sessionDurationSeconds}
+                requestedSessionTtlSeconds={connectionRequest.requestedSessionTtlSeconds}
+                onSessionDurationSecondsChange={setSessionDurationSeconds}
+                onRetryModuleSetup={() => setModuleSetupRetryKey((key) => key + 1)}
+                split={refreshSplit}
+              />
             ) : (
               <>
                 {/* Identity section */}
@@ -1536,27 +1415,6 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                   />
                 )}
 
-                {!authenticationOnly && !needsOnboarding && isRedirectReply && redirectOriginVerified && verifiedOriginDisplay && approvalDid && inheritedModuleItems.length > 0 && (
-                  <CrossDeviceSyncOption
-                    mode="inherit"
-                    originDisplay={verifiedOriginDisplay}
-                    inheritedModules={inheritedModuleItems}
-                    checked={inheritExistingAccess}
-                    onChange={setInheritExistingAccess}
-                  />
-                )}
-
-                {!authenticationOnly && !needsOnboarding && isRedirectReply && redirectOriginVerified && verifiedOriginDisplay && approvalDid && fanOutPlan && fanOutPlan.targets.length > 0 && (
-                  <CrossDeviceSyncOption
-                    mode="fanout"
-                    originDisplay={verifiedOriginDisplay}
-                    deviceCount={fanOutPlan.targets.length}
-                    moduleUris={fanOutPlan.moduleUris}
-                    checked={syncToOtherDevices}
-                    onChange={setSyncToOtherDevices}
-                  />
-                )}
-
                 <ModuleOverrideConfirmDialog
                   open={showOverrideConfirm}
                   modules={overridableModules}
@@ -1568,6 +1426,8 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                 />
               </>
             )}
+
+            <CrossDeviceSyncOptions {...crossDevice.optionsProps} />
 
             {onboardError && (
               <p className="text-center text-sm text-error" role="alert">
@@ -1613,7 +1473,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                       ? setShowOverrideConfirm(true)
                       : handleApproveAction()
                   }
-                  disabled={!approvalDid || !moduleSetupReady || crossDeviceCheckPending || (isRefresh && !refreshReady)}
+                  disabled={!approvalDid || !moduleSetupReady || crossDevice.checkPending || (isRefresh && !refreshReady)}
                 >
                   <Check className="size-4" />
                   {isRefresh

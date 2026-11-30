@@ -63,6 +63,7 @@ const mocks = vi.hoisted(() => ({
   },
   approveConnectRequest: vi.fn(),
   approveRedirectConnectRequest: vi.fn(),
+  applyCrossDeviceGrants: vi.fn(),
   denyConnectRequest: vi.fn(),
   fetchConnectRequest: vi.fn(),
   navigateToRedirectReturn: vi.fn(),
@@ -167,6 +168,11 @@ vi.mock('../connect-kernel', async (importOriginal) => ({
   waitForRelayCompletion: mocks.waitForRelayCompletion,
 }));
 
+vi.mock('../cross-device-grants', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../cross-device-grants')>(),
+  applyCrossDeviceGrants: (...args: unknown[]) => mocks.applyCrossDeviceGrants(...args),
+}));
+
 vi.mock('../module-install', async (importOriginal) => ({
   ...await importOriginal<typeof import('../module-install')>(),
   queryModuleSetupStatus: mocks.queryModuleSetupStatus,
@@ -265,6 +271,11 @@ describe('AppConnectPage', () => {
     mocks.publishWalletEvent.mockReturnValue(Effect.void);
     mocks.startRelayVerificationHandshake.mockResolvedValue(makeVerificationHandshake());
     mocks.verifyRedirectAppOrigin.mockResolvedValue({ origin: 'https://app.example', verified: false });
+    mocks.applyCrossDeviceGrants.mockResolvedValue({
+      inheritedModules : [],
+      fanOutSucceeded  : 0,
+      fanOutFailed     : 0,
+    });
     mocks.waitForRelayCompletion.mockResolvedValue(false);
     mocks.allPermissions = [];
     mocks.allPermissionsPending = false;
@@ -1688,6 +1699,18 @@ describe('AppConnectPage', () => {
           afterPrimaryApproval   : expect.any(Function),
         }),
       ));
+
+      const options = mocks.approveRedirectConnectRequest.mock.calls[0][5];
+      await options.afterPrimaryApproval({ delegateDid: 'did:jwk:new-mobile-device' });
+      expect(mocks.applyCrossDeviceGrants).toHaveBeenCalledWith(expect.objectContaining({
+        ownerDid                : 'did:dht:alice',
+        verifiedOrigin          : 'https://notes.example',
+        primaryDelegateDid      : 'did:jwk:new-mobile-device',
+        approvedModuleOverrides : [],
+        inheritance             : expect.objectContaining({
+          modules: [expect.objectContaining({ moduleUri: 'https://enbox.id/modules/places/v1' })],
+        }),
+      }));
     });
 
     it('never offers cross-device inheritance for unverified direct_post QR requests', async () => {
@@ -1791,7 +1814,7 @@ describe('AppConnectPage', () => {
       expect(mocks.approveRedirectConnectRequest.mock.calls[0][5]?.afterPrimaryApproval).toBeUndefined();
     });
 
-    it('offers fan-out on verified redirect refresh and blocks it when redirect is unverified or cross-origin (M1)', async () => {
+    it('offers fan-out on verified redirect refresh and blocks it when redirect is unverified, cross-origin, or matched to a relay session', async () => {
       const refreshPermissions = [
         {
           id          : 'grant-req',
@@ -1840,7 +1863,7 @@ describe('AppConnectPage', () => {
       }];
       mocks.permissions = refreshPermissions;
 
-      // 1. Verified same-origin redirect refresh -> offers fan-out
+      // 1. Verified same-origin redirect refresh -> offers fan-out and invokes applyCrossDeviceGrants
       setPageUrl(DEEP_LINK_FRAGMENT);
       mocks.fetchConnectRequest.mockResolvedValue(refreshRedirectRequest);
       mocks.verifyRedirectAppOrigin.mockResolvedValue({ origin: 'https://notes.example', verified: true });
@@ -1859,10 +1882,23 @@ describe('AppConnectPage', () => {
       await waitFor(() => expect(allow).toBeEnabled());
       fireEvent.click(allow);
       await waitFor(() => expect(mocks.approveRedirectConnectRequest).toHaveBeenCalledOnce());
-      expect(typeof mocks.approveRedirectConnectRequest.mock.calls[0][5]?.afterPrimaryApproval).toBe('function');
+      const verifiedOptions = mocks.approveRedirectConnectRequest.mock.calls[0][5];
+      expect(verifiedOptions?.verifiedRedirectOrigin).toBe('https://notes.example');
+      expect(typeof verifiedOptions?.afterPrimaryApproval).toBe('function');
+
+      await verifiedOptions.afterPrimaryApproval({ delegateDid: 'did:jwk:mobile-delegate' });
+      expect(mocks.applyCrossDeviceGrants).toHaveBeenCalledWith(expect.objectContaining({
+        ownerDid                : 'did:dht:alice',
+        verifiedOrigin          : 'https://notes.example',
+        primaryDelegateDid      : 'did:jwk:mobile-delegate',
+        approvedModuleOverrides : [],
+        fanOut                  : expect.objectContaining({
+          targets: [expect.objectContaining({ delegateDid: 'did:jwk:desktop-sibling' })],
+        }),
+      }));
       unmountVerified();
 
-      // 2. Unverified redirect refresh -> NEVER renders checkbox or attaches fan-out
+      // 2. Unverified redirect refresh -> NEVER renders checkbox, attaches fan-out, or stamps verifiedRedirectOrigin
       vi.clearAllMocks();
       __resetDeepLinkSessionForTests();
       setPageUrl(DEEP_LINK_FRAGMENT);
@@ -1880,9 +1916,10 @@ describe('AppConnectPage', () => {
       fireEvent.click(unverifiedAllow);
       await waitFor(() => expect(mocks.approveRedirectConnectRequest).toHaveBeenCalledOnce());
       expect(mocks.approveRedirectConnectRequest.mock.calls[0][5]?.afterPrimaryApproval).toBeUndefined();
+      expect(mocks.approveRedirectConnectRequest.mock.calls[0][5]?.verifiedRedirectOrigin).toBeUndefined();
       unmountUnverified();
 
-      // 3. Cross-origin verified redirect refresh -> NEVER renders fan-out checkbox
+      // 3. Cross-origin verified redirect refresh -> NEVER renders fan-out checkbox, attaches fan-out, or stamps verifiedRedirectOrigin
       vi.clearAllMocks();
       __resetDeepLinkSessionForTests();
       const crossOriginRequest = {
@@ -1895,14 +1932,54 @@ describe('AppConnectPage', () => {
       setPageUrl(DEEP_LINK_FRAGMENT);
       mocks.fetchConnectRequest.mockResolvedValue(crossOriginRequest);
       mocks.verifyRedirectAppOrigin.mockResolvedValue({ origin: 'https://other.example', verified: true });
+      mocks.approveRedirectConnectRequest.mockResolvedValue({
+        request   : crossOriginRequest,
+        returnUrl : 'https://other.example/connect-callback#enbox_state=state-1&enbox_key=secret-key',
+      });
 
-      renderWithProviders(<AppConnectPage standalone />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
+      const { unmount: unmountCrossOrigin } = renderWithProviders(<AppConnectPage standalone />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
       const crossOriginAllow = await screen.findByRole('button', { name: 'Allow access' });
       await waitFor(() => expect(crossOriginAllow).toBeEnabled());
       expect(screen.queryByRole('checkbox', { name: /other active/i })).not.toBeInTheDocument();
+      fireEvent.click(crossOriginAllow);
+      await waitFor(() => expect(mocks.approveRedirectConnectRequest).toHaveBeenCalledOnce());
+      expect(mocks.approveRedirectConnectRequest.mock.calls[0][5]?.afterPrimaryApproval).toBeUndefined();
+      expect(mocks.approveRedirectConnectRequest.mock.calls[0][5]?.verifiedRedirectOrigin).toBeUndefined();
+      unmountCrossOrigin();
+
+      // 4. Verified redirect refresh of an unverified relay session -> NEVER promotes to postMessage or offers fan-out
+      vi.clearAllMocks();
+      __resetDeepLinkSessionForTests();
+      mocks.allPermissions = [{
+        ownerDid    : 'did:dht:alice',
+        permissions : [
+          {
+            ...refreshPermissions[0],
+            connectSession: { ...refreshPermissions[0].connectSession, transport: 'relay' },
+          },
+          refreshPermissions[1],
+        ],
+        revokedGrantIds: [],
+      }];
+      setPageUrl(DEEP_LINK_FRAGMENT);
+      mocks.fetchConnectRequest.mockResolvedValue(refreshRedirectRequest);
+      mocks.verifyRedirectAppOrigin.mockResolvedValue({ origin: 'https://notes.example', verified: true });
+      mocks.approveRedirectConnectRequest.mockResolvedValue({
+        request   : refreshRedirectRequest,
+        returnUrl : 'https://notes.example/connect-callback#enbox_state=state-1&enbox_key=secret-key',
+      });
+
+      renderWithProviders(<AppConnectPage standalone />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
+      const relayRefreshAllow = await screen.findByRole('button', { name: 'Allow access' });
+      await waitFor(() => expect(relayRefreshAllow).toBeEnabled());
+      expect(screen.queryByRole('checkbox', { name: /other active/i })).not.toBeInTheDocument();
+      fireEvent.click(relayRefreshAllow);
+      await waitFor(() => expect(mocks.approveRedirectConnectRequest).toHaveBeenCalledOnce());
+      expect(mocks.approveRedirectConnectRequest.mock.calls[0][5]?.afterPrimaryApproval).toBeUndefined();
+      expect(mocks.approveRedirectConnectRequest.mock.calls[0][5]?.verifiedRedirectOrigin).toBeUndefined();
     });
 
-    it('never offers cross-device fan-out for direct_post QR refreshes even when a verified-origin session exists (H1)', async () => {
+    it('never offers cross-device fan-out for direct_post QR refreshes even when a verified-origin session exists', async () => {
       const qrRefreshRequest = {
         ...connectRequest,
         requestType : 'refresh' as const,
@@ -1969,7 +2046,7 @@ describe('AppConnectPage', () => {
       expect(await screen.findByText('Connected!')).toBeInTheDocument();
     });
 
-    it('keeps Approve disabled while manifest verification is pending on a redirect request (H2)', async () => {
+    it('keeps Approve disabled while manifest verification is pending on a redirect request', async () => {
       let resolveManifest!: (value: { origin: string; verified: boolean }) => void;
       mocks.verifyRedirectAppOrigin.mockImplementation(
         () => new Promise<{ origin: string; verified: boolean }>((resolve) => {

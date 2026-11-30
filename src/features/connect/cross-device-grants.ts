@@ -1,5 +1,5 @@
+import type { QueryClient } from '@tanstack/react-query';
 import {
-  DwnPermissionsModule,
   executeConnectApproval,
   type ConnectSessionMetadata,
   type DwnModuleDefinition,
@@ -9,21 +9,20 @@ import {
 import type { ConnectPermissionRequest, ConnectRequest } from '@enbox/connect';
 
 import { fetchModules } from '@/enbox/queries/identity-queries';
+import { queryKeys } from '@/enbox/queries/query-keys';
 import type { EnboxAgent } from '@/enbox/types';
 import { buildPermissionSections } from '@/features/identities/tabs/permission-sessions';
 import { isTrustedDappOrigin } from './connect-kernel';
+import { scopeCovers } from './connect-refresh';
+import {
+  isSupportedConnectGrantScope,
+  type ConnectGrantScopeShape,
+} from './connect-request-preflight';
+import { stripWalletManagedEncryptionKeys } from './module-install';
 
 export const MAX_CROSS_DEVICE_FANOUT_TARGETS = 10;
 export const CROSS_DEVICE_FANOUT_BUDGET_MS = 15_000;
 const CROSS_DEVICE_FANOUT_CONCURRENCY = 2;
-
-type ScopeShape = DwnPermissionScope & {
-  interface: string;
-  method: string;
-  module?: string;
-  modulePath?: string;
-  contextId?: string;
-};
 
 export interface InheritedModulePlan {
   moduleUri: string;
@@ -62,14 +61,6 @@ type PrimaryConnectRequest = Pick<
   'appName' | 'appIcon' | 'applicationId' | 'clientMetadata'
 >;
 
-export function stripWalletManagedEncryptionKeys(definition: DwnModuleDefinition): DwnModuleDefinition {
-  return JSON.parse(
-    JSON.stringify(definition, (key, value: unknown): unknown =>
-      key === '$keyAgreement' || key === '$encryption' ? undefined : value,
-    ),
-  ) as DwnModuleDefinition;
-}
-
 export function normalizeVerifiedOrigin(
   origin: string | undefined,
   options?: { allowLocalHttp?: boolean },
@@ -97,35 +88,7 @@ export function isVerifiedOriginSession(
   );
 }
 
-function isSupportedConnectGrantScope(scope: unknown): scope is ScopeShape {
-  if (!scope || typeof scope !== 'object') return false;
-  const candidate = scope as Partial<ScopeShape>;
-  if (typeof candidate.interface !== 'string' || typeof candidate.method !== 'string') return false;
-  if (typeof candidate.module !== 'string' || candidate.module.length === 0) return false;
-  if (candidate.module === DwnPermissionsModule.uri) return false;
-
-  const method = candidate.method as string;
-  if (candidate.interface === 'Records') {
-    return method === 'Read' || method === 'Write' || method === 'Delete';
-  }
-  if (candidate.interface === 'Messages') {
-    return method === 'Read';
-  }
-  if (candidate.interface === 'Modules') {
-    return method === 'Query';
-  }
-  return false;
-}
-
-function scopeCovers(granted: ScopeShape, requested: ScopeShape): boolean {
-  if (granted.interface !== requested.interface || granted.method !== requested.method) return false;
-  if (granted.module !== undefined && granted.module !== requested.module) return false;
-  if (granted.modulePath !== undefined && granted.modulePath !== requested.modulePath) return false;
-  if (granted.contextId !== undefined && granted.contextId !== requested.contextId) return false;
-  return true;
-}
-
-function scopeKey(scope: ScopeShape): string {
+function scopeKey(scope: ConnectGrantScopeShape): string {
   return JSON.stringify([
     scope.interface,
     scope.method,
@@ -138,8 +101,8 @@ function scopeKey(scope: ScopeShape): string {
 function activeGrantsForGroup(
   grants: readonly DwnPermissionGrant[],
   nowMs: number,
-): ScopeShape[] {
-  const scopes: ScopeShape[] = [];
+): ConnectGrantScopeShape[] {
+  const scopes: ConnectGrantScopeShape[] = [];
   for (const grant of grants) {
     const expiresAt = Date.parse(grant.dateExpires);
     if (!Number.isFinite(expiresAt) || expiresAt <= nowMs) continue;
@@ -192,7 +155,7 @@ export function planOriginGrantInheritance(params: {
       .map((req) => req.moduleDefinition.module),
   );
 
-  const dedupedByKey = new Map<string, ScopeShape>();
+  const dedupedByKey = new Map<string, ConnectGrantScopeShape>();
   for (const sessionGroup of matchingSessions) {
     for (const scope of activeGrantsForGroup(sessionGroup.grants, nowMs)) {
       if (requestedScopes.some((requested) => scopeCovers(requested, scope))) continue;
@@ -305,6 +268,17 @@ export function planOriginGrantFanOut(params: {
     targets,
     moduleUris     : [...moduleUriSet],
   };
+}
+
+export function invalidateConnectApprovalQueries(
+  queryClient: QueryClient | null | undefined,
+  ownerDid: string,
+): void {
+  if (!queryClient || !ownerDid) return;
+  void queryClient.invalidateQueries({ queryKey: queryKeys.identities.permissions(ownerDid) });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.identities.permissionHistory(ownerDid) });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.identities.modules(ownerDid) });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.identities.activity(ownerDid) });
 }
 
 /**

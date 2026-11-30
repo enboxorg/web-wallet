@@ -33,6 +33,7 @@ const mocks = vi.hoisted(() => {
     firstTime: false,
     transport,
     permissions: [] as any[],
+    permissionsByDid: undefined as Record<string, any[]> | undefined,
     permissionsLoading: false,
     allPermissions: [] as any[],
     allPermissionsPending: false,
@@ -90,7 +91,7 @@ vi.mock('@/enbox/hooks/use-all-permissions', () => ({
 
 vi.mock('@/enbox/hooks/use-permissions', () => ({
   usePermissions: (did: string) => ({
-    data      : did ? mocks.permissions : [],
+    data      : did ? (mocks.permissionsByDid?.[did] ?? mocks.permissions) : [],
     isLoading : did ? mocks.permissionsLoading : false,
     isError   : false,
   }),
@@ -223,6 +224,7 @@ describe('DWebConnectPage', () => {
     mocks.queryModuleSetupStatus.mockResolvedValue('install');
     mocks.publishWalletEvent.mockReturnValue(Effect.void);
     mocks.permissions = [];
+    mocks.permissionsByDid = undefined;
     mocks.permissionsLoading = false;
     mocks.allPermissions = [];
     mocks.allPermissionsPending = false;
@@ -1135,7 +1137,7 @@ describe('DWebConnectPage', () => {
     }));
   });
 
-  it('does not offer fan-out on a pure renewal refresh without added scopes (M5)', async () => {
+  it('does not offer fan-out on a pure renewal refresh without added scopes', async () => {
     mocks.transport.awaitRequest.mockResolvedValue({
       ...connectRequest(),
       requestType : 'refresh',
@@ -1167,7 +1169,7 @@ describe('DWebConnectPage', () => {
     expect(mocks.approvePopupConnectRequest.mock.calls[0][6]?.afterPrimaryApproval).toBeUndefined();
   });
 
-  it('keeps Approve disabled while active permissions for cross-device sync are loading (H2)', async () => {
+  it('keeps Approve disabled while active permissions for cross-device sync are loading', async () => {
     mocks.permissionsLoading = true;
     const view = render(<DWebConnectPage />);
 
@@ -1177,5 +1179,130 @@ describe('DWebConnectPage', () => {
     mocks.permissionsLoading = false;
     view.rerender(<DWebConnectPage />);
     await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled());
+  });
+
+  it('supports simultaneous inheritance and fan-out while toggling one option independently', async () => {
+    mocks.permissions = [
+      {
+        ...existingSessionGrant('did:dht:alice', 'did:jwk:dev-a'),
+        id    : 'grant-notes',
+        scope : { interface: 'Records', method: 'Read', module: 'https://example.com/modules/notes' },
+      },
+    ];
+
+    render(<DWebConnectPage />);
+
+    const inheritBox = await screen.findByRole('checkbox', {
+      name: /Also carry over 1 previously approved collection for app\.example/i,
+    });
+    const fanOutBox = await screen.findByRole('checkbox', {
+      name: /Also approve on your 1 other active app\.example device/i,
+    });
+    expect(inheritBox).toBeChecked();
+    expect(fanOutBox).toBeChecked();
+
+    // Uncheck fan-out only — inheritance must remain active on approval.
+    fireEvent.click(fanOutBox);
+    expect(inheritBox).toBeChecked();
+    expect(fanOutBox).not.toBeChecked();
+
+    const approve = await screen.findByRole('button', { name: 'Approve' });
+    await waitFor(() => expect(approve).toBeEnabled());
+    fireEvent.click(approve);
+
+    await waitFor(() => expect(mocks.approvePopupConnectRequest).toHaveBeenCalledOnce());
+    const options = mocks.approvePopupConnectRequest.mock.calls[0][6];
+    expect(typeof options?.afterPrimaryApproval).toBe('function');
+
+    await options.afterPrimaryApproval({ delegateDid: 'did:jwk:new-device' });
+    expect(mocks.applyCrossDeviceGrants).toHaveBeenCalledWith(expect.objectContaining({
+      inheritance : expect.objectContaining({
+        modules: [expect.objectContaining({ moduleUri: 'https://example.com/modules/notes' })],
+      }),
+      fanOut      : undefined,
+    }));
+  });
+
+  it('resets unchecked cross-device options when switching the selected profile', async () => {
+    mocks.identities = [
+      { did: { uri: 'did:dht:alice' }, metadata: { name: 'Alice' } },
+      { did: { uri: 'did:dht:bob' }, metadata: { name: 'Bob' } },
+    ];
+    mocks.permissionsByDid = {
+      'did:dht:alice': [{
+        ...existingSessionGrant('did:dht:alice', 'did:jwk:alice-dev'),
+        id    : 'grant-alice-notes',
+        scope : { interface: 'Records', method: 'Read', module: 'https://example.com/modules/notes' },
+      }],
+      'did:dht:bob': [{
+        ...existingSessionGrant('did:dht:bob', 'did:jwk:bob-dev'),
+        id    : 'grant-bob-places',
+        scope : { interface: 'Records', method: 'Read', module: 'https://example.com/modules/places' },
+      }],
+    };
+
+    render(<DWebConnectPage />);
+
+    const inheritBox = await screen.findByRole('checkbox', {
+      name: /Also carry over 1 previously approved collection for app\.example/i,
+    });
+    const fanOutBox = await screen.findByRole('checkbox', {
+      name: /Also approve on your 1 other active app\.example device/i,
+    });
+    fireEvent.click(inheritBox);
+    fireEvent.click(fanOutBox);
+    expect(inheritBox).not.toBeChecked();
+    expect(fanOutBox).not.toBeChecked();
+
+    fireEvent.change(screen.getByLabelText('Approve as profile'), {
+      target: { value: 'did:dht:bob' },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('example.com/modules/places')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('checkbox', {
+      name: /Also carry over 1 previously approved collection for app\.example/i,
+    })).toBeChecked();
+    expect(screen.getByRole('checkbox', {
+      name: /Also approve on your 1 other active app\.example device/i,
+    })).toBeChecked();
+  });
+
+  it('does not offer fan-out on popup refresh when the matched session used unverified relay transport', async () => {
+    mocks.transport.awaitRequest.mockResolvedValue({
+      ...connectRequest(),
+      requestType : 'refresh',
+      delegateDid : 'did:jwk:relay-device',
+    });
+    const relayGrant = {
+      ...existingSessionGrant('did:dht:alice', 'did:jwk:relay-device'),
+      id             : 'grant-relay',
+      scope          : { interface: 'Records', method: 'Read', module: 'https://example.com/modules/profile' },
+      connectSession : {
+        ...existingSessionGrant('did:dht:alice', 'did:jwk:relay-device').connectSession,
+        transport: 'relay',
+      },
+    };
+    const verifiedSibling = {
+      ...existingSessionGrant('did:dht:alice', 'did:jwk:verified-sibling'),
+      id    : 'grant-sibling',
+      scope : { interface: 'Records', method: 'Read', module: 'https://example.com/modules/profile' },
+    };
+    mocks.allPermissions = [{
+      ownerDid        : 'did:dht:alice',
+      permissions     : [relayGrant, verifiedSibling],
+      revokedGrantIds : [],
+    }];
+
+    render(<DWebConnectPage />);
+
+    const allow = await screen.findByRole('button', { name: 'Allow access' });
+    await waitFor(() => expect(allow).toBeEnabled());
+    expect(screen.queryByRole('checkbox', { name: /other active/i })).not.toBeInTheDocument();
+
+    fireEvent.click(allow);
+    await waitFor(() => expect(mocks.approvePopupConnectRequest).toHaveBeenCalledOnce());
+    expect(mocks.approvePopupConnectRequest.mock.calls[0][6]?.afterPrimaryApproval).toBeUndefined();
   });
 });

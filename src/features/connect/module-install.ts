@@ -29,6 +29,15 @@ function containsWalletManagedKeyAgreement(value: unknown): boolean {
   );
 }
 
+/** Strips wallet-derived `$keyAgreement` and `$encryption` metadata from a module definition. */
+export function stripWalletManagedEncryptionKeys(definition: DwnModuleDefinition): DwnModuleDefinition {
+  return JSON.parse(
+    JSON.stringify(definition, (key, value: unknown): unknown =>
+      key === '$keyAgreement' || key === '$encryption' ? undefined : value,
+    ),
+  ) as DwnModuleDefinition;
+}
+
 function isNormalizedModuleUri(module: string): boolean {
   try {
     const url = new URL(module);
@@ -106,9 +115,7 @@ export async function queryModuleSetupStatus(
     inspection = await inspectConnectModule({
       agent,
       ownerDid: selectedDid,
-      definition: JSON.parse(JSON.stringify(inspection.installedDefinition, (key, value) =>
-        key === '$keyAgreement' || key === '$encryption' ? undefined : value
-      )) as DwnModuleDefinition,
+      definition: stripWalletManagedEncryptionKeys(inspection.installedDefinition),
     });
     return inspection.status;
   }

@@ -3,8 +3,10 @@ import type { ConnectPermissionRequest, ConnectRequest } from '@enbox/connect';
 
 import {
   buildPermissionSections,
+  type PermissionApprovalBundle,
   type PermissionSessionGroup,
 } from '@/features/identities/tabs/permission-sessions';
+import type { ConnectGrantScopeShape } from './connect-request-preflight';
 import { formatList } from '@/components/connect/connect-scope-display';
 import { nameForRequestedModule } from '@/lib/module-names';
 
@@ -147,12 +149,48 @@ export function detectConnectRefresh(
     timestamp(right.session.session.createdAt) - timestamp(left.session.session.createdAt)
   )[0];
   const latestBundle = latest.session.bundles[0];
-  const expiresAt = latestBundle.dateExpires;
+  const nowMs = now.getTime();
   const owner = ownerPermissions.find(({ ownerDid }) => ownerDid === latest.ownerDid);
   const revokedGrantIds = new Set(owner?.revokedGrantIds ?? []);
-  const revokedGrantCount = latestBundle.grants.filter((grant) => revokedGrantIds.has(grant.id)).length;
-  const isFullyRevoked = revokedGrantCount > 0 && revokedGrantCount === latestBundle.grants.length;
+
+  // Collect the latest grant per scope across bundles sorted newest-first.
+  // Inherited and fanned-out grants live in separate bundles from the primary
+  // approval, so evaluating only `bundles[0]` would mistake an additive
+  // bundle's shorter TTL or partial revocation for the whole session's state.
+  const effectiveEntries: Array<{ grant: DwnPermissionGrant; bundle: PermissionApprovalBundle }> = [];
+  const newerBundleScopes: ConnectGrantScopeShape[] = [];
+  for (const bundle of latest.session.bundles) {
+    const bundleScopes: ConnectGrantScopeShape[] = [];
+    for (const grant of bundle.grants) {
+      const scope = grant.scope as ConnectGrantScopeShape;
+      if (newerBundleScopes.some((newer) => scopeCovers(newer, scope))) {
+        continue;
+      }
+      effectiveEntries.push({ grant, bundle });
+      bundleScopes.push(scope);
+    }
+    newerBundleScopes.push(...bundleScopes);
+  }
+
+  const revokedGrantCount = effectiveEntries.filter(({ grant }) => revokedGrantIds.has(grant.id)).length;
+  const isFullyRevoked = revokedGrantCount > 0 && revokedGrantCount === effectiveEntries.length;
   const hasChangedPermissions = revokedGrantCount > 0 && !isFullyRevoked;
+
+  const activeEntries = effectiveEntries.filter(
+    ({ grant }) => !revokedGrantIds.has(grant.id) && timestamp(grant.dateExpires) > nowMs,
+  );
+  const representativeActiveEntry = activeEntries.reduce<
+    { grant: DwnPermissionGrant; bundle: PermissionApprovalBundle } | undefined
+  >(
+    (best, entry) =>
+      best === undefined || timestamp(entry.grant.dateExpires) > timestamp(best.grant.dateExpires)
+        ? entry
+        : best,
+    undefined,
+  );
+
+  const expiresAt = representativeActiveEntry?.grant.dateExpires ?? latestBundle.dateExpires;
+  const statusCreatedAt = representativeActiveEntry?.bundle.session.createdAt ?? latestBundle.session.createdAt;
 
   return {
     isRefresh     : true,
@@ -163,7 +201,7 @@ export function detectConnectRefresh(
         ? 'permissions-changed'
         : getSessionStatus(
           expiresAt,
-          latestBundle.session.createdAt,
+          statusCreatedAt,
           now,
           expiringSoonThresholdSeconds,
         ),
@@ -173,20 +211,15 @@ export function detectConnectRefresh(
   };
 }
 
-type ScopeShape = {
-  interface: string;
-  method: string;
-  module?: string;
-  modulePath?: string;
-  contextId?: string;
-};
-
 /**
  * Whether an earlier grant covered a requested scope. Path- and
  * context-limited grants only cover the identical path or context; anything
  * uncertain counts as not covered, so it is shown as new access.
  */
-function grantCovers(granted: ScopeShape, requested: ScopeShape): boolean {
+export function scopeCovers(
+  granted: ConnectGrantScopeShape,
+  requested: ConnectGrantScopeShape,
+): boolean {
   if (granted.interface !== requested.interface || granted.method !== requested.method) return false;
   if (granted.module !== undefined && granted.module !== requested.module) return false;
   if (granted.modulePath !== undefined && granted.modulePath !== requested.modulePath) return false;
@@ -210,13 +243,13 @@ export function splitRefreshAccess(
   requests: readonly ConnectPermissionRequest[],
   previousGrants: readonly DwnPermissionGrant[],
 ): RefreshAccessSplit {
-  const previousScopes = previousGrants.map((grant) => grant.scope as ScopeShape);
+  const previousScopes = previousGrants.map((grant) => grant.scope as ConnectGrantScopeShape);
   const added: ConnectPermissionRequest[] = [];
   const renewed: ConnectPermissionRequest[] = [];
 
   for (const request of requests) {
-    const scopes = request.permissionScopes as ScopeShape[];
-    const held = scopes.filter((scope) => previousScopes.some((granted) => grantCovers(granted, scope)));
+    const scopes = request.permissionScopes as ConnectGrantScopeShape[];
+    const held = scopes.filter((scope) => previousScopes.some((granted) => scopeCovers(granted, scope)));
     const fresh = scopes.filter((scope) => !held.includes(scope));
 
     if (fresh.length > 0) {

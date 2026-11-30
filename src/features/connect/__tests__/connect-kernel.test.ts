@@ -543,6 +543,35 @@ describe('connect-kernel', () => {
       expect(mocks.executeConnectApproval).not.toHaveBeenCalled();
     });
 
+    it('rejects a mismatched verifiedRedirectOrigin on an authenticated redirect request before executing the ceremony', async () => {
+      const authRedirectReq = redirectRequest({
+        authentication: {
+          version   : 1,
+          audience  : 'https://app.example/',
+          challenge : 'c'.repeat(32),
+        },
+        reply: {
+          mode        : 'redirect',
+          callbackUrl : 'https://relay.example/connect/callback',
+          redirectUri : 'https://app.example/callback',
+        },
+      });
+      mocks.openRequest.mockResolvedValue(authRedirectReq);
+      const fetched = await fetchConnectRequest('https://app.example/request/one', REQUEST_KEY);
+
+      await expect(
+        approveRedirectConnectRequest(
+          'did:dht:alice',
+          fetched,
+          3_600,
+          { id: 'agent-1' } as any,
+          [],
+          { verifiedRedirectOrigin: 'https://other.example' },
+        ),
+      ).rejects.toThrow('verified redirect origin');
+      expect(mocks.executeConnectApproval).not.toHaveBeenCalled();
+    });
+
     it('still seals and posts the primary redirect approval if afterPrimaryApproval throws', async () => {
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
       try {

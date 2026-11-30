@@ -236,12 +236,14 @@ describe('cross-device-grants', () => {
         sourceSessionCount : 1,
         modules            : [
           {
-            moduleUri : PLACES_URI,
-            scopes    : [{ interface: 'Records', method: 'Read', module: PLACES_URI }],
+            moduleUri        : PLACES_URI,
+            scopes           : [{ interface: 'Records', method: 'Read', module: PLACES_URI }],
+            extendsRequested : false,
           },
           {
-            moduleUri : 'https://removed.example/modules/missing',
-            scopes    : [{ interface: 'Records', method: 'Read', module: 'https://removed.example/modules/missing' }],
+            moduleUri        : 'https://removed.example/modules/missing',
+            scopes           : [{ interface: 'Records', method: 'Read', module: 'https://removed.example/modules/missing' }],
+            extendsRequested : false,
           },
         ],
       },
@@ -289,7 +291,7 @@ describe('cross-device-grants', () => {
     expect(onProgress).toHaveBeenCalledWith('Updating your other active devices...');
   });
 
-  it('strips wallet-managed $keyAgreement and $encryption from installed modules so real SDK validation passes (C1)', async () => {
+  it('strips wallet-managed $keyAgreement and $encryption from installed modules so real SDK validation passes', async () => {
     const installedEncryptedPlaces = {
       ...makeDefinition(PLACES_URI),
       $keyAgreement: { publicKeyJwk: { kty: 'OKP', crv: 'X25519', x: 'root-pub' } },
@@ -357,7 +359,7 @@ describe('cross-device-grants', () => {
     expect(inspectionResults).toEqual(['install']);
   });
 
-  it('falls back to per-module inheritance when a batched inheritance approval rejects (C1)', async () => {
+  it('falls back to per-module inheritance when a batched inheritance approval rejects', async () => {
     mocks.executeConnectApproval.mockImplementation(async (params: any) => {
       const requestedUris = params.request.permissionRequests.map(
         (req: ConnectPermissionRequest) => req.moduleDefinition.module,
@@ -400,7 +402,7 @@ describe('cross-device-grants', () => {
     expect(mocks.executeConnectApproval).toHaveBeenCalledTimes(3);
   });
 
-  it('uses strict scope allowlist, collapses narrower scopes, and marks extendsRequested (M5, M6)', () => {
+  it('uses strict scope allowlist, collapses narrower scopes, and marks extendsRequested', () => {
     const requested = [makePermissionRequest(BRIAND_URI, ['Read'])];
     const activePermissions: DwnPermissionGrant[] = [
       // Already requested Read, plus extra Write on Briand -> extendsRequested: true
@@ -446,7 +448,7 @@ describe('cross-device-grants', () => {
     ]);
   });
 
-  it('filters covered siblings before applying maxTargets (M3)', () => {
+  it('filters covered siblings before applying maxTargets', () => {
     const requested = [makePermissionRequest(PLACES_URI, ['Read'])];
     const activePermissions: DwnPermissionGrant[] = [
       // Newest sibling already holds Places Read -> should NOT consume maxTargets
@@ -466,7 +468,7 @@ describe('cross-device-grants', () => {
     expect(plan.targets.map((t) => t.delegateDid)).toEqual(['did:jwk:dev-older']);
   });
 
-  it('clamps fan-out TTL to sibling remaining lifetime, forwards approvedModuleOverrides, and bounds fan-out latency (H3, M2, M6)', async () => {
+  it('clamps fan-out TTL to sibling remaining lifetime, forwards approvedModuleOverrides, and bounds fan-out latency', async () => {
     const baseNow = new Date('2026-11-30T00:00:00.000Z');
     const summary = await applyCrossDeviceGrants({
       agent                     : { id: 'agent-1' } as any,

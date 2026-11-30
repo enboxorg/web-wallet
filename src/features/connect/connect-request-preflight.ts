@@ -52,6 +52,34 @@ function requireString(value: unknown, label: string): string {
   return value;
 }
 
+export type ConnectGrantScopeShape = DwnPermissionScope & {
+  interface: string;
+  method: string;
+  module?: string;
+  modulePath?: string;
+  contextId?: string;
+};
+
+export function isSupportedConnectScopeMethod(interfaceName: unknown, method: unknown): boolean {
+  if (interfaceName === 'Records') {
+    return method === 'Read' || method === 'Write' || method === 'Delete';
+  }
+  if (interfaceName === 'Messages') {
+    return method === 'Read';
+  }
+  if (interfaceName === 'Modules') {
+    return method === 'Query';
+  }
+  return false;
+}
+
+export function isSupportedConnectGrantScope(scope: unknown): scope is ConnectGrantScopeShape {
+  if (!isPlainRecord(scope)) return false;
+  if (typeof scope.module !== 'string' || scope.module.length === 0) return false;
+  if (scope.module === PermissionsModule.uri) return false;
+  return isSupportedConnectScopeMethod(scope.interface, scope.method);
+}
+
 function assertPermissionScope(
   value: unknown,
   module: string,
@@ -63,27 +91,17 @@ function assertPermissionScope(
   if (value.module !== module) {
     throw new Error('All permission scopes must match the module URI they are provided with.');
   }
+  if (isSupportedConnectScopeMethod(interfaceName, method)) return;
 
-  if (interfaceName === 'Records') {
-    if (method !== 'Read' && method !== 'Write' && method !== 'Delete') {
-      throw new Error(`Records.${String(method)} is not supported by Connect.`);
-    }
-    return;
-  }
-
-  if (interfaceName === 'Messages') {
-    if (method !== 'Read') throw new Error(`Messages.${String(method)} is not supported by Connect.`);
-    return;
+  if (interfaceName === 'Records' || interfaceName === 'Messages') {
+    throw new Error(`${interfaceName}.${String(method)} is not supported by Connect.`);
   }
 
   if (interfaceName === 'Modules') {
-    if (method !== 'Query') {
-      if (method === 'Configure') {
-        throw new Error('Modules.Configure cannot be delegated through Connect. The wallet configures modules during approval.');
-      }
-      throw new Error(`Modules.${String(method)} is not supported by Connect.`);
+    if (method === 'Configure') {
+      throw new Error('Modules.Configure cannot be delegated through Connect. The wallet configures modules during approval.');
     }
-    return;
+    throw new Error(`Modules.${String(method)} is not supported by Connect.`);
   }
 
   throw new Error(`The '${String(interfaceName)}' permission interface is not supported by Connect.`);
