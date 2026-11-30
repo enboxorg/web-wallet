@@ -36,6 +36,7 @@ import { RenewSessionDisplay } from '@/components/connect/RenewSessionDisplay';
 import { RefreshUnavailableDisplay } from '@/components/connect/RefreshUnavailableDisplay';
 import { ModuleOverrideConfirmDialog } from '@/components/connect/ModuleOverrideConfirmDialog';
 import { VerificationEmojiGrid } from '@/components/connect/VerificationEmojiGrid';
+import { CrossDeviceSyncOptions } from '@/components/connect/CrossDeviceSyncOption';
 import {
   ConsentDecisionBar,
   ConsentNotice,
@@ -64,6 +65,12 @@ import {
   waitForRelayCompletion,
   type ConnectApprovalOptions,
 } from './connect-kernel';
+import {
+  invalidateConnectApprovalQueries,
+  isVerifiedOriginSession,
+  normalizeVerifiedOrigin,
+} from './cross-device-grants';
+import { useCrossDeviceGrants } from './use-cross-device-grants';
 import { useAuth } from '@/enbox/hooks/use-auth';
 import { useAuthStore } from '@/stores/auth-store';
 import { useBackupSeedStore } from '@/stores/backup-seed-store';
@@ -170,6 +177,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   const [handshakeError, setHandshakeError] = useState<string | null>(null);
   const [handshakeRetryKey, setHandshakeRetryKey] = useState(0);
   const [redirectOriginVerified, setRedirectOriginVerified] = useState(false);
+  const [redirectOriginCheckPending, setRedirectOriginCheckPending] = useState(false);
   const [redirectReturnUrl, setRedirectReturnUrl] = useState<string>();
   const [relayConfirmed, setRelayConfirmed] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
@@ -269,6 +277,22 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   const approvalDid = isRefresh
     ? (refreshReady ? refreshDetection.pinnedOwnerDid ?? '' : '')
     : nonRefreshApprovalDid;
+
+  const crossDevice = useCrossDeviceGrants({
+    canVerifyOrigin        : isRedirectReply && redirectOriginVerified,
+    candidateOrigin        : redirectTargetOrigin,
+    originCheckPending     : isRedirectReply && redirectOriginCheckPending,
+    fetchActivePermissions : isRedirectReply,
+    isRefresh,
+    refreshDetection,
+    refreshSplit,
+    allPermissionsData     : allPermissions.data,
+    authenticationOnly,
+    needsOnboarding,
+    approvalDid,
+    request                : connectionRequest,
+    requestedPermissions   : permissionRequests,
+  });
 
   // Auto-created profiles use did:dht — only offer inline onboarding
   // when the requester accepts that method.
@@ -373,9 +397,13 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   // (not `phase`) so StrictMode remounts and inline-onboarding retries reuse the
   // same primed promise without flickering or re-fetching.
   useEffect(() => {
-    if (!isRedirectReply || !connectionRequest || redirectReturnUrl !== undefined) return;
+    if (!isRedirectReply || !connectionRequest || redirectReturnUrl !== undefined) {
+      setRedirectOriginCheckPending(false);
+      return;
+    }
     let cancelled = false;
     setRedirectOriginVerified(false);
+    setRedirectOriginCheckPending(true);
     const primed = primedOriginVerificationRef.current?.request === connectionRequest
       ? primedOriginVerificationRef.current.promise
       : undefined;
@@ -391,10 +419,12 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       (result) => {
         if (cancelled) return;
         setRedirectOriginVerified(result?.verified === true);
+        setRedirectOriginCheckPending(false);
       },
       () => {
         if (cancelled) return;
         setRedirectOriginVerified(false);
+        setRedirectOriginCheckPending(false);
       },
     );
 
@@ -531,6 +561,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     setVerificationHandshake(undefined);
     setHandshakeError(null);
     setRedirectOriginVerified(false);
+    setRedirectOriginCheckPending(request.reply.mode === 'redirect');
     setRedirectReturnUrl(undefined);
     setPendingApprovalDid(undefined);
     setRelayConfirmed(false);
@@ -554,6 +585,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     setVerificationHandshake(undefined);
     setHandshakeError(null);
     setRedirectOriginVerified(false);
+    setRedirectOriginCheckPending(false);
     setRedirectReturnUrl(undefined);
     setPendingApprovalDid(undefined);
     setRelayConfirmed(false);
@@ -669,10 +701,36 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
         activeRequest.requestType === 'authenticate' ? 'Confirming sign-in...' : 'Authorizing...',
       );
       const overrides = overrideAcknowledged ? overridableModules : [];
+      const afterPrimaryApproval = params.mode === 'redirect'
+        ? crossDevice.buildAfterPrimaryApproval({
+          agent                     : liveAgent,
+          ownerDid                  : approveAsDid,
+          approvedSessionTtlSeconds : sessionDurationSeconds,
+          primaryRequest            : activeRequest,
+          approvedModuleOverrides   : overrides,
+          onProgress                : (label) => setStatusMessage(label),
+        })
+        : undefined;
+      const matchedSession = refreshDetection.matchedSession?.session;
+      const matchedRefreshOriginVerified = !isRefresh
+        || (
+          refreshDetection.matchState === 'matched'
+          && isVerifiedOriginSession(matchedSession, { allowLocalHttp: true })
+          && normalizeVerifiedOrigin(matchedSession?.origin, { allowLocalHttp: true })
+            === redirectTargetOrigin
+        );
+      const verifiedRedirectOrigin = params.mode === 'redirect'
+        && redirectOriginVerified
+        && redirectTargetOrigin
+        && matchedRefreshOriginVerified
+        ? redirectTargetOrigin
+        : undefined;
       const approvalOptions: ConnectApprovalOptions = {
         onProgress: ({ phase: approvalPhase }) => {
           setStatusMessage(formatConnectApprovalPhase(approvalPhase));
         },
+        ...(verifiedRedirectOrigin === undefined ? {} : { verifiedRedirectOrigin }),
+        ...(afterPrimaryApproval === undefined ? {} : { afterPrimaryApproval }),
       };
 
       // The agent ceremony owns module preparation end to end: install,
@@ -701,7 +759,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
           sessionDurationSeconds,
           liveAgent,
           overrides,
-          approvalOptions,
+          { onProgress: approvalOptions.onProgress },
         );
       }
 
@@ -710,10 +768,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       // remain an additional best-effort invalidation path.
       try {
         if (completedRequest.requestType !== 'authenticate') {
-          void queryClient.invalidateQueries({ queryKey: queryKeys.identities.permissions(approveAsDid) });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.identities.permissionHistory(approveAsDid) });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.identities.modules(approveAsDid) });
-          void queryClient.invalidateQueries({ queryKey: queryKeys.identities.activity(approveAsDid) });
+          invalidateConnectApprovalQueries(queryClient, approveAsDid);
           void runEnboxPromise(publishWalletEvent({
             _tag         : 'connect.approved',
             origin       : (params.mode === 'redirect' ? redirectTargetOrigin : undefined)
@@ -1372,6 +1427,8 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
               </>
             )}
 
+            <CrossDeviceSyncOptions {...crossDevice.optionsProps} />
+
             {onboardError && (
               <p className="text-center text-sm text-error" role="alert">
                 {onboardError}
@@ -1416,7 +1473,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                       ? setShowOverrideConfirm(true)
                       : handleApproveAction()
                   }
-                  disabled={!approvalDid || !moduleSetupReady || (isRefresh && !refreshReady)}
+                  disabled={!approvalDid || !moduleSetupReady || crossDevice.checkPending || (isRefresh && !refreshReady)}
                 >
                   <Check className="size-4" />
                   {isRefresh

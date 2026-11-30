@@ -23,13 +23,13 @@ import { AuthenticationDisplay } from '@/components/connect/AuthenticationDispla
 import { RenewSessionDisplay } from '@/components/connect/RenewSessionDisplay';
 import { RefreshUnavailableDisplay } from '@/components/connect/RefreshUnavailableDisplay';
 import { ModuleOverrideConfirmDialog } from '@/components/connect/ModuleOverrideConfirmDialog';
+import { CrossDeviceSyncOptions } from '@/components/connect/CrossDeviceSyncOption';
 import { useAuth } from '@/enbox/hooks/use-auth';
 import { useAuthStore } from '@/stores/auth-store';
 import { useBackupSeedStore } from '@/stores/backup-seed-store';
 import { useIdentities } from '@/enbox/hooks/use-identities';
 import { queryKeys } from '@/enbox/queries/query-keys';
 import { useAllPermissions } from '@/enbox/hooks/use-all-permissions';
-import { usePermissions } from '@/enbox/hooks/use-permissions';
 import { truncateDid } from '@/lib/utils';
 import { autoCreateIdentity } from '@/lib/auto-identity';
 import {
@@ -40,6 +40,8 @@ import {
 import { runEnboxPromise } from '@/enbox/effect/runtime';
 import { publishWalletEvent } from '@/enbox/effect/wallet-events';
 import { approvePopupConnectRequest, assertConnectAuthenticationOrigin, isTrustedDappOrigin } from './connect-kernel';
+import { invalidateConnectApprovalQueries } from './cross-device-grants';
+import { useCrossDeviceGrants } from './use-cross-device-grants';
 import {
   isDidSupportedByRequest,
   preflightConnectRequest,
@@ -189,10 +191,20 @@ export default function DWebConnectPage() {
   const approvalDid = isRefresh
     ? (refreshReady ? refreshDetection.pinnedOwnerDid ?? '' : '')
     : nonRefreshApprovalDid;
-  const { data: selectedPermissions } = usePermissions(
-    connectRequest === undefined || isRefresh || authenticationOnly ? '' : nonRefreshApprovalDid,
-    { activeOnly: true },
-  );
+  const crossDevice = useCrossDeviceGrants({
+    canVerifyOrigin        : true,
+    candidateOrigin        : origin,
+    fetchActivePermissions : true,
+    isRefresh,
+    refreshDetection,
+    refreshSplit,
+    allPermissionsData     : allPermissions.data,
+    authenticationOnly,
+    needsOnboarding,
+    approvalDid,
+    request                : connectRequest,
+    requestedPermissions   : permissions,
+  });
 
   // Auto-select first identity
   useEffect(() => {
@@ -214,7 +226,7 @@ export default function DWebConnectPage() {
   useEffect(() => {
     setOverrideAcknowledged(false);
     setShowOverrideConfirm(false);
-  }, [approvalDid]);
+  }, [approvalDid, connectRequest]);
 
   // Not opened as a popup
   useEffect(() => {
@@ -314,6 +326,16 @@ export default function DWebConnectPage() {
       // endpoints. It then creates and delivers the grants, grant keys, and
       // session revocation grants, and returns the sealed response for the
       // transport to post back.
+      const overrides = overrideAcknowledged ? overridableModules : [];
+      const afterPrimaryApproval = crossDevice.buildAfterPrimaryApproval({
+        agent                     : liveAgent,
+        ownerDid                  : approveAsDid,
+        approvedSessionTtlSeconds : sessionDurationSeconds,
+        primaryRequest            : activeRequest,
+        approvedModuleOverrides   : overrides,
+        onProgress                : (label) => setStatusMessage(label),
+      });
+
       setStatusMessage(
         activeRequest.requestType === 'authenticate' ? 'Confirming sign-in...' : 'Authorizing...',
       );
@@ -323,11 +345,12 @@ export default function DWebConnectPage() {
         transport.dappOrigin,
         sessionDurationSeconds,
         liveAgent,
-        overrideAcknowledged ? overridableModules : [],
+        overrides,
         {
           onProgress: ({ phase: approvalPhase }) => {
             setStatusMessage(formatConnectApprovalPhase(approvalPhase));
           },
+          ...(afterPrimaryApproval === undefined ? {} : { afterPrimaryApproval }),
         },
       );
 
@@ -346,11 +369,14 @@ export default function DWebConnectPage() {
       // Event publication is secondary to delivery and must never replace a
       // delivered success with an error screen.
       try {
-        if (activeRequest.requestType !== 'authenticate') void runEnboxPromise(publishWalletEvent({
-          _tag         : 'connect.approved',
-          origin,
-          connectedDid : approveAsDid,
-        })).catch((err: unknown) => console.warn('DWeb connect approval event failed:', err));
+        if (activeRequest.requestType !== 'authenticate') {
+          invalidateConnectApprovalQueries(queryClient, approveAsDid);
+          void runEnboxPromise(publishWalletEvent({
+            _tag         : 'connect.approved',
+            origin,
+            connectedDid : approveAsDid,
+          })).catch((err: unknown) => console.warn('DWeb connect approval event failed:', err));
+        }
       } catch (err) {
         console.warn('DWeb connect approval event failed:', err);
       }
@@ -498,8 +524,8 @@ export default function DWebConnectPage() {
   // ── Derived display values ────────────────────────────────────
 
   const existingSessions = useMemo(() =>
-    findMatchingActiveConnectSessions(selectedPermissions, { origin, appName }),
-  [selectedPermissions, origin, appName]);
+    findMatchingActiveConnectSessions(crossDevice.activePermissions, { origin, appName }),
+  [crossDevice.activePermissions, origin, appName]);
   const slowConnectHint = useSlowOperationHint(phase === 'connecting');
   // Auto-created identities are did:dht — only offer inline onboarding
   // when the requester accepts that method.
@@ -738,6 +764,8 @@ export default function DWebConnectPage() {
               </>
             )}
 
+            <CrossDeviceSyncOptions {...crossDevice.optionsProps} />
+
             {onboardError && (
               <p className="text-center text-sm text-error" role="alert">
                 {onboardError}
@@ -781,7 +809,7 @@ export default function DWebConnectPage() {
                       ? setShowOverrideConfirm(true)
                       : handleApprove()
                   }
-                  disabled={!approvalDid || !moduleSetupReady || (isRefresh && !refreshReady)}
+                  disabled={!approvalDid || !moduleSetupReady || crossDevice.checkPending || (isRefresh && !refreshReady)}
                 >
                   <Check className="size-4" />
                   {isRefresh

@@ -211,6 +211,133 @@ describe('connect refresh detection', () => {
     }));
   });
 
+  it('keeps session active when an additive shorter-TTL cross-device bundle expires before the primary bundle', () => {
+    const primaryGrant = grant({
+      id          : 'grant-primary',
+      sessionId   : 'session-primary',
+      createdAt   : '2026-07-01T10:00:00.000Z',
+      dateGranted : '2026-07-01T10:00:00.000Z',
+      expiresAt   : '2026-08-01T10:00:00.000Z',
+    });
+    const fanOutGrant = {
+      ...grant({
+        id          : 'grant-fanout',
+        sessionId   : 'session-fanout',
+        createdAt   : '2026-07-13T10:00:00.000Z',
+        dateGranted : '2026-07-13T10:00:00.000Z',
+        expiresAt   : '2026-07-13T11:00:00.000Z',
+      }),
+      scope: {
+        interface : 'Records',
+        method    : 'Read',
+        module    : 'https://example.com/modules/notes',
+      },
+    } as DwnPermissionGrant;
+
+    const detection = detectConnectRefresh(
+      { requestType: 'refresh', delegateDid: 'did:jwk:delegate' },
+      ownerPermissions('did:dht:alice', [primaryGrant, fanOutGrant]),
+      NOW,
+    );
+
+    expect(detection).toEqual(expect.objectContaining({
+      matchState     : 'matched',
+      pinnedOwnerDid : 'did:dht:alice',
+      status         : 'active',
+      expiresAt      : '2026-08-01T10:00:00.000Z',
+    }));
+  });
+
+  it('reports permissions-changed instead of revoked when only an additive cross-device bundle is revoked', () => {
+    const primaryGrant = grant({
+      id          : 'grant-primary',
+      sessionId   : 'session-primary',
+      createdAt   : '2026-07-01T10:00:00.000Z',
+      dateGranted : '2026-07-01T10:00:00.000Z',
+      expiresAt   : '2026-08-01T10:00:00.000Z',
+    });
+    const inheritedGrant = {
+      ...grant({
+        id          : 'grant-inherited',
+        sessionId   : 'session-inherited',
+        createdAt   : '2026-07-13T10:00:00.000Z',
+        dateGranted : '2026-07-13T10:00:00.000Z',
+        expiresAt   : '2026-08-01T10:00:00.000Z',
+      }),
+      scope: {
+        interface : 'Records',
+        method    : 'Read',
+        module    : 'https://example.com/modules/notes',
+      },
+    } as DwnPermissionGrant;
+
+    const partial = detectConnectRefresh(
+      { requestType: 'refresh', delegateDid: 'did:jwk:delegate' },
+      ownerPermissions('did:dht:alice', [primaryGrant, inheritedGrant], ['grant-inherited']),
+      NOW,
+    );
+    expect(partial.status).toBe('permissions-changed');
+
+    const full = detectConnectRefresh(
+      { requestType: 'refresh', delegateDid: 'did:jwk:delegate' },
+      ownerPermissions(
+        'did:dht:alice',
+        [primaryGrant, inheritedGrant],
+        ['grant-primary', 'grant-inherited'],
+      ),
+      NOW,
+    );
+    expect(full.status).toBe('revoked');
+  });
+
+  it('ignores already-expired revoked grants from older bundles after renewal while preserving active ones', () => {
+    const newerRenewedGrant = grant({
+      id          : 'grant-renewed',
+      sessionId   : 'session-renewed',
+      createdAt   : '2026-07-13T10:00:00.000Z',
+      dateGranted : '2026-07-13T10:00:00.000Z',
+      expiresAt   : '2026-08-01T10:00:00.000Z',
+    });
+    const expiredOlderRevokedGrant = {
+      ...grant({
+        id          : 'grant-old-revoked',
+        sessionId   : 'session-old',
+        createdAt   : '2026-07-01T10:00:00.000Z',
+        dateGranted : '2026-07-01T10:00:00.000Z',
+        expiresAt   : '2026-07-10T10:00:00.000Z',
+      }),
+      scope: {
+        interface : 'Records',
+        method    : 'Read',
+        module    : 'https://example.com/modules/notes',
+      },
+    } as DwnPermissionGrant;
+
+    const afterExpiry = detectConnectRefresh(
+      { requestType: 'refresh', delegateDid: 'did:jwk:delegate' },
+      ownerPermissions('did:dht:alice', [newerRenewedGrant, expiredOlderRevokedGrant], ['grant-old-revoked']),
+      NOW,
+    );
+    expect(afterExpiry.matchState).toBe('matched');
+    expect(afterExpiry.status).toBe('active');
+
+    const activeOlderRevokedGrant = {
+      ...expiredOlderRevokedGrant,
+      dateExpires : '2026-07-20T10:00:00.000Z',
+      connectSession: {
+        ...expiredOlderRevokedGrant.connectSession!,
+        expiresAt: '2026-07-20T10:00:00.000Z',
+      },
+    } as DwnPermissionGrant;
+
+    const beforeExpiry = detectConnectRefresh(
+      { requestType: 'refresh', delegateDid: 'did:jwk:delegate' },
+      ownerPermissions('did:dht:alice', [newerRenewedGrant, activeOlderRevokedGrant], ['grant-old-revoked']),
+      NOW,
+    );
+    expect(beforeExpiry.status).toBe('permissions-changed');
+  });
+
   it('blocks renewal when the expected provider differs from the session owner', () => {
     const detection = detectConnectRefresh(
       {

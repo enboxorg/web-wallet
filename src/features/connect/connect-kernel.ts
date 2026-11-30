@@ -1,5 +1,5 @@
 import { Effect } from 'effect';
-import type { ExecuteConnectApprovalParams } from '@enbox/agent';
+import type { ConnectSessionTransport, ExecuteConnectApprovalParams } from '@enbox/agent';
 import { executeConnectApproval, executeConnectAuthentication } from '@enbox/agent';
 import {
   assertValidRedirectUri,
@@ -42,6 +42,8 @@ const relayHandshakePublishes = new WeakMap<ConnectRequest, Promise<ConnectVerif
 
 export interface ConnectApprovalOptions {
   onProgress?: ExecuteConnectApprovalParams['onProgress'];
+  verifiedRedirectOrigin?: string;
+  afterPrimaryApproval?: (result: { delegateDid: string }) => Promise<void>;
 }
 
 function nowMs(): number {
@@ -58,10 +60,11 @@ function captureApprovalInput<T>(operation: string, capture: () => T) {
 }
 
 /** Approve and seal one captured request; only callback delivery may be retried. */
-async function approveAndSeal({ handshakeKey, responseSecret, ...params }: ExecuteConnectApprovalParams & {
+async function approveAndSeal({ handshakeKey, responseSecret, afterPrimaryApproval, ...params }: ExecuteConnectApprovalParams & {
   request: ConnectRequest;
   handshakeKey?: Jwk;
   responseSecret?: Uint8Array;
+  afterPrimaryApproval?: (result: { delegateDid: string }) => Promise<void>;
 }): Promise<string> {
   const { agent, providerDid, request, verifiedRequesterOrigin } = params;
   if (request.requestType === 'authenticate') {
@@ -74,6 +77,13 @@ async function approveAndSeal({ handshakeKey, responseSecret, ...params }: Execu
     });
   }
   const approval = await executeConnectApproval(params);
+  if (afterPrimaryApproval !== undefined) {
+    try {
+      await afterPrimaryApproval({ delegateDid: approval.delegateDid });
+    } catch (error) {
+      console.warn('Post-approval cross-device hook failed (primary approval still succeeded):', error);
+    }
+  }
   return ConnectProvider.sealApprovedResponse({
     request, providerDid, approval, signer: approval.responseSigner, handshakeKey, responseSecret,
   });
@@ -399,6 +409,8 @@ function executeAndPostRelayApprovalEffect({
   callbackUrl,
   handshakeKey,
   responseSecret,
+  transportOverride,
+  afterPrimaryApproval,
   ...captured
 }: Omit<ExecuteConnectApprovalParams, 'agent' | 'transport'> & {
   channel: 'relay' | 'redirect';
@@ -406,6 +418,8 @@ function executeAndPostRelayApprovalEffect({
   request: ConnectRequest;
   handshakeKey?: Jwk;
   responseSecret?: Uint8Array;
+  transportOverride?: ConnectSessionTransport;
+  afterPrimaryApproval?: (result: { delegateDid: string }) => Promise<void>;
 }) {
   return Effect.gen(function* () {
     const { request } = captured;
@@ -417,9 +431,10 @@ function executeAndPostRelayApprovalEffect({
         const sealed = await approveAndSeal({
           ...captured,
           agent,
-          transport: 'relay',
+          transport: transportOverride ?? 'relay',
           ...(handshakeKey === undefined ? {} : { handshakeKey }),
           ...(responseSecret === undefined ? {} : { responseSecret }),
+          ...(afterPrimaryApproval === undefined ? {} : { afterPrimaryApproval }),
         });
         console.debug(
           `[connect.perf] ${channel}.approveAndSeal ok in ${(nowMs() - sealStart).toFixed(1)}ms`,
@@ -472,7 +487,7 @@ export function approveConnectRequestEffect(
   handshakeKey: Jwk,
   approvedSessionTtlSeconds: number,
   approvedModuleOverrides: readonly string[] = [],
-  options?: ConnectApprovalOptions,
+  options?: Pick<ConnectApprovalOptions, 'onProgress'>,
 ) {
   const prepared = captureApprovalInput('connect.submitConnectResponse', () => {
     // Only the original fetched object carries the verified relay origin.
@@ -510,7 +525,7 @@ export function approveConnectRequest(
   approvedSessionTtlSeconds: number,
   agent: EnboxAgent,
   approvedModuleOverrides: readonly string[] = [],
-  options?: ConnectApprovalOptions,
+  options?: Pick<ConnectApprovalOptions, 'onProgress'>,
 ): Promise<ConnectRequest> {
   return runEnboxPromise(
     approveConnectRequestEffect(
@@ -550,13 +565,30 @@ export function approveRedirectConnectRequestEffect(
     if (request.delegateDid !== undefined && request.requestType !== 'refresh') {
       throw new Error('Redirect connection requests cannot supply a pre-existing delegate DID.');
     }
-    const verifiedRequesterOrigin = getRelayAuthenticationOrigin(request);
+    const authOrigin = getRelayAuthenticationOrigin(request);
+    const verifiedRedirectOrigin = options?.verifiedRedirectOrigin;
     const capturedRequest = structuredClone(request);
     const callbackUrl = getRelayCallbackUrl(capturedRequest);
     const redirectUri = getRedirectReturnTarget(capturedRequest)!;
+    const redirectTargetOrigin = new URL(redirectUri).origin;
+    if (verifiedRedirectOrigin !== undefined) {
+      if (!isTrustedDappOrigin(verifiedRedirectOrigin) || verifiedRedirectOrigin !== redirectTargetOrigin) {
+        throw new Error('The verified redirect origin does not match the request destination.');
+      }
+      if (authOrigin !== undefined && authOrigin !== verifiedRedirectOrigin) {
+        throw new Error('The sign-in service does not match the requesting origin.');
+      }
+    }
+    const verifiedRequesterOrigin = authOrigin ?? verifiedRedirectOrigin;
     if (verifiedRequesterOrigin !== undefined) {
       assertConnectAuthenticationOrigin(capturedRequest, verifiedRequesterOrigin);
     }
+    // Same-device redirects verified via /.well-known/enbox-app carry a verified web
+    // origin on par with postMessage popups. Stamp transport 'postMessage' ONLY when
+    // manifest verification succeeded (the DWN schema restricts ConnectSessionTransport
+    // to 'relay' | 'postMessage'); unverified redirects & direct_post stay 'relay'.
+    const transportOverride: ConnectSessionTransport | undefined =
+      verifiedRedirectOrigin !== undefined ? 'postMessage' : undefined;
     const responseSecret = generateRedirectResponseSecret();
     const returnUrl = buildRedirectReturnUri({
       redirectUri,
@@ -566,6 +598,7 @@ export function approveRedirectConnectRequestEffect(
     return {
       request: capturedRequest,
       ...(verifiedRequesterOrigin === undefined ? {} : { verifiedRequesterOrigin }),
+      ...(transportOverride === undefined ? {} : { transportOverride }),
       callbackUrl,
       responseSecret,
       returnUrl,
@@ -573,6 +606,7 @@ export function approveRedirectConnectRequestEffect(
       providerDid: selectedDid,
       approvedSessionTtlSeconds,
       ...(options?.onProgress === undefined ? {} : { onProgress: options.onProgress }),
+      ...(options?.afterPrimaryApproval === undefined ? {} : { afterPrimaryApproval: options.afterPrimaryApproval }),
     };
   });
 
@@ -670,6 +704,7 @@ export function approvePopupConnectRequestEffect(
       approvedSessionTtlSeconds,
       verifiedRequesterOrigin: dappOrigin,
       ...(options?.onProgress === undefined ? {} : { onProgress: options.onProgress }),
+      ...(options?.afterPrimaryApproval === undefined ? {} : { afterPrimaryApproval: options.afterPrimaryApproval }),
     };
   });
   return Effect.gen(function* () {

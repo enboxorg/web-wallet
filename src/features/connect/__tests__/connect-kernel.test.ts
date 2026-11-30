@@ -478,6 +478,127 @@ describe('connect-kernel', () => {
       expect(mocks.fetchConnectAppManifest).not.toHaveBeenCalled();
     });
 
+    it('stamps verifiedRequesterOrigin and postMessage transport when verifiedRedirectOrigin is supplied, and runs afterPrimaryApproval before postRelayResponse', async () => {
+      const callOrder: string[] = [];
+      mocks.executeConnectApproval.mockImplementation(async () => {
+        callOrder.push('executeConnectApproval');
+        return {
+          delegateDid        : 'did:jwk:redirect-delegate',
+          delegateGrants     : ['grant-1'],
+          sessionRevocations : [],
+          responseSigner     : { did: 'did:jwk:signer' },
+        };
+      });
+      mocks.sealApprovedResponse.mockImplementation(async () => {
+        callOrder.push('sealApprovedResponse');
+        return 'sealed-response-jwe';
+      });
+      mocks.postRelayResponse.mockImplementation(async () => {
+        callOrder.push('postRelayResponse');
+      });
+
+      const afterPrimaryApproval = vi.fn(async ({ delegateDid }: { delegateDid: string }) => {
+        callOrder.push(`afterPrimaryApproval:${delegateDid}`);
+      });
+
+      const agent = { id: 'agent-1' } as any;
+      const req = redirectRequest();
+      await approveRedirectConnectRequest(
+        'did:dht:alice',
+        req,
+        3_600,
+        agent,
+        [],
+        {
+          verifiedRedirectOrigin: 'https://app.example',
+          afterPrimaryApproval,
+        },
+      );
+
+      expect(mocks.executeConnectApproval).toHaveBeenCalledWith(expect.objectContaining({
+        providerDid             : 'did:dht:alice',
+        transport               : 'postMessage',
+        verifiedRequesterOrigin : 'https://app.example',
+      }));
+      expect(afterPrimaryApproval).toHaveBeenCalledWith({ delegateDid: 'did:jwk:redirect-delegate' });
+      expect(callOrder).toEqual([
+        'executeConnectApproval',
+        'afterPrimaryApproval:did:jwk:redirect-delegate',
+        'sealApprovedResponse',
+        'postRelayResponse',
+      ]);
+    });
+
+    it('rejects a mismatched verifiedRedirectOrigin before executing the ceremony', async () => {
+      await expect(
+        approveRedirectConnectRequest(
+          'did:dht:alice',
+          redirectRequest(),
+          3_600,
+          { id: 'agent-1' } as any,
+          [],
+          { verifiedRedirectOrigin: 'https://other.example' },
+        ),
+      ).rejects.toThrow('verified redirect origin');
+      expect(mocks.executeConnectApproval).not.toHaveBeenCalled();
+    });
+
+    it('rejects a mismatched verifiedRedirectOrigin on an authenticated redirect request before executing the ceremony', async () => {
+      const authRedirectReq = redirectRequest({
+        authentication: {
+          version   : 1,
+          audience  : 'https://app.example/',
+          challenge : 'c'.repeat(32),
+        },
+        reply: {
+          mode        : 'redirect',
+          callbackUrl : 'https://relay.example/connect/callback',
+          redirectUri : 'https://app.example/callback',
+        },
+      });
+      mocks.openRequest.mockResolvedValue(authRedirectReq);
+      const fetched = await fetchConnectRequest('https://app.example/request/one', REQUEST_KEY);
+
+      await expect(
+        approveRedirectConnectRequest(
+          'did:dht:alice',
+          fetched,
+          3_600,
+          { id: 'agent-1' } as any,
+          [],
+          { verifiedRedirectOrigin: 'https://other.example' },
+        ),
+      ).rejects.toThrow('verified redirect origin');
+      expect(mocks.executeConnectApproval).not.toHaveBeenCalled();
+    });
+
+    it('still seals and posts the primary redirect approval if afterPrimaryApproval throws', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await expect(
+          approveRedirectConnectRequest(
+            'did:dht:alice',
+            redirectRequest(),
+            3_600,
+            { id: 'agent-1' } as any,
+            [],
+            {
+              verifiedRedirectOrigin : 'https://app.example',
+              afterPrimaryApproval   : async () => {
+                throw new Error('Unexpected cross-device crash');
+              },
+            },
+          ),
+        ).resolves.toBeDefined();
+
+        expect(mocks.sealApprovedResponse).toHaveBeenCalledOnce();
+        expect(mocks.postRelayResponse).toHaveBeenCalledOnce();
+        expect(warnSpy).toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
     it('navigates with window.location.replace for trusted return URLs and rejects unsafe schemes or queries', () => {
       const replace = vi.fn();
       const originalLocation = window.location;
@@ -938,6 +1059,31 @@ describe('connect-kernel', () => {
         verifiedRequesterOrigin: 'https://app.example',
         onProgress,
       }));
+    });
+
+    it('still seals and returns the primary popup approval if afterPrimaryApproval throws', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await expect(
+          approvePopupConnectRequest(
+            'did:dht:alice',
+            connectRequest({ reply: { mode: 'post_message' } }),
+            'https://app.example',
+            3_600,
+            { id: 'agent-1' } as any,
+            [],
+            {
+              afterPrimaryApproval: async () => {
+                throw new Error('Unexpected cross-device crash');
+              },
+            },
+          ),
+        ).resolves.toBe('sealed-response-jwe');
+        expect(mocks.sealApprovedResponse).toHaveBeenCalledOnce();
+        expect(warnSpy).toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
   });
 
