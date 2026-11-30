@@ -169,6 +169,9 @@ function createAgent(did = 'did:dht:new', didMetadata?: Record<string, unknown>)
         mocks.calls.push('sync:ensure-options');
         return true;
       }),
+      sync: vi.fn(async (direction: string, options?: { did?: string }) => {
+        mocks.calls.push(`sync:${direction}:${options?.did ?? 'all'}`);
+      }),
       removeIdentity: vi.fn(async () => { mocks.calls.push('sync:remove'); }),
     },
   };
@@ -213,8 +216,24 @@ describe('identity mutations', () => {
       'sync:ensure-options',
       'profile:set',
       'wallet:create',
+      `sync:push:${did}`,
     ]);
+    expect(agent.sync.sync).toHaveBeenCalledWith('push', { did });
     expect(mocks.close).toHaveBeenCalledTimes(2);
+  });
+
+  it('still completes identity creation when immediate sync push fails', async () => {
+    const did = 'did:dht:push-failed';
+    const agent = createAgent(did);
+    agent.sync.sync.mockRejectedValueOnce(new Error('remote busy'));
+
+    await expect(createIdentity(agent, {
+      persona      : 'Personal',
+      displayName  : 'Alice',
+      dwnEndpoints : ['https://fly.example/dwn'],
+    })).resolves.toMatchObject({ did: { uri: did } });
+
+    expect(agent.sync.sync).toHaveBeenCalledWith('push', { did });
   });
 
   it('delegates repeated sync setup to the SDK atomic reconciliation primitive', async () => {
@@ -554,6 +573,7 @@ describe('identity mutations', () => {
     );
     const avatarWrite = mocks.profileRepo.profile.avatar.set.mock.calls[0][1];
     expect(avatarWrite.data.type).toBe('image/webp');
+    expect(agent.sync.sync).toHaveBeenCalledWith('push', { did });
     expect(mocks.close).toHaveBeenCalledOnce();
   });
 

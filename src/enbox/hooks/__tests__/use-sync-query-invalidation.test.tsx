@@ -111,6 +111,7 @@ function setAgent(optionsByDid: Record<string, Partial<SyncIdentityOptions>> = {
           return true;
         }),
         refreshIdentityRouting: vi.fn(async () => {}),
+        sync: vi.fn(async () => {}),
         on: vi.fn((listener: (event: SyncEvent) => void) => {
           sdkMocks.syncListeners.add(listener);
           return () => sdkMocks.syncListeners.delete(listener);
@@ -612,5 +613,32 @@ describe('useSyncQueryInvalidation', () => {
     expect(invalidateSpy).not.toHaveBeenCalledWith({
       queryKey: queryKeys.identities.profile('did:dht:past-event'),
     });
+  });
+
+  it('triggers a throttled sync pull when the wallet tab regains focus', async () => {
+    setAgent({ 'did:dht:identity': { modules: [ProfileDefinition.module] } });
+    const agent = useAuthStore.getState().agent!;
+    const queryClient = createQueryClient();
+
+    const { unmount } = renderHook(
+      () => useSyncQueryInvalidation([{ did: { uri: 'did:dht:identity' } }]),
+      { wrapper: createWrapper(queryClient) },
+    );
+
+    await settleSubscriptions();
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    expect(agent.sync.sync).toHaveBeenCalledTimes(1);
+    expect(agent.sync.sync).toHaveBeenCalledWith('pull');
+
+    unmount();
+    vi.mocked(agent.sync.sync).mockClear();
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(agent.sync.sync).not.toHaveBeenCalled();
   });
 });
