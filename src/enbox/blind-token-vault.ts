@@ -371,8 +371,18 @@ export async function importMintCredits(
   }
 
   return withVaultLock(agent, async () => {
+    const nowMs = Date.now();
     const vault = await loadBlindTokenVault(agent);
     const mintUrl = resolveMintUrl(undefined, params.mintUrl || vault.mintUrl);
+    const hasActiveCredits = vault.mintCredits.some((t) => !isTokenExpired(t, nowMs));
+    if (
+      hasActiveCredits &&
+      validateBlindTokenServiceUrl(vault.mintUrl, 'Mint URL') !== mintUrl
+    ) {
+      throw new Error(
+        `Held credits belong to ${vault.mintUrl}, not ${mintUrl}. Spend or clear existing credits before switching mints.`,
+      );
+    }
     const config = await fetchMintConfig(mintUrl, params.fetchFn);
     const enriched = enrichTokensWithConfig(params.tokens, config);
     const existingKeys = new Set(vault.mintCredits.map(tokenIdentityKey));

@@ -4,10 +4,9 @@ import { Globe, Check, AlertCircle, Fingerprint } from 'lucide-react';
 import { WalletPostMessageTransport } from '@enbox/browser';
 import type { ConnectPermissionRequest, ConnectRequest } from '@enbox/connect';
 
-import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Loader } from '@/components/ui/Loader';
-import { StarterStorageInviteBox } from '@/components/connect/StarterStorageInviteBox';
+import { StarterStorageOnboardingSection } from '@/components/connect/StarterStorageInviteBox';
 import {
   ConsentBrandBar,
   ConsentDecisionBar,
@@ -73,16 +72,15 @@ import {
   SLOW_APPROVAL_HINT,
   useSlowOperationHint,
 } from './connect-progress';
-import { DEFAULT_MINT_URL, previewInvite, type InvitePreview } from '@/lib/blind-tokens';
-import { claimAndStoreInvite, importMintCredits } from '@/enbox/blind-token-vault';
+import type { InvitePreview } from '@/lib/blind-tokens';
 import {
+  applyOnboardingStorageFunding,
   claimOpenerStarterCredits,
-  computeInitialStorageBlocks,
-  detectBlindTokenEndpoints,
   probeOpenerStarterCredits,
-  registerAgentDidForOnboarding,
+  validateStarterInviteCode,
   type OpenerStarterAvailability,
 } from './starter-storage-handoff';
+import { useBlindTokenEndpoints } from './use-blind-token-endpoints';
 
 type Phase = 'waiting' | 'request' | 'connecting' | 'done' | 'error' | 'not-popup';
 
@@ -129,8 +127,6 @@ export default function DWebConnectPage() {
   const [onboardPinError, setOnboardPinError] = useState<string | null>(null);
   const [onboardError, setOnboardError] = useState<string | null>(null);
   const [onboardBusy, setOnboardBusy] = useState(false);
-  const [blindEndpoints, setBlindEndpoints] = useState<string[]>([]);
-  const [blindEndpointsCheckedKey, setBlindEndpointsCheckedKey] = useState<string | null>(null);
   const [openerStarter, setOpenerStarter] = useState<OpenerStarterAvailability | null>(null);
   const [openerProbeCheckedKey, setOpenerProbeCheckedKey] = useState<string | null>(null);
   const [starterInviteCode, setStarterInviteCode] = useState('');
@@ -432,17 +428,7 @@ export default function DWebConnectPage() {
     | { source: 'manual'; inviteCode: string; blindEndpointsCount: number };
 
   async function ensureOnboardingFundingReady(): Promise<OnboardingFunding> {
-    const resolvedBlindEndpoints = blindEndpointsCheckedKey === defaultEndpointsKey
-      ? blindEndpoints
-      : await detectBlindTokenEndpoints(defaultDwnEndpoints);
-    if (blindEndpointsCheckedKey !== defaultEndpointsKey) {
-      setBlindEndpoints((prev) =>
-        prev.length === resolvedBlindEndpoints.length && prev.every((v, i) => v === resolvedBlindEndpoints[i])
-          ? prev
-          : resolvedBlindEndpoints,
-      );
-      setBlindEndpointsCheckedKey(defaultEndpointsKey);
-    }
+    const resolvedBlindEndpoints = await resolveBlindEndpoints();
     if (resolvedBlindEndpoints.length === 0) {
       return { source: 'none', blindEndpointsCount: 0 };
     }
@@ -457,32 +443,18 @@ export default function DWebConnectPage() {
     if (resolvedOpenerStarter && origin) {
       return { source: 'opener', blindEndpointsCount: resolvedBlindEndpoints.length };
     }
-    const trimmed = starterInviteCode.trim();
-    if (!trimmed) {
-      throw new Error(
-        `Enter an Enbox Node storage invite code first (${resolvedBlindEndpoints.length} credits minimum for cloud nodes).`,
-      );
-    }
-    if (
-      starterInvitePreview?.valid
-      && starterInvitePreview.remainingUses > 0
-      && starterInvitePreview.credits >= resolvedBlindEndpoints.length
-    ) {
-      return { source: 'manual', inviteCode: trimmed, blindEndpointsCount: resolvedBlindEndpoints.length };
-    }
-    const preview = await previewInvite({ mintUrl: DEFAULT_MINT_URL, inviteCode: trimmed });
-    if (!preview.valid || preview.remainingUses <= 0) {
+    try {
+      const validated = await validateStarterInviteCode({
+        inviteCode: starterInviteCode,
+        blindEndpointsCount: resolvedBlindEndpoints.length,
+        cachedPreview: starterInvitePreview,
+      });
+      setStarterInvitePreview(validated.preview);
+      return { source: 'manual', inviteCode: validated.inviteCode, blindEndpointsCount: resolvedBlindEndpoints.length };
+    } catch (err) {
       setStarterInvitePreview(null);
-      throw new Error('This storage invite code is invalid, already used, or expired.');
+      throw err;
     }
-    if (preview.credits < resolvedBlindEndpoints.length) {
-      setStarterInvitePreview(null);
-      throw new Error(
-        `This invite has ${preview.credits} credit${preview.credits === 1 ? '' : 's'}, but ${resolvedBlindEndpoints.length} are needed for your cloud Enbox Nodes.`,
-      );
-    }
-    setStarterInvitePreview(preview);
-    return { source: 'manual', inviteCode: trimmed, blindEndpointsCount: resolvedBlindEndpoints.length };
   }
 
   async function completeOnboardingAndConnect(
@@ -506,31 +478,24 @@ export default function DWebConnectPage() {
       throw new Error('Wallet was created but could not be unlocked.');
     }
 
-    let storageBlocksPerEndpoint: number | undefined;
+    let storageFunding: Parameters<typeof applyOnboardingStorageFunding>[0]['funding'] = { source: 'none' };
     if (funding.source === 'opener') {
       setStatusMessage('Adding storage credits...');
       const claim = await claimOpenerStarterCredits(origin, funding.blindEndpointsCount);
-      await importMintCredits(liveAgent, {
-        tokens: claim.tokens,
-        mintUrl: claim.mintUrl || DEFAULT_MINT_URL,
-      });
-      storageBlocksPerEndpoint = claim.blocksPerEndpoint;
+      storageFunding = { source: 'tokens', claim };
     } else if (funding.source === 'manual') {
-      setStatusMessage('Redeeming storage invite...');
-      const redeemed = await claimAndStoreInvite(liveAgent, {
-        mintUrl: DEFAULT_MINT_URL,
-        inviteCode: funding.inviteCode,
-      });
-      storageBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, funding.blindEndpointsCount);
+      storageFunding = { source: 'invite', inviteCode: funding.inviteCode };
     }
 
-    setStatusMessage('Setting up your profile...');
-    storageBlocksPerEndpoint = await registerAgentDidForOnboarding({
+    const storageBlocksPerEndpoint = await applyOnboardingStorageFunding({
       agent: liveAgent,
       dwnEndpoints: defaultDwnEndpoints,
       blindEndpointsCount: funding.blindEndpointsCount,
-      totalBlocksPerEndpoint: storageBlocksPerEndpoint,
+      funding: storageFunding,
+      onStatus: setStatusMessage,
     });
+
+    setStatusMessage('Setting up your profile...');
     const identity = storageBlocksPerEndpoint
       ? await autoCreateIdentity(liveAgent, defaultDwnEndpoints, { storageBlocksPerEndpoint })
       : await autoCreateIdentity(liveAgent, defaultDwnEndpoints);
@@ -641,27 +606,10 @@ export default function DWebConnectPage() {
     && (connectRequest === undefined
       || connectRequest.supportedDidMethods.includes('did:dht'));
 
-  const defaultEndpointsKey = defaultDwnEndpoints.join('|');
-
-  useEffect(() => {
-    if (!onboardingSupported) {
-      setBlindEndpoints((prev) => (prev.length === 0 ? prev : []));
-      setBlindEndpointsCheckedKey(null);
-      return;
-    }
-    const controller = new AbortController();
-    void detectBlindTokenEndpoints(defaultDwnEndpoints, undefined, controller.signal).then((found) => {
-      if (!controller.signal.aborted) {
-        setBlindEndpoints((prev) =>
-          prev.length === found.length && prev.every((v, i) => v === found[i]) ? prev : found,
-        );
-        setBlindEndpointsCheckedKey(defaultEndpointsKey);
-      }
-    });
-    return () => { controller.abort(); };
-    // defaultEndpointsKey tracks the configured endpoint values without looping on fresh mock array references.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onboardingSupported, defaultEndpointsKey]);
+  const { blindEndpoints, resolveBlindEndpoints } = useBlindTokenEndpoints(
+    defaultDwnEndpoints,
+    onboardingSupported,
+  );
 
   useEffect(() => {
     if (!onboardingSupported || !origin || blindEndpoints.length === 0) {
@@ -869,33 +817,18 @@ export default function DWebConnectPage() {
                       then connect it to {displayAppName ?? requesterLabel}. You can customise
                       your profile any time.
                     </ConsentOnboardingIntro>
-                    {blindEndpoints.length > 0 && openerStarter ? (
-                      <div className="rounded-2xl border border-border-default bg-surface-1 p-3.5 text-left">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-text-primary">
-                            Starter cloud storage ready
-                          </span>
-                          <Badge tone="success" icon={<Check />}>
-                            {openerStarter.storageMbPerNode} MiB/yr
-                          </Badge>
-                        </div>
-                        <p className="mt-1 text-xs leading-relaxed text-text-tertiary">
-                          Included with your {displayAppName ?? requesterLabel} invite across {blindEndpoints.length} cloud Enbox {blindEndpoints.length === 1 ? 'Node' : 'Nodes'}.
-                        </p>
-                      </div>
-                    ) : blindEndpoints.length > 0 ? (
-                      <StarterStorageInviteBox
-                        compact
-                        blindEndpointCount={blindEndpoints.length}
-                        inviteCode={starterInviteCode}
-                        onInviteCodeChange={(code) => {
-                          setStarterInviteCode(code);
-                          setOnboardError(null);
-                        }}
-                        preview={starterInvitePreview}
-                        onPreviewChange={setStarterInvitePreview}
-                      />
-                    ) : null}
+                    <StarterStorageOnboardingSection
+                      blindEndpointCount={blindEndpoints.length}
+                      starterStorageMbPerNode={openerStarter?.storageMbPerNode}
+                      appLabel={displayAppName ?? requesterLabel}
+                      inviteCode={starterInviteCode}
+                      onInviteCodeChange={(code) => {
+                        setStarterInviteCode(code);
+                        setOnboardError(null);
+                      }}
+                      preview={starterInvitePreview}
+                      onPreviewChange={setStarterInvitePreview}
+                    />
                   </div>
                 ) : identityOptions.length > 0 ? (
                   <ConsentProfilePicker

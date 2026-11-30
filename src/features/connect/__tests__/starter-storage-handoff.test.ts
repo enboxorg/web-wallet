@@ -9,6 +9,7 @@ import {
   probeOpenerStarterCredits,
   probeRemoteStarterCredits,
   registerAgentDidForOnboarding,
+  validateStarterInviteCode,
 } from '../starter-storage-handoff';
 import { ensureRegistrationForDids } from '@/enbox/registration';
 
@@ -304,5 +305,32 @@ describe('starter-storage-handoff', () => {
       blocksPerEndpoint: 2,
       tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
     });
+  });
+
+  it('validates starter invite codes, reuses sufficient cached previews, and rejects underfunded invites', async () => {
+    await expect(
+      validateStarterInviteCode({ inviteCode: '   ', blindEndpointsCount: 2 }),
+    ).rejects.toThrow(/2 credits minimum/i);
+
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ valid: true, credits: 1, remainingUses: 1, expiresAt: null }), { status: 200 }),
+    );
+    await expect(
+      validateStarterInviteCode({
+        inviteCode: 'ENBOX-SMALL',
+        blindEndpointsCount: 2,
+        fetchFn: fetchMock as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/has 1 credit, but 2 are needed/i);
+
+    const cached = { valid: true, credits: 4, remainingUses: 1, expiresAt: null };
+    const validated = await validateStarterInviteCode({
+      inviteCode: ' ENBOX-GOOD ',
+      blindEndpointsCount: 2,
+      cachedPreview: cached,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(validated).toEqual({ inviteCode: 'ENBOX-GOOD', preview: cached });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

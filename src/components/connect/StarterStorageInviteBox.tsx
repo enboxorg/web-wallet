@@ -1,10 +1,13 @@
 import { useState } from 'react';
-import { CheckCircle2, Ticket } from 'lucide-react';
+import { Check, CheckCircle2, Ticket } from 'lucide-react';
 
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
-import { DEFAULT_MINT_URL, type InvitePreview, previewInvite } from '@/lib/blind-tokens';
-import { computeInitialStorageBlocks } from '@/features/connect/starter-storage-handoff';
+import type { InvitePreview } from '@/lib/blind-tokens';
+import {
+  computeInitialStorageBlocks,
+  validateStarterInviteCode,
+} from '@/features/connect/starter-storage-handoff';
 import { cn } from '@/lib/utils';
 
 export interface StarterStorageInviteBoxProps {
@@ -30,26 +33,18 @@ export function StarterStorageInviteBox({
   const [error, setError] = useState<string | null>(null);
 
   async function handleCheck() {
-    const trimmed = inviteCode.trim();
-    if (!trimmed) {
+    if (!inviteCode.trim()) {
       setError('Enter a storage invite code first.');
       return;
     }
     setChecking(true);
     setError(null);
     try {
-      const res = await previewInvite({ mintUrl: DEFAULT_MINT_URL, inviteCode: trimmed });
-      if (!res.valid || res.remainingUses <= 0) {
-        onPreviewChange(null);
-        setError('This invite code is invalid, already used, or expired.');
-        return;
-      }
-      if (res.credits < blindEndpointCount) {
-        onPreviewChange(null);
-        setError(`Needs at least ${blindEndpointCount} credits to register all Enbox Nodes (this invite has ${res.credits}).`);
-        return;
-      }
-      onPreviewChange(res);
+      const validated = await validateStarterInviteCode({
+        inviteCode,
+        blindEndpointsCount: blindEndpointCount,
+      });
+      onPreviewChange(validated.preview);
     } catch (err) {
       onPreviewChange(null);
       setError(err instanceof Error ? err.message : 'Could not verify invite code.');
@@ -122,5 +117,60 @@ export function StarterStorageInviteBox({
         </p>
       )}
     </div>
+  );
+}
+
+export interface StarterStorageOnboardingSectionProps {
+  blindEndpointCount: number;
+  starterStorageMbPerNode?: number;
+  appLabel: string;
+  inviteCode: string;
+  onInviteCodeChange: (code: string) => void;
+  preview: InvitePreview | null;
+  onPreviewChange: (preview: InvitePreview | null) => void;
+}
+
+/**
+ * Renders either the automatic starter-storage readiness card (when the
+ * requesting app supplies starter credits) or the compact manual invite input.
+ */
+export function StarterStorageOnboardingSection({
+  blindEndpointCount,
+  starterStorageMbPerNode,
+  appLabel,
+  inviteCode,
+  onInviteCodeChange,
+  preview,
+  onPreviewChange,
+}: StarterStorageOnboardingSectionProps) {
+  if (blindEndpointCount <= 0) {
+    return null;
+  }
+  if (starterStorageMbPerNode !== undefined) {
+    return (
+      <div className="rounded-2xl border border-border-default bg-surface-1 p-3.5 text-left">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-text-primary">
+            Starter cloud storage ready
+          </span>
+          <Badge tone="success" icon={<Check />}>
+            {starterStorageMbPerNode} MiB/yr
+          </Badge>
+        </div>
+        <p className="mt-1 text-xs leading-relaxed text-text-tertiary">
+          Included with your {appLabel} invite across {blindEndpointCount} cloud Enbox {blindEndpointCount === 1 ? 'Node' : 'Nodes'}.
+        </p>
+      </div>
+    );
+  }
+  return (
+    <StarterStorageInviteBox
+      compact
+      blindEndpointCount={blindEndpointCount}
+      inviteCode={inviteCode}
+      onInviteCodeChange={onInviteCodeChange}
+      preview={preview}
+      onPreviewChange={onPreviewChange}
+    />
   );
 }

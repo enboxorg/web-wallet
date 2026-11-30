@@ -21,12 +21,9 @@ import {
   consumePendingInitialStorageBlocks,
   setPendingInitialStorageBlocks,
 } from '@/lib/auto-identity';
-import { DEFAULT_MINT_URL } from '@/lib/blind-tokens';
-import { claimAndStoreInvite } from '@/enbox/blind-token-vault';
 import {
-  computeInitialStorageBlocks,
+  applyOnboardingStorageFunding,
   detectBlindTokenEndpoints,
-  registerAgentDidForOnboarding,
 } from '@/features/connect/starter-storage-handoff';
 import {
   canUsePasskeyUnlock,
@@ -251,32 +248,19 @@ function AuthGate() {
       try {
         const recoveryPhrase = await connect(pin, dwnEndpoints);
         const liveAgent = useAuthStore.getState().agent;
-        if (inviteCode) {
-          if (!liveAgent) {
-            throw new Error('Wallet was created, but applying your storage invite requires an unlocked agent.');
-          }
+        if (inviteCode && !liveAgent) {
+          throw new Error('Wallet was created, but applying your storage invite requires an unlocked agent.');
+        }
+        if (liveAgent) {
           const blindEndpoints = await detectBlindTokenEndpoints(dwnEndpoints);
-          const redeemed = await claimAndStoreInvite(liveAgent, {
-            mintUrl: DEFAULT_MINT_URL,
-            inviteCode,
-          });
-          const totalBlocks = computeInitialStorageBlocks(redeemed.addedCredits, Math.max(1, blindEndpoints.length));
-          const identityBlocks = await registerAgentDidForOnboarding({
+          const identityBlocks = await applyOnboardingStorageFunding({
             agent: liveAgent,
             dwnEndpoints,
             blindEndpointsCount: blindEndpoints.length,
-            totalBlocksPerEndpoint: totalBlocks,
+            funding: inviteCode ? { source: 'invite', inviteCode } : { source: 'none' },
           });
-          setPendingInitialStorageBlocks(identityBlocks ?? 0);
+          setPendingInitialStorageBlocks(inviteCode ? (identityBlocks ?? 0) : 0);
         } else {
-          if (liveAgent) {
-            const blindEndpoints = await detectBlindTokenEndpoints(dwnEndpoints);
-            await registerAgentDidForOnboarding({
-              agent: liveAgent,
-              dwnEndpoints,
-              blindEndpointsCount: blindEndpoints.length,
-            });
-          }
           setPendingInitialStorageBlocks(0);
         }
         if (recoveryPhrase) {

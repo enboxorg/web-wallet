@@ -1,8 +1,12 @@
 import {
   type BlindToken,
+  DEFAULT_MINT_URL,
   fetchEndpointBlindTokenInfo,
+  type InvitePreview,
   parseKeyId,
+  previewInvite,
 } from '@/lib/blind-tokens';
+import { claimAndStoreInvite, importMintCredits } from '@/enbox/blind-token-vault';
 import { ensureRegistrationForDids } from '@/enbox/registration';
 import type { EnboxAgent } from '@/enbox/types';
 
@@ -27,12 +31,18 @@ export interface RemoteStarterAvailability {
   expiresAt: string;
 }
 
+export type OnboardingStorageFundingInput =
+  | { source: 'none' }
+  | { source: 'tokens'; claim: OpenerStarterClaimResult }
+  | { source: 'invite'; inviteCode: string };
+
 const DEFAULT_STARTER_HANDOFF_API_BASE = 'https://api.briand.app';
 const ALLOWED_STARTER_HANDOFF_ORIGINS = new Set([
   'https://api.briand.app',
   'https://briand-api.fly.dev',
 ]);
 const HANDOFF_ID_PATTERN = /^[A-Za-z0-9_-]{12,64}$/;
+const STARTER_MAX_BLOCKS_PER_ENDPOINT = 10;
 
 function decodeBase64Url(input: string): string | null {
   try {
@@ -64,6 +74,36 @@ function isAllowedStarterHandoffApiOrigin(origin: string): boolean {
   return false;
 }
 
+function parseStarterClaimPayload(data: Record<string, unknown> | null | undefined): OpenerStarterClaimResult {
+  const mintUrl = typeof data?.mintUrl === 'string' ? data.mintUrl : '';
+  const rawTokens = Array.isArray(data?.tokens) ? data.tokens : [];
+  const rawBlocks = Number(data?.blocksPerEndpoint);
+
+  const validTokens: BlindToken[] = [];
+  for (const item of rawTokens) {
+    if (!item || typeof item !== 'object') continue;
+    const t = item as Partial<BlindToken>;
+    const parsed = typeof t.kid === 'string' ? parseKeyId(t.kid) : null;
+    if (parsed?.aud === 'mint' && typeof t.msg === 'string' && typeof t.sig === 'string') {
+      validTokens.push({ kid: t.kid!, msg: t.msg, sig: t.sig });
+    }
+  }
+
+  if (validTokens.length === 0) {
+    throw new Error('No valid starter storage credits were received from the app.');
+  }
+
+  const blocksPerEndpoint = Number.isFinite(rawBlocks) && rawBlocks > 0
+    ? Math.min(STARTER_MAX_BLOCKS_PER_ENDPOINT, Math.floor(rawBlocks))
+    : 1;
+
+  return {
+    mintUrl,
+    tokens: validTokens,
+    blocksPerEndpoint,
+  };
+}
+
 export function parseStarterHandoffToken(
   token: string,
 ): { handoffId: string; apiBase: string } | null {
@@ -81,13 +121,50 @@ export function parseStarterHandoffToken(
   return { handoffId, apiBase: decoded };
 }
 
-const STARTER_MAX_BLOCKS_PER_ENDPOINT = 10;
-
 export function computeInitialStorageBlocks(totalCredits: number, blindEndpointsCount: number): number {
   if (!Number.isFinite(totalCredits) || totalCredits <= 0 || !Number.isFinite(blindEndpointsCount) || blindEndpointsCount <= 0) {
     return 1;
   }
   return Math.min(STARTER_MAX_BLOCKS_PER_ENDPOINT, Math.max(1, Math.floor(totalCredits / blindEndpointsCount)));
+}
+
+/**
+ * Validates a manual storage invite code against the configured blind-token
+ * endpoint count, reusing an already-verified preview when still sufficient.
+ */
+export async function validateStarterInviteCode(params: {
+  inviteCode: string;
+  blindEndpointsCount: number;
+  cachedPreview?: InvitePreview | null;
+  fetchFn?: typeof fetch;
+}): Promise<{ inviteCode: string; preview: InvitePreview }> {
+  const trimmed = params.inviteCode.trim();
+  if (!trimmed) {
+    throw new Error(
+      `Enter an Enbox Node storage invite code first (${params.blindEndpointsCount} credits minimum for cloud nodes).`,
+    );
+  }
+  if (
+    params.cachedPreview?.valid
+    && params.cachedPreview.remainingUses > 0
+    && params.cachedPreview.credits >= params.blindEndpointsCount
+  ) {
+    return { inviteCode: trimmed, preview: params.cachedPreview };
+  }
+  const preview = await previewInvite({
+    mintUrl: DEFAULT_MINT_URL,
+    inviteCode: trimmed,
+    fetchFn: params.fetchFn,
+  });
+  if (!preview.valid || preview.remainingUses <= 0) {
+    throw new Error('This storage invite code is invalid, already used, or expired.');
+  }
+  if (preview.credits < params.blindEndpointsCount) {
+    throw new Error(
+      `This invite has ${preview.credits} credit${preview.credits === 1 ? '' : 's'}, but ${params.blindEndpointsCount} are needed for your cloud Enbox Nodes.`,
+    );
+  }
+  return { inviteCode: trimmed, preview };
 }
 
 /**
@@ -127,6 +204,48 @@ export async function registerAgentDidForOnboarding(params: {
   }
 
   return totalBlocksPerEndpoint;
+}
+
+/**
+ * Stores onboarding storage credits (either pre-claimed universal Mint tokens or
+ * a manual invite code) into the newly unlocked vault and registers the agent DID,
+ * returning the remaining storage blocks per endpoint for the primary identity DID.
+ */
+export async function applyOnboardingStorageFunding(params: {
+  agent: EnboxAgent;
+  dwnEndpoints: string[];
+  blindEndpointsCount: number;
+  funding: OnboardingStorageFundingInput;
+  onStatus?: (message: string) => void;
+}): Promise<number | undefined> {
+  const { agent, dwnEndpoints, blindEndpointsCount, funding, onStatus } = params;
+  let totalBlocksPerEndpoint: number | undefined;
+
+  if (funding.source === 'tokens') {
+    onStatus?.('Adding storage credits...');
+    await importMintCredits(agent, {
+      tokens: funding.claim.tokens,
+      mintUrl: funding.claim.mintUrl || DEFAULT_MINT_URL,
+    });
+    totalBlocksPerEndpoint = funding.claim.blocksPerEndpoint;
+  } else if (funding.source === 'invite' && blindEndpointsCount > 0) {
+    onStatus?.('Redeeming storage invite...');
+    const redeemed = await claimAndStoreInvite(agent, {
+      mintUrl: DEFAULT_MINT_URL,
+      inviteCode: funding.inviteCode,
+    });
+    totalBlocksPerEndpoint = computeInitialStorageBlocks(
+      redeemed.addedCredits,
+      Math.max(1, blindEndpointsCount),
+    );
+  }
+
+  return registerAgentDidForOnboarding({
+    agent,
+    dwnEndpoints,
+    blindEndpointsCount,
+    totalBlocksPerEndpoint,
+  });
 }
 
 /**
@@ -281,30 +400,12 @@ export function claimOpenerStarterCredits(
       }
 
       if (data.type !== 'enbox:starter-storage-credits') return;
-      const mintUrl = typeof data.mintUrl === 'string' ? data.mintUrl : '';
-      const rawTokens = Array.isArray(data.tokens) ? data.tokens : [];
-      const blocksPerEndpoint = Number(data.blocksPerEndpoint);
-
-      const validTokens: BlindToken[] = [];
-      for (const item of rawTokens) {
-        if (!item || typeof item !== 'object') continue;
-        const t = item as Partial<BlindToken>;
-        const parsed = typeof t.kid === 'string' ? parseKeyId(t.kid) : null;
-        if (parsed?.aud === 'mint' && typeof t.msg === 'string' && typeof t.sig === 'string') {
-          validTokens.push({ kid: t.kid!, msg: t.msg, sig: t.sig });
-        }
-      }
-
       cleanup();
-      if (validTokens.length === 0) {
-        reject(new Error('No valid starter storage credits were received from the app.'));
-        return;
+      try {
+        resolve(parseStarterClaimPayload(data));
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error('No valid starter storage credits were received from the app.'));
       }
-      resolve({
-        mintUrl,
-        tokens: validTokens,
-        blocksPerEndpoint: Number.isFinite(blocksPerEndpoint) && blocksPerEndpoint > 0 ? blocksPerEndpoint : 1,
-      });
     }
 
     window.addEventListener('message', onMessage);
@@ -377,25 +478,5 @@ export async function claimRemoteStarterCredits(
     throw new Error('Starter storage credits expired or are no longer available. Enter your invite code instead.');
   }
   const data = await response.json() as Record<string, unknown> | null;
-  const mintUrl = typeof data?.mintUrl === 'string' ? data.mintUrl : '';
-  const rawTokens = Array.isArray(data?.tokens) ? data.tokens : [];
-  const blocksPerEndpoint = Number(data?.blocksPerEndpoint);
-
-  const validTokens: BlindToken[] = [];
-  for (const item of rawTokens) {
-    if (!item || typeof item !== 'object') continue;
-    const t = item as Partial<BlindToken>;
-    const keyInfo = typeof t.kid === 'string' ? parseKeyId(t.kid) : null;
-    if (keyInfo?.aud === 'mint' && typeof t.msg === 'string' && typeof t.sig === 'string') {
-      validTokens.push({ kid: t.kid!, msg: t.msg, sig: t.sig });
-    }
-  }
-  if (validTokens.length === 0) {
-    throw new Error('No valid starter storage credits were received from the app.');
-  }
-  return {
-    mintUrl,
-    tokens: validTokens,
-    blocksPerEndpoint: Number.isFinite(blocksPerEndpoint) && blocksPerEndpoint > 0 ? blocksPerEndpoint : 1,
-  };
+  return parseStarterClaimPayload(data);
 }

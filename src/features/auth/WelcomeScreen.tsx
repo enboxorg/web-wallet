@@ -11,7 +11,7 @@
  * → endpoints) with a zero-decision default.
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { ChevronDown, Fingerprint, ShieldCheck } from 'lucide-react';
 
 import { Button } from '@/components/ui/Button';
@@ -25,8 +25,9 @@ import {
   getDwnEndpointValidationError,
 } from '@/lib/dwn-endpoints';
 import { markJustOnboarded } from '@/lib/auto-identity';
-import { DEFAULT_MINT_URL, previewInvite, type InvitePreview } from '@/lib/blind-tokens';
-import { detectBlindTokenEndpoints } from '@/features/connect/starter-storage-handoff';
+import type { InvitePreview } from '@/lib/blind-tokens';
+import { validateStarterInviteCode } from '@/features/connect/starter-storage-handoff';
+import { useBlindTokenEndpoints } from '@/features/connect/use-blind-token-endpoints';
 import {
   createPasskeyVault,
   isPasskeyVaultUnsupportedError,
@@ -54,65 +55,28 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [dwnEndpoints, setDwnEndpoints] = useState<string[]>(getConfiguredDwnEndpoints);
-  const [blindEndpoints, setBlindEndpoints] = useState<string[]>([]);
-  const [blindEndpointsCheckedKey, setBlindEndpointsCheckedKey] = useState<string | null>(null);
+  const { blindEndpoints, resolveBlindEndpoints } = useBlindTokenEndpoints(dwnEndpoints);
   const [inviteCode, setInviteCode] = useState('');
   const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
 
   const endpointsInvalid = getDwnEndpointValidationError(dwnEndpoints) !== null;
 
-  const endpointsKey = dwnEndpoints.join('|');
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void detectBlindTokenEndpoints(dwnEndpoints, undefined, controller.signal).then((found) => {
-      if (!controller.signal.aborted) {
-        setBlindEndpoints((prev) =>
-          prev.length === found.length && prev.every((v, i) => v === found[i]) ? prev : found,
-        );
-        setBlindEndpointsCheckedKey(endpointsKey);
-      }
-    });
-    return () => { controller.abort(); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [endpointsKey]);
-
   const ensureInviteReady = useCallback(async (): Promise<string | undefined> => {
-    const resolvedBlindEndpoints = blindEndpointsCheckedKey === endpointsKey
-      ? blindEndpoints
-      : await detectBlindTokenEndpoints(dwnEndpoints);
-    if (blindEndpointsCheckedKey !== endpointsKey) {
-      setBlindEndpoints((prev) =>
-        prev.length === resolvedBlindEndpoints.length && prev.every((v, i) => v === resolvedBlindEndpoints[i])
-          ? prev
-          : resolvedBlindEndpoints,
-      );
-      setBlindEndpointsCheckedKey(endpointsKey);
-    }
+    const resolvedBlindEndpoints = await resolveBlindEndpoints();
     if (resolvedBlindEndpoints.length === 0) return undefined;
-    const trimmed = inviteCode.trim();
-    if (!trimmed) {
-      throw new Error(
-        `Enter an Enbox Node storage invite code first (${resolvedBlindEndpoints.length} credits minimum for cloud nodes).`,
-      );
-    }
-    if (invitePreview?.valid && invitePreview.remainingUses > 0 && invitePreview.credits >= resolvedBlindEndpoints.length) {
-      return trimmed;
-    }
-    const preview = await previewInvite({ mintUrl: DEFAULT_MINT_URL, inviteCode: trimmed });
-    if (!preview.valid || preview.remainingUses <= 0) {
+    try {
+      const validated = await validateStarterInviteCode({
+        inviteCode,
+        blindEndpointsCount: resolvedBlindEndpoints.length,
+        cachedPreview: invitePreview,
+      });
+      setInvitePreview(validated.preview);
+      return validated.inviteCode;
+    } catch (err) {
       setInvitePreview(null);
-      throw new Error('This storage invite code is invalid, already used, or expired.');
+      throw err;
     }
-    if (preview.credits < resolvedBlindEndpoints.length) {
-      setInvitePreview(null);
-      throw new Error(
-        `This invite has ${preview.credits} credit${preview.credits === 1 ? '' : 's'}, but ${resolvedBlindEndpoints.length} are needed for your cloud Enbox Nodes.`,
-      );
-    }
-    setInvitePreview(preview);
-    return trimmed;
-  }, [blindEndpoints, blindEndpointsCheckedKey, dwnEndpoints, endpointsKey, inviteCode, invitePreview]);
+  }, [inviteCode, invitePreview, resolveBlindEndpoints]);
 
   const finishSetup = useCallback(
     async (password: string, viaPasskey: boolean, resolvedInvite?: string) => {
