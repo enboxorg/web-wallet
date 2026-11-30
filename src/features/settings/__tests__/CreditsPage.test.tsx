@@ -87,6 +87,12 @@ const sampleDescriptor = {
 describe('CreditsPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.identitiesResult.data = [
+      {
+        did: { uri: 'did:dht:alice00000000000000000000000000' },
+        metadata: { name: 'Personal' },
+      },
+    ];
     mocks.refreshIdentityRouting.mockResolvedValue(undefined);
     mocks.getVaultSummary.mockResolvedValue({
       mintUrl: 'https://mint.enbox.id',
@@ -244,5 +250,123 @@ describe('CreditsPage', () => {
     await waitFor(() => {
       expect(mocks.refreshMintCredits).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it('enables Refresh credits when only expired notes exist and shows cleanup toast', async () => {
+    mocks.getVaultSummary.mockResolvedValue({
+      mintUrl: 'https://mint.enbox.id',
+      totalCredits: 0,
+      mintTokenCount: 0,
+      expiredMintTokenCount: 2,
+      denominations: [],
+      serviceTokenCounts: {},
+      totalServiceTokenCount: 0,
+    });
+    mocks.refreshMintCredits.mockResolvedValue({
+      mintUrl: 'https://mint.enbox.id',
+      totalCredits: 0,
+      mintTokenCount: 0,
+      expiredMintTokenCount: 0,
+      denominations: [],
+      serviceTokenCounts: {},
+      totalServiceTokenCount: 0,
+    });
+
+    const { user } = renderWithProviders(<CreditsPage />);
+    expect(await screen.findByText(/2 expired notes skipped/i)).toBeInTheDocument();
+
+    const refreshBtn = screen.getByRole('button', { name: /refresh credits/i });
+    expect(refreshBtn).toBeEnabled();
+
+    await user.click(refreshBtn);
+    await waitFor(() => {
+      expect(mocks.refreshMintCredits).toHaveBeenCalledTimes(1);
+    });
+    expect(mocks.toastSuccess).toHaveBeenCalledWith('Cleaned up expired credit notes');
+  });
+
+  it('ignores stale endpoint quota responses when switching profiles', async () => {
+    const aliceDid = 'did:dht:alice00000000000000000000000000';
+    const bobDid = 'did:dht:bob00000000000000000000000000000';
+    mocks.identitiesResult.data = [
+      { did: { uri: aliceDid }, metadata: { name: 'Personal' } },
+      { did: { uri: bobDid }, metadata: { name: 'Work' } },
+    ];
+
+    let resolveAliceQuota!: (value: unknown) => void;
+    const aliceQuotaPromise = new Promise((resolve) => {
+      resolveAliceQuota = resolve;
+    });
+
+    mocks.fetchEndpointQuota.mockImplementation(async ({ didUri }: { didUri: string }) => {
+      if (didUri === aliceDid) {
+        return aliceQuotaPromise;
+      }
+      return {
+        did: bobDid,
+        registered: true,
+        suspended: false,
+        quotaEnforced: true,
+        storage: {
+          usedBytes: 20 * 1024 * 1024,
+          limitBytes: 50 * 1024 * 1024,
+          remainingBytes: 30 * 1024 * 1024,
+          messageCount: 5,
+          maxMessages: 0,
+        },
+        leases: [],
+      };
+    });
+
+    const { user } = renderWithProviders(<CreditsPage />);
+    await screen.findByText('5 credits');
+
+    await waitFor(() => {
+      expect(mocks.fetchEndpointQuota).toHaveBeenCalledWith(
+        expect.objectContaining({ didUri: aliceDid }),
+      );
+    });
+
+    await user.selectOptions(screen.getByLabelText(/profile/i), bobDid);
+    expect(await screen.findByText(/20 MiB of 50 MiB used/i)).toBeInTheDocument();
+
+    resolveAliceQuota({
+      did: aliceDid,
+      registered: true,
+      suspended: false,
+      quotaEnforced: true,
+      storage: {
+        usedBytes: 5 * 1024 * 1024,
+        limitBytes: 50 * 1024 * 1024,
+        remainingBytes: 45 * 1024 * 1024,
+        messageCount: 1,
+        maxMessages: 0,
+      },
+      leases: [],
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.getByText(/20 MiB of 50 MiB used/i)).toBeInTheDocument();
+    expect(screen.queryByText(/5 MiB of 50 MiB used/i)).not.toBeInTheDocument();
+  });
+
+  it('shows unavailable tariff and disables top-up when mintConfig has no matching tariff', async () => {
+    mocks.fetchMintConfig.mockResolvedValue({
+      version: 1,
+      issuer: 'https://mint.enbox.id',
+      suite: 'RSABSSA-SHA384-PSS-Randomized',
+      creditValueUsdCents: 25,
+      mintDenominations: [{ unit: 'c1', credits: 1 }],
+      tariffs: [],
+      currentEpoch: '2026-Q4',
+      keys: [],
+      issuedAt: '2026-10-01T00:00:00.000Z',
+    });
+
+    renderWithProviders(<CreditsPage />);
+
+    expect(await screen.findByText('No active storage tariff')).toBeInTheDocument();
+    const addBtn = screen.getByRole('button', { name: /add storage block/i });
+    expect(addBtn).toBeDisabled();
   });
 });

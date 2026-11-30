@@ -25,11 +25,13 @@ import {
   fetchEndpointQuota,
   fetchMintConfig,
   type InvitePreview,
+  isMintAcceptedByDescriptor,
   type MintConfigDocument,
   normalizeBaseUrl,
   previewInvite,
   resolveMintUrl,
   type ServerBlindTokenDescriptor,
+  type StorageLeaseUnitSpec,
 } from '@/lib/blind-tokens';
 import {
   type BlindTokenVaultSummary,
@@ -81,6 +83,11 @@ function formatEndpointLabel(endpoint: string): string {
   } catch {
     return endpoint;
   }
+}
+
+function formatStorageUnitLabel(spec: StorageLeaseUnitSpec): string {
+  const days = Math.round(spec.durationSeconds / 86_400);
+  return `${formatBytes(spec.bytes)} (${days >= 365 ? '1 year' : `${days} days`})`;
 }
 
 export default function CreditsPage() {
@@ -141,23 +148,40 @@ export default function CreditsPage() {
 
   const [endpointStates, setEndpointStates] = useState<Record<string, EndpointStorageStatus>>({});
   const [topUpEndpoint, setTopUpEndpoint] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const endpointGenRef = useRef(0);
+  const prevDidRef = useRef(selectedDid);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadVaultAndMint = useCallback(async () => {
     setVaultLoading(true);
     setVaultError(null);
     try {
       const summary = await getVaultSummary(agent);
+      if (!mountedRef.current) return;
       setVaultSummary(summary);
       try {
         const config = await fetchMintConfig(summary.mintUrl || DEFAULT_MINT_URL);
-        setMintConfig(config);
+        if (mountedRef.current) {
+          setMintConfig(config);
+        }
       } catch {
         // Keep page functional even if mint config is temporarily unreachable.
       }
     } catch (err) {
-      setVaultError(err instanceof Error ? err.message : 'Failed to read credit vault');
+      if (mountedRef.current) {
+        setVaultError(err instanceof Error ? err.message : 'Failed to read credit vault');
+      }
     } finally {
-      setVaultLoading(false);
+      if (mountedRef.current) {
+        setVaultLoading(false);
+      }
     }
   }, [agent]);
 
@@ -169,7 +193,9 @@ export default function CreditsPage() {
     endpoint: string,
     didUri: string,
     forceInfoRefresh = false,
+    generation = endpointGenRef.current,
   ) => {
+    if (!mountedRef.current || generation !== endpointGenRef.current) return;
     setEndpointStates((prev) => ({
       ...prev,
       [endpoint]: {
@@ -182,8 +208,9 @@ export default function CreditsPage() {
 
     try {
       const info = await fetchEndpointBlindTokenInfo(endpoint, { forceRefresh: forceInfoRefresh });
-      let quota: DwnQuotaResponse | undefined;
+      if (!mountedRef.current || generation !== endpointGenRef.current) return;
 
+      let quota: DwnQuotaResponse | undefined;
       if (info.blindToken) {
         quota = await fetchEndpointQuota({
           endpoint,
@@ -191,11 +218,18 @@ export default function CreditsPage() {
           quotaUrl: info.blindToken.quotaUrl,
           agent,
         });
+        if (!mountedRef.current || generation !== endpointGenRef.current) return;
 
         const mintUrl = resolveMintUrl(info.blindToken.issuerUrls, mintUrlRef.current);
         const currentConfig = mintConfigRef.current;
         if (!currentConfig || normalizeBaseUrl(currentConfig.issuer) !== mintUrl) {
-          fetchMintConfig(mintUrl).then(setMintConfig).catch(() => undefined);
+          fetchMintConfig(mintUrl)
+            .then((config) => {
+              if (mountedRef.current && generation === endpointGenRef.current) {
+                setMintConfig(config);
+              }
+            })
+            .catch(() => undefined);
         }
       }
 
@@ -209,6 +243,7 @@ export default function CreditsPage() {
         },
       }));
     } catch (err) {
+      if (!mountedRef.current || generation !== endpointGenRef.current) return;
       setEndpointStates((prev) => ({
         ...prev,
         [endpoint]: {
@@ -222,13 +257,20 @@ export default function CreditsPage() {
   }, [agent]);
 
   const refreshAllEndpoints = useCallback((forceInfoRefresh = false) => {
+    const gen = ++endpointGenRef.current;
+    const didChanged = prevDidRef.current !== selectedDid;
+    prevDidRef.current = selectedDid;
+    if (didChanged) {
+      setEndpointStates({});
+    }
+
     const endpoints = activeEndpointsKey.split('|').filter(Boolean);
     if (!selectedDid || endpoints.length === 0) return;
     if (forceInfoRefresh) {
       clearEndpointBlindTokenCache();
     }
     for (const endpoint of endpoints) {
-      void refreshEndpointStatus(endpoint, selectedDid, forceInfoRefresh);
+      void refreshEndpointStatus(endpoint, selectedDid, forceInfoRefresh, gen);
     }
   }, [selectedDid, activeEndpointsKey, refreshEndpointStatus]);
 
@@ -242,7 +284,11 @@ export default function CreditsPage() {
     try {
       const updated = await refreshMintCredits(agent);
       setVaultSummary(updated);
-      toast.success(`Refreshed ${updated.totalCredits} credit${updated.totalCredits === 1 ? '' : 's'} into the current epoch`);
+      toast.success(
+        updated.totalCredits === 0
+          ? 'Cleaned up expired credit notes'
+          : `Refreshed ${updated.totalCredits} credit${updated.totalCredits === 1 ? '' : 's'} into the current epoch`,
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to refresh credits';
       setVaultError(msg);
@@ -357,7 +403,11 @@ export default function CreditsPage() {
             size="sm"
             onClick={handleRefreshCredits}
             loading={refreshingCredits}
-            disabled={vaultLoading || (vaultSummary?.mintTokenCount ?? 0) === 0}
+            disabled={
+              vaultLoading ||
+              ((vaultSummary?.mintTokenCount ?? 0) === 0 &&
+                (vaultSummary?.expiredMintTokenCount ?? 0) === 0)
+            }
             className="shrink-0"
           >
             <RefreshCw className="size-3.5" aria-hidden="true" />
@@ -534,23 +584,38 @@ export default function CreditsPage() {
               const descriptor = state?.info?.blindToken;
               const quota = state?.quota;
 
-              let unitLabel = '50 MiB storage block (1 year)';
+              const activeMintUrl = vaultSummary?.mintUrl || DEFAULT_MINT_URL;
+              const mintAccepted = descriptor
+                ? isMintAcceptedByDescriptor(activeMintUrl, descriptor)
+                : true;
+
               let unitCost = 1;
-              if (descriptor && mintConfig) {
-                try {
-                  const chosen = chooseStorageUnit(mintConfig, descriptor);
-                  unitCost = chosen.tariff.credits;
-                  const days = Math.round(chosen.unitSpec.durationSeconds / 86_400);
-                  unitLabel = `${formatBytes(chosen.unitSpec.bytes)} (${days >= 365 ? '1 year' : `${days} days`})`;
-                } catch {
-                  // Use default label if no matching active mint tariff is loaded yet.
+              let tariffAvailable = true;
+              let tariffSummary = 'Storage block';
+              if (descriptor) {
+                if (mintConfig) {
+                  try {
+                    const chosen = chooseStorageUnit(mintConfig, descriptor);
+                    unitCost = chosen.tariff.credits;
+                    tariffSummary = `${formatStorageUnitLabel(chosen.unitSpec)} · ${unitCost} credit${unitCost === 1 ? '' : 's'}`;
+                  } catch {
+                    tariffAvailable = false;
+                    tariffSummary = 'No active storage tariff';
+                  }
+                } else {
+                  const largestSpec = [...descriptor.units].sort((a, b) => b.bytes - a.bytes)[0];
+                  tariffSummary = largestSpec
+                    ? formatStorageUnitLabel(largestSpec)
+                    : 'Storage block';
                 }
               }
 
               const heldForAudience = descriptor
                 ? (vaultSummary?.serviceTokenCounts[descriptor.audience]?.count ?? 0)
                 : 0;
-              const canTopUp = Boolean(descriptor) && (totalCredits >= unitCost || heldForAudience > 0);
+              const canTopUp =
+                Boolean(descriptor) &&
+                (heldForAudience > 0 || (tariffAvailable && mintAccepted && totalCredits >= unitCost));
 
               const limitBytes = quota?.storage.limitBytes ?? 0;
               const usedBytes = quota?.storage.usedBytes ?? 0;
@@ -644,7 +709,9 @@ export default function CreditsPage() {
                   {descriptor && (
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-3">
                       <span className="text-xs text-text-tertiary">
-                        {unitLabel} · {unitCost} credit{unitCost === 1 ? '' : 's'}
+                        {tariffAvailable && !mintAccepted && heldForAudience === 0
+                          ? `Credits from ${formatEndpointLabel(activeMintUrl)} are not accepted by this endpoint`
+                          : tariffSummary}
                       </span>
                       <Button
                         size="sm"

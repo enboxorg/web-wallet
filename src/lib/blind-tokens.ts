@@ -163,13 +163,144 @@ export class BlindTokenHttpError extends Error {
   }
 }
 
+export class InsufficientCreditsError extends Error {
+  readonly required: number;
+  readonly available: number;
+
+  constructor(required: number, available: number, message?: string) {
+    super(message ?? `Insufficient credits: need ${required}, have ${available}`);
+    this.name = 'InsufficientCreditsError';
+    this.required = required;
+    this.available = available;
+  }
+}
+
+export class UnsupportedStorageTariffError extends Error {
+  readonly audience: string;
+
+  constructor(audience: string) {
+    super(`No active storage tariff found for ${audience}`);
+    this.name = 'UnsupportedStorageTariffError';
+    this.audience = audience;
+  }
+}
+
+const LOCAL_SERVICE_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
 export function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
+export function validateBlindTokenServiceUrl(
+  url: string,
+  label = 'Service URL',
+  options?: { allowQuery?: boolean },
+): string {
+  const trimmed = url.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`${label} cannot be empty`);
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`${label} must be a valid absolute URL`);
+  }
+
+  const isDevLoopback =
+    Boolean(import.meta.env?.DEV) &&
+    parsed.protocol === 'http:' &&
+    LOCAL_SERVICE_HOSTS.has(parsed.hostname);
+
+  if (parsed.protocol !== 'https:' && !isDevLoopback) {
+    throw new Error(`${label} must use HTTPS`);
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new Error(`${label} cannot contain credentials`);
+  }
+  if (parsed.hash !== '') {
+    throw new Error(`${label} cannot contain a URL fragment`);
+  }
+  if (!options?.allowQuery && parsed.search !== '') {
+    throw new Error(`${label} cannot contain a query string`);
+  }
+
+  if (options?.allowQuery && parsed.search !== '') {
+    return parsed.toString();
+  }
+  return normalizeBaseUrl(parsed.toString());
+}
+
+export function resolveSameOriginEndpointUrl(
+  endpoint: string,
+  candidateUrl: string | undefined,
+  defaultPath: string,
+  label: string,
+): string {
+  const normalizedEndpoint = validateBlindTokenServiceUrl(endpoint, 'DWN endpoint');
+  const endpointOrigin = new URL(normalizedEndpoint).origin;
+  const trimmedCandidate = candidateUrl?.trim();
+  if (!trimmedCandidate) {
+    return `${normalizedEndpoint}${defaultPath}`;
+  }
+
+  const validatedCandidate = validateBlindTokenServiceUrl(trimmedCandidate, label, {
+    allowQuery: true,
+  });
+  const targetOrigin = new URL(validatedCandidate).origin;
+  if (targetOrigin !== endpointOrigin) {
+    throw new Error(
+      `${label} origin (${targetOrigin}) must match DWN endpoint origin (${endpointOrigin})`,
+    );
+  }
+  return validatedCandidate;
+}
+
+export function isMintAcceptedByDescriptor(
+  mintUrl: string,
+  descriptor: ServerBlindTokenDescriptor,
+): boolean {
+  const issuerUrls = descriptor.issuerUrls.map((u) => u.trim()).filter(Boolean);
+  if (issuerUrls.length === 0) {
+    return true;
+  }
+
+  let normalizedMint: string;
+  try {
+    normalizedMint = validateBlindTokenServiceUrl(mintUrl, 'Mint URL');
+  } catch {
+    return false;
+  }
+
+  return issuerUrls.some((candidate) => {
+    try {
+      return validateBlindTokenServiceUrl(candidate, 'Mint URL') === normalizedMint;
+    } catch {
+      return false;
+    }
+  });
+}
+
 export function resolveMintUrl(issuerUrls?: readonly string[], preferred?: string): string {
-  const candidate = preferred?.trim() || issuerUrls?.find((u) => u.trim().length > 0) || DEFAULT_MINT_URL;
-  return normalizeBaseUrl(candidate);
+  const normalizedIssuers = (issuerUrls ?? [])
+    .map((u) => u.trim())
+    .filter(Boolean)
+    .map((u) => validateBlindTokenServiceUrl(u, 'Mint URL'));
+
+  const trimmedPreferred = preferred?.trim();
+  const normalizedPreferred = trimmedPreferred
+    ? validateBlindTokenServiceUrl(trimmedPreferred, 'Mint URL')
+    : undefined;
+
+  if (normalizedIssuers.length > 0) {
+    if (normalizedPreferred && normalizedIssuers.includes(normalizedPreferred)) {
+      return normalizedPreferred;
+    }
+    return normalizedIssuers[0]!;
+  }
+
+  return normalizedPreferred ?? DEFAULT_MINT_URL;
 }
 
 const BASE64URL_REGEX = /^[A-Za-z0-9_-]*$/;
@@ -289,7 +420,7 @@ export function selectMintInputs<T extends BlindToken>(
 
   const totalAvailable = priced.reduce((sum, item) => sum + item.credits, 0);
   if (totalAvailable < targetCredits) {
-    throw new Error(`Insufficient credits: need ${targetCredits}, have ${totalAvailable}`);
+    throw new InsufficientCreditsError(targetCredits, totalAvailable);
   }
 
   // Exact single-token match first.
@@ -435,7 +566,8 @@ export async function fetchMintConfig(
   mintUrl: string = DEFAULT_MINT_URL,
   fetchFn: typeof fetch = fetch,
 ): Promise<MintConfigDocument> {
-  const res = await fetchFn(`${normalizeBaseUrl(mintUrl)}/.well-known/mint-config.json`);
+  const validatedMintUrl = validateBlindTokenServiceUrl(mintUrl, 'Mint URL');
+  const res = await fetchFn(`${validatedMintUrl}/.well-known/mint-config.json`);
   if (!res.ok) {
     const err = await readErrorPayload(res);
     throw new BlindTokenHttpError(
@@ -603,6 +735,11 @@ export async function exchangeTokens(params: {
   if (params.inputs.length === 0) {
     throw new Error('exchangeTokens requires at least one input token');
   }
+  if (params.inputs.length > MAX_EXCHANGE_INPUTS) {
+    throw new Error(
+      `exchangeTokens accepts at most ${MAX_EXCHANGE_INPUTS} input tokens per swap, received ${params.inputs.length}`,
+    );
+  }
 
   const fetchFn = params.fetchFn ?? fetch;
   const mintUrl = resolveMintUrl(undefined, params.mintUrl);
@@ -719,7 +856,7 @@ export function chooseStorageUnit(
 
   const selected = candidates[0];
   if (!selected) {
-    throw new Error(`No active storage tariff found for ${descriptor.audience}`);
+    throw new UnsupportedStorageTariffError(descriptor.audience);
   }
   return selected;
 }
@@ -749,7 +886,7 @@ export async function fetchEndpointBlindTokenInfo(
   endpoint: string,
   options?: { fetchFn?: typeof fetch; forceRefresh?: boolean; nowMs?: number },
 ): Promise<EndpointBlindTokenInfo> {
-  const normalized = normalizeBaseUrl(endpoint);
+  const normalized = validateBlindTokenServiceUrl(endpoint, 'DWN endpoint');
   const nowMs = options?.nowMs ?? Date.now();
   const useCache = !options?.fetchFn && !options?.forceRefresh;
 
@@ -795,8 +932,11 @@ export async function postBlindTokenRegistration(params: {
   blindTokens: readonly BlindToken[];
   fetchFn?: typeof fetch;
 }): Promise<DwnRegistrationBlindTokenResult> {
+  const registrationUrl = validateBlindTokenServiceUrl(params.registrationUrl, 'registrationUrl', {
+    allowQuery: true,
+  });
   const fetchFn = params.fetchFn ?? fetch;
-  const res = await fetchFn(params.registrationUrl, {
+  const res = await fetchFn(registrationUrl, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -889,7 +1029,13 @@ export async function fetchEndpointQuota(params: {
   nowMs?: number;
 }): Promise<DwnQuotaResponse> {
   const fetchFn = params.fetchFn ?? fetch;
-  const endpoint = normalizeBaseUrl(params.endpoint);
+  const endpoint = validateBlindTokenServiceUrl(params.endpoint, 'DWN endpoint');
+  const url = resolveSameOriginEndpointUrl(
+    endpoint,
+    params.quotaUrl,
+    '/registration/quota',
+    'quotaUrl',
+  );
   const authHeader = await buildDidPopHeader({
     didUri: params.didUri,
     audience: endpoint,
@@ -899,7 +1045,6 @@ export async function fetchEndpointQuota(params: {
     nowMs: params.nowMs,
   });
 
-  const url = params.quotaUrl || `${endpoint}/registration/quota`;
   const res = await fetchFn(url, {
     method: 'GET',
     headers: { authorization: authHeader },

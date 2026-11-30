@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { RSABSSA } from '@cloudflare/blindrsa-ts';
 
 import {
@@ -10,13 +10,19 @@ import {
   exchangeTokens,
   fetchEndpointBlindTokenInfo,
   fetchEndpointQuota,
+  fetchMintConfig,
   formatKeyId,
   fromBase64Url,
+  InsufficientCreditsError,
+  MAX_EXCHANGE_INPUTS,
   type MintConfigDocument,
   parseKeyId,
+  postBlindTokenRegistration,
+  resolveMintUrl,
   selectMintInputs,
   type ServerBlindTokenDescriptor,
   toBase64Url,
+  UnsupportedStorageTariffError,
 } from '../blind-tokens';
 
 async function makeMintFixture() {
@@ -77,6 +83,12 @@ async function makeMintFixture() {
 }
 
 describe('blind-tokens', () => {
+  let fixture: Awaited<ReturnType<typeof makeMintFixture>>;
+
+  beforeAll(async () => {
+    fixture = await makeMintFixture();
+  }, 30_000);
+
   it('parses and formats key IDs and decomposes credits', () => {
     const kid = formatKeyId('dwn-cf-east', 'storage-50mb-1yr', '2026-Q4');
     expect(kid).toBe('dwn-cf-east:storage-50mb-1yr:2026-Q4');
@@ -125,7 +137,7 @@ describe('blind-tokens', () => {
   });
 
   it('claims an invite via RSABSSA blind signature and swaps into a single service audience + change', async () => {
-    const { config, rsaKeys } = await makeMintFixture();
+    const { config, rsaKeys } = fixture;
     const suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -188,10 +200,10 @@ describe('blind-tokens', () => {
     expect(swapped.tokens[0]!.kid).toBe('dwn-cf-east:storage-50mb-1yr:2026-Q4');
     expect(swapped.change).toHaveLength(3);
     expect(swapped.change.every((t) => t.kid === 'mint:c1:2026-Q4')).toBe(true);
-  });
+  }, 30_000);
 
   it('rejects swaps spanning more than one non-mint target service audience', async () => {
-    const { config } = await makeMintFixture();
+    const { config } = fixture;
     await expect(
       exchangeTokens({
         mintUrl: 'https://mint.enbox.id',
@@ -206,7 +218,7 @@ describe('blind-tokens', () => {
   });
 
   it('chooses a matching supported storage tariff for an endpoint descriptor', async () => {
-    const { config } = await makeMintFixture();
+    const { config } = fixture;
     const descriptor: ServerBlindTokenDescriptor = {
       audience: 'dwn-cf-east',
       issuerUrls: ['https://mint.enbox.id'],
@@ -326,5 +338,75 @@ describe('blind-tokens', () => {
         fetchFn: fetchMock as unknown as typeof fetch,
       }),
     ).rejects.toBeInstanceOf(BlindTokenHttpError);
+  });
+
+  it('validates service URLs, blocks cross-origin quotaUrl, and resolves issuerUrls cleanly', async () => {
+    const fetchSpy = vi.fn();
+
+    expect(resolveMintUrl(['https://mint-b.example/'], 'https://mint.enbox.id')).toBe(
+      'https://mint-b.example',
+    );
+    expect(
+      resolveMintUrl(['https://mint-a.example', 'https://mint-b.example/'], 'https://mint-b.example'),
+    ).toBe('https://mint-b.example');
+    expect(() => resolveMintUrl(undefined, 'http://mint.enbox.id')).toThrow(/HTTPS/);
+    expect(() => resolveMintUrl(undefined, 'https://user:pass@mint.enbox.id')).toThrow(/credentials/);
+
+    await expect(fetchMintConfig('http://mint.enbox.id', fetchSpy as unknown as typeof fetch)).rejects.toThrow(/HTTPS/);
+    await expect(
+      fetchEndpointBlindTokenInfo('http://remote-dwn.example', { fetchFn: fetchSpy as unknown as typeof fetch }),
+    ).rejects.toThrow(/HTTPS/);
+    await expect(
+      postBlindTokenRegistration({
+        registrationUrl: 'http://remote-dwn.example/registration',
+        did: 'did:dht:alice',
+        blindTokens: [],
+        fetchFn: fetchSpy as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/HTTPS/);
+    await expect(
+      fetchEndpointQuota({
+        endpoint: 'https://cf-east.dwn.enbox.id',
+        didUri: 'did:dht:alice',
+        quotaUrl: 'https://attacker.example/steal-pop',
+        signer: { algorithm: 'EdDSA', keyId: '#0', sign: vi.fn(async () => new Uint8Array(4)) },
+        fetchFn: fetchSpy as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/origin/i);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('enforces MAX_EXCHANGE_INPUTS and throws typed credit/tariff errors', async () => {
+    const { config } = fixture;
+    const tooMany = Array.from({ length: MAX_EXCHANGE_INPUTS + 1 }, (_, i) => ({
+      kid: 'mint:c1:2026-Q4',
+      msg: `m-${i}`,
+      sig: 's',
+    }));
+
+    await expect(
+      exchangeTokens({
+        mintUrl: 'https://mint.enbox.id',
+        inputs: tooMany,
+        targetOutputs: [],
+        config,
+        fetchFn: vi.fn() as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/at most 32/);
+
+    expect(() =>
+      selectMintInputs([{ kid: 'mint:c1:2026-Q4', msg: 'm', sig: 's' }], 4, config.mintDenominations),
+    ).toThrow(InsufficientCreditsError);
+
+    expect(() =>
+      chooseStorageUnit(config, {
+        audience: 'dwn-unknown',
+        issuerUrls: ['https://mint.enbox.id'],
+        units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+        registrationUrl: 'https://unknown.example/registration',
+        quotaUrl: 'https://unknown.example/registration/quota',
+      }),
+    ).toThrow(UnsupportedStorageTariffError);
   });
 });

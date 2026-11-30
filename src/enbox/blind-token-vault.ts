@@ -3,17 +3,23 @@ import {
   BlindTokenHttpError,
   chooseStorageUnit,
   claimInvite,
+  decomposeCredits,
+  DEFAULT_MINT_URL,
   type DidPopAgentLike,
   type DwnRegistrationBlindTokenResult,
   exchangeTokens,
   fetchMintConfig,
+  InsufficientCreditsError,
+  isMintAcceptedByDescriptor,
+  MAX_EXCHANGE_INPUTS,
   type MintConfigDocument,
-  normalizeBaseUrl,
   parseKeyId,
   postBlindTokenRegistration,
   resolveMintUrl,
+  resolveSameOriginEndpointUrl,
   selectMintInputs,
   type ServerBlindTokenDescriptor,
+  validateBlindTokenServiceUrl,
 } from '@/lib/blind-tokens';
 
 export const BLIND_TOKENS_SECRET_KEY = 'enbox:blind-tokens:v1';
@@ -152,9 +158,18 @@ function parseVaultBytes(bytes: Uint8Array | undefined): BlindTokenVaultData {
     }
   }
 
+  let mintUrl = DEFAULT_MINT_URL;
+  if (typeof parsed.mintUrl === 'string' && parsed.mintUrl.trim().length > 0) {
+    try {
+      mintUrl = resolveMintUrl(undefined, parsed.mintUrl);
+    } catch {
+      mintUrl = DEFAULT_MINT_URL;
+    }
+  }
+
   return {
     version: 1,
-    mintUrl: resolveMintUrl(undefined, typeof parsed.mintUrl === 'string' ? parsed.mintUrl : undefined),
+    mintUrl,
     mintCredits,
     serviceTokens,
   };
@@ -308,7 +323,10 @@ export async function hasCreditsForEndpoint(
       return true;
     }
 
-    return vault.mintCredits.some((token) => !isTokenExpired(token, nowMs));
+    return (
+      isMintAcceptedByDescriptor(vault.mintUrl, descriptor) &&
+      vault.mintCredits.some((token) => !isTokenExpired(token, nowMs))
+    );
   } catch {
     return false;
   }
@@ -388,23 +406,83 @@ export async function refreshMintCredits(
     }
 
     const config = await fetchMintConfig(mintUrl, fetchFn);
-    const { change } = await exchangeTokens({
-      mintUrl,
-      inputs: validMint,
-      targetOutputs: [],
-      config,
-      fetchFn,
-    });
+    const saveProgress = async (mintCredits: StoredBlindToken[]): Promise<BlindTokenVaultData> => {
+      const snapshot: BlindTokenVaultData = {
+        version: 1,
+        mintUrl,
+        mintCredits,
+        serviceTokens: prunedExpiredService,
+      };
+      await saveBlindTokenVault(agent, snapshot);
+      return snapshot;
+    };
 
-    const refreshed = enrichTokensWithConfig(change, config);
-    const nextVault: BlindTokenVaultData = {
+    const exchangeBatch = async (
+      batch: readonly StoredBlindToken[],
+      remaining: readonly StoredBlindToken[],
+      accumulated: readonly StoredBlindToken[],
+    ): Promise<{ refreshedBatch: StoredBlindToken[]; snapshot: BlindTokenVaultData }> => {
+      const { change } = await exchangeTokens({
+        mintUrl,
+        inputs: batch,
+        targetOutputs: [],
+        config,
+        fetchFn,
+      });
+      const refreshedBatch = enrichTokensWithConfig(change, config);
+      const snapshot = await saveProgress([...remaining, ...accumulated, ...refreshedBatch]);
+      return { refreshedBatch, snapshot };
+    };
+
+    // Pass 1: exchange active mint credits in batches of at most MAX_EXCHANGE_INPUTS,
+    // saving after each batch so transient failures never lose unspent change.
+    let pending = [...validMint];
+    let refreshed: StoredBlindToken[] = [];
+    let latestVault: BlindTokenVaultData = {
       version: 1,
       mintUrl,
-      mintCredits: refreshed,
+      mintCredits: validMint,
       serviceTokens: prunedExpiredService,
     };
-    await saveBlindTokenVault(agent, nextVault);
-    return summarizeBlindTokenVault(nextVault, nowMs);
+
+    while (pending.length > 0) {
+      const batch = pending.slice(0, MAX_EXCHANGE_INPUTS);
+      const rest = pending.slice(batch.length);
+      const { refreshedBatch, snapshot } = await exchangeBatch(batch, rest, refreshed);
+      refreshed = [...refreshed, ...refreshedBatch];
+      pending = rest;
+      latestVault = snapshot;
+    }
+
+    // Pass 2: consolidate across batch boundaries when multiple batches were exchanged.
+    while (refreshed.length > MAX_EXCHANGE_INPUTS) {
+      const prevCount = refreshed.length;
+      let unconsumed = [...refreshed];
+      let nextRound: StoredBlindToken[] = [];
+      while (unconsumed.length >= 2) {
+        const batch = unconsumed.slice(0, MAX_EXCHANGE_INPUTS);
+        const rest = unconsumed.slice(batch.length);
+        const { refreshedBatch, snapshot } = await exchangeBatch(batch, rest, nextRound);
+        nextRound = [...nextRound, ...refreshedBatch];
+        unconsumed = rest;
+        latestVault = snapshot;
+      }
+      refreshed = [...unconsumed, ...nextRound];
+      if (refreshed.length >= prevCount) {
+        break;
+      }
+    }
+
+    if (validMint.length > MAX_EXCHANGE_INPUTS && refreshed.length > 1) {
+      const totalCredits = refreshed.reduce((sum, t) => sum + t.credits, 0);
+      const optimalCount = decomposeCredits(totalCredits, config.mintDenominations).length;
+      if (optimalCount < refreshed.length) {
+        const { snapshot } = await exchangeBatch(refreshed, [], []);
+        latestVault = snapshot;
+      }
+    }
+
+    return summarizeBlindTokenVault(latestVault, nowMs);
   });
 }
 
@@ -498,6 +576,16 @@ export async function acquireServiceTokens(
       }
 
       const validMint = vault.mintCredits.filter((t) => !isTokenExpired(t, nowMs));
+      if (
+        validMint.length > 0 &&
+        validateBlindTokenServiceUrl(vault.mintUrl, 'Mint URL') !== mintUrl
+      ) {
+        throw new InsufficientCreditsError(
+          tariff.credits * needed,
+          0,
+          `Held credits belong to ${vault.mintUrl}, not ${mintUrl}`,
+        );
+      }
       const selectedInputs = selectMintInputs(
         validMint,
         tariff.credits * needed,
@@ -567,6 +655,12 @@ export async function redeemStorageBlockForDid(
   grantedBytes: number;
   durationSeconds: number;
 }> {
+  const registrationUrl = resolveSameOriginEndpointUrl(
+    params.endpoint,
+    params.descriptor.registrationUrl,
+    '/registration',
+    'registrationUrl',
+  );
   const fetchFn = params.fetchFn ?? fetch;
   const vault = await loadBlindTokenVault(agent);
   const mintUrl = resolveMintUrl(params.descriptor.issuerUrls, vault.mintUrl);
@@ -582,9 +676,6 @@ export async function redeemStorageBlockForDid(
     config,
     fetchFn,
   });
-
-  const registrationUrl =
-    params.descriptor.registrationUrl || `${normalizeBaseUrl(params.endpoint)}/registration`;
 
   try {
     const registration = await postBlindTokenRegistration({

@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { RSABSSA } from '@cloudflare/blindrsa-ts';
 
 import {
   formatKeyId,
   fromBase64Url,
+  MAX_EXCHANGE_INPUTS,
   type MintConfigDocument,
   parseKeyId,
   type ServerBlindTokenDescriptor,
@@ -17,6 +18,7 @@ import {
   loadBlindTokenVault,
   redeemStorageBlockForDid,
   refreshMintCredits,
+  saveBlindTokenVault,
 } from '../blind-token-vault';
 
 function createMemorySecretAgent() {
@@ -107,6 +109,12 @@ async function makeBackendMock() {
 }
 
 describe('blind-token-vault', () => {
+  let backend: Awaited<ReturnType<typeof makeBackendMock>>;
+
+  beforeAll(async () => {
+    backend = await makeBackendMock();
+  }, 30_000);
+
   it('returns false from hasCreditsForEndpoint when agent.secrets is absent', async () => {
     const bareAgent = { agentDid: { uri: 'did:dht:agent' } };
     expect(
@@ -122,7 +130,7 @@ describe('blind-token-vault', () => {
 
   it('claims invite credits, swaps on DWN registration, retains service tokens across 503, and clears 409', async () => {
     const agent = createMemorySecretAgent();
-    const { config, suite, rsaKeys, eastDescriptor } = await makeBackendMock();
+    const { config, suite, rsaKeys, eastDescriptor } = backend;
     let dwnMode: 'ok' | 'fail503' | 'conflict409' = 'fail503';
     let exchangeCalls = 0;
 
@@ -223,11 +231,11 @@ describe('blind-token-vault', () => {
     const after409 = await getVaultSummary(agent);
     expect(after409.totalCredits).toBe(2);
     expect(after409.totalServiceTokenCount).toBe(0);
-  });
+  }, 30_000);
 
   it('serializes concurrent multi-endpoint registrations and supports refreshing credits', async () => {
     const agent = createMemorySecretAgent();
-    const { config, suite, rsaKeys, eastDescriptor, westDescriptor } = await makeBackendMock();
+    const { config, suite, rsaKeys, eastDescriptor, westDescriptor } = backend;
     const exchangeInputsSeen = new Set<string>();
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -308,5 +316,191 @@ describe('blind-token-vault', () => {
     expect(summary.denominations).toEqual([
       { unit: 'c1', count: 2, creditsPerToken: 1, totalCredits: 2 },
     ]);
+  }, 30_000);
+
+  it('rejects cross-origin registrationUrl without swapping or spending credits', async () => {
+    const agent = createMemorySecretAgent();
+    await saveBlindTokenVault(agent, {
+      version: 1,
+      mintUrl: 'https://mint.enbox.id',
+      mintCredits: [
+        {
+          kid: 'mint:c4:2026-Q4',
+          msg: 'note-1',
+          sig: 'sig-1',
+          credits: 4,
+          addedAt: '2026-11-23T00:00:00.000Z',
+        },
+      ],
+      serviceTokens: {},
+    });
+
+    const fetchSpy = vi.fn();
+    await expect(
+      redeemStorageBlockForDid(agent, {
+        did: 'did:dht:alice',
+        endpoint: 'https://cf-east.dwn.enbox.id',
+        descriptor: {
+          ...backend.eastDescriptor,
+          registrationUrl: 'https://attacker.example/steal-token',
+        },
+        fetchFn: fetchSpy as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/origin/i);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect((await getVaultSummary(agent)).totalCredits).toBe(4);
   });
+
+  it('checks issuerUrls compatibility in hasCreditsForEndpoint', async () => {
+    const agent = createMemorySecretAgent();
+    await saveBlindTokenVault(agent, {
+      version: 1,
+      mintUrl: 'https://mint.enbox.id',
+      mintCredits: [
+        {
+          kid: 'mint:c1:2026-Q4',
+          msg: 'note-1',
+          sig: 'sig-1',
+          credits: 1,
+          addedAt: '2026-11-23T00:00:00.000Z',
+        },
+      ],
+      serviceTokens: {},
+    });
+
+    expect(await hasCreditsForEndpoint(agent, backend.eastDescriptor)).toBe(true);
+    expect(
+      await hasCreditsForEndpoint(agent, {
+        ...backend.eastDescriptor,
+        issuerUrls: ['https://other-mint.example'],
+      }),
+    ).toBe(false);
+
+    // An already-minted service token for the audience remains spendable even if issuerUrls changed.
+    await saveBlindTokenVault(agent, {
+      version: 1,
+      mintUrl: 'https://mint.enbox.id',
+      mintCredits: [],
+      serviceTokens: {
+        'dwn-cf-east': [
+          {
+            kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4',
+            msg: 'svc-1',
+            sig: 'sig-1',
+            credits: 1,
+            addedAt: '2026-11-23T00:00:00.000Z',
+          },
+        ],
+      },
+    });
+    expect(
+      await hasCreditsForEndpoint(agent, {
+        ...backend.eastDescriptor,
+        issuerUrls: ['https://other-mint.example'],
+      }),
+    ).toBe(true);
+  });
+
+  it('batches refreshMintCredits over MAX_EXCHANGE_INPUTS and cleans up expired-only vaults', async () => {
+    const agent = createMemorySecretAgent();
+    const { config, suite, rsaKeys } = backend;
+    const batchSizes: number[] = [];
+
+    const initialNotes = [
+      ...Array.from({ length: 31 }, (_, i) => ({
+        kid: 'mint:c1:2026-Q4',
+        msg: `c1-a-${i}`,
+        sig: 'sig',
+        credits: 1,
+        addedAt: '2026-11-23T00:00:00.000Z',
+        redeemBefore: '2028-01-01T00:00:00.000Z',
+      })),
+      {
+        kid: 'mint:c4:2026-Q4',
+        msg: 'c4-mid',
+        sig: 'sig',
+        credits: 4,
+        addedAt: '2026-11-23T00:00:00.000Z',
+        redeemBefore: '2028-01-01T00:00:00.000Z',
+      },
+      {
+        kid: 'mint:c1:2026-Q4',
+        msg: 'c1-tail',
+        sig: 'sig',
+        credits: 1,
+        addedAt: '2026-11-23T00:00:00.000Z',
+        redeemBefore: '2028-01-01T00:00:00.000Z',
+      },
+    ];
+
+    await saveBlindTokenVault(agent, {
+      version: 1,
+      mintUrl: 'https://mint.enbox.id',
+      mintCredits: initialNotes,
+      serviceTokens: {},
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/mint-config.json')) {
+        return new Response(JSON.stringify(config), { status: 200 });
+      }
+      if (url.endsWith('/v1/exchange')) {
+        const body = JSON.parse(String(init?.body)) as {
+          inputs: Array<{ kid: string }>;
+          outputs: Array<{ kid: string; blindedMsg: string }>;
+        };
+        batchSizes.push(body.inputs.length);
+        const signatures = await Promise.all(
+          body.outputs.map(async (out) => {
+            const kp = rsaKeys.get(out.kid)!;
+            const blindSig = await suite.blindSign(kp.privateKey, fromBase64Url(out.blindedMsg));
+            return { kid: out.kid, blindSig: toBase64Url(blindSig) };
+          }),
+        );
+        return new Response(JSON.stringify({ signatures }), { status: 200 });
+      }
+      return new Response('missing', { status: 404 });
+    });
+
+    const consolidated = await refreshMintCredits(agent, {
+      fetchFn: fetchMock as unknown as typeof fetch,
+      nowMs: Date.parse('2026-11-24T00:00:00.000Z'),
+    });
+
+    expect(batchSizes.every((size) => size <= MAX_EXCHANGE_INPUTS)).toBe(true);
+    expect(batchSizes).toEqual([32, 1, 6]);
+    expect(consolidated.totalCredits).toBe(36);
+    expect(consolidated.mintTokenCount).toBe(3);
+    expect(consolidated.denominations).toEqual([
+      { unit: 'c16', count: 2, creditsPerToken: 16, totalCredits: 32 },
+      { unit: 'c4', count: 1, creditsPerToken: 4, totalCredits: 4 },
+    ]);
+
+    // Expired-only notes should be pruned locally without hitting /v1/exchange.
+    await saveBlindTokenVault(agent, {
+      version: 1,
+      mintUrl: 'https://mint.enbox.id',
+      mintCredits: [
+        {
+          kid: 'mint:c1:2026-Q1',
+          msg: 'expired-1',
+          sig: 'sig',
+          credits: 1,
+          addedAt: '2026-01-01T00:00:00.000Z',
+          redeemBefore: '2026-06-01T00:00:00.000Z',
+        },
+      ],
+      serviceTokens: {},
+    });
+    const fetchNoop = vi.fn();
+    const pruned = await refreshMintCredits(agent, {
+      fetchFn: fetchNoop as unknown as typeof fetch,
+      nowMs: Date.parse('2026-11-24T00:00:00.000Z'),
+    });
+    expect(fetchNoop).not.toHaveBeenCalled();
+    expect(pruned.totalCredits).toBe(0);
+    expect(pruned.expiredMintTokenCount).toBe(0);
+  }, 30_000);
 });

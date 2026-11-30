@@ -30,7 +30,9 @@ import {
 } from './blind-token-vault';
 import {
   fetchEndpointBlindTokenInfo,
+  InsufficientCreditsError,
   type ServerBlindTokenDescriptor,
+  UnsupportedStorageTariffError,
 } from '@/lib/blind-tokens';
 import { fetchWithEffectSignal, withNetworkPolicy } from './effect/network-policy';
 import { runEnboxPromise } from './effect/runtime';
@@ -193,7 +195,7 @@ function registerDidWithEndpointEffect(
         });
 
         if (hasCredits) {
-          yield* withNetworkPolicy(
+          const blindTokenAttempt = withNetworkPolicy(
             'tenant.registerWithBlindToken',
             Effect.tryPromise({
               try: () =>
@@ -211,7 +213,24 @@ function registerDidWithEndpointEffect(
             }),
             () => registrationTimeout('tenant.registerWithBlindToken', dwnEndpoint, did),
           );
-          return updated;
+
+          if (requiresProviderAuth) {
+            const registeredWithBlindToken = yield* blindTokenAttempt.pipe(
+              Effect.as(true),
+              Effect.catchIf(
+                (error) =>
+                  error.cause instanceof InsufficientCreditsError ||
+                  error.cause instanceof UnsupportedStorageTariffError,
+                () => Effect.succeed(false),
+              ),
+            );
+            if (registeredWithBlindToken) {
+              return updated;
+            }
+          } else {
+            yield* blindTokenAttempt;
+            return updated;
+          }
         }
       }
 
