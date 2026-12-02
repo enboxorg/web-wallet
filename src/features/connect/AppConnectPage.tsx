@@ -52,7 +52,7 @@ import {
 import {
   getOverridableModules,
   moduleSetupAllowsApproval,
-  useModuleSetupStatuses,
+  useModuleSetupInspection,
 } from './use-module-setup-statuses';
 import {
   approveConnectRequest,
@@ -342,7 +342,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       });
     return () => { controller.abort(); };
   }, [onboardingSupported, starterHandoffToken, blindEndpoints.length]);
-  const checkedModuleSetupStatuses = useModuleSetupStatuses(
+  const checkedModuleSetup = useModuleSetupInspection(
     approvalDid,
     agent as NonNullable<typeof agent>,
     agent ? permissionRequests : EMPTY_PERMISSION_REQUESTS,
@@ -355,7 +355,10 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       permission.moduleDefinition.module,
       'install' as const,
     ]))
-    : checkedModuleSetupStatuses;
+    : checkedModuleSetup.statuses;
+  const installedModuleDefinitions = needsOnboarding
+    ? {}
+    : checkedModuleSetup.installedDefinitions;
   const overridableModules = getOverridableModules(moduleSetupStatuses);
   const moduleSetupReady = moduleSetupAllowsApproval(
     permissionRequests,
@@ -1182,7 +1185,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   const requestSummary = authenticationOnly
     ? 'is asking you to sign in with your profile'
     : isRefresh
-      ? refreshRequestSummary(refreshSplit)
+      ? refreshRequestSummary(refreshSplit, { moduleSetupStatuses, installedModuleDefinitions })
       : hasDataAccess ? 'wants to connect to your profile' : 'wants to connect';
 
   const isVerifiedHttpsRedirect =
@@ -1475,6 +1478,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                 ownerLabel={refreshOwnerOption?.label}
                 ownerSupported={refreshOwnerOption !== undefined}
                 moduleSetupStatuses={moduleSetupStatuses}
+                installedModuleDefinitions={installedModuleDefinitions}
                 requesterLabel={accessRequesterLabel}
                 sessionDurationSeconds={sessionDurationSeconds}
                 requestedSessionTtlSeconds={connectionRequest.requestedSessionTtlSeconds}
@@ -1530,6 +1534,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                   <PermissionDisplay
                     permissions={connectionRequest.permissionRequests}
                     moduleSetupStatuses={moduleSetupStatuses}
+                    installedModuleDefinitions={installedModuleDefinitions}
                     requesterLabel={accessRequesterLabel}
                     sessionDurationSeconds={sessionDurationSeconds}
                     requestedSessionTtlSeconds={connectionRequest.requestedSessionTtlSeconds}
@@ -1543,6 +1548,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                 <ModuleOverrideConfirmDialog
                   open={showOverrideConfirm}
                   modules={overridableModules}
+                  installedModuleDefinitions={installedModuleDefinitions}
                   onConfirm={() => {
                     setShowOverrideConfirm(false);
                     handleApproveAction();

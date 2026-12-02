@@ -277,9 +277,18 @@ export function refreshAddsAccess(split: RefreshAccessSplit | undefined): boolea
  * what the request claims: "wants to add Bills and Budgets" when anything is
  * new, otherwise "wants to renew its access to your profile".
  */
-export function refreshRequestSummary(split: RefreshAccessSplit | undefined): string {
+export function refreshRequestSummary(
+  split: RefreshAccessSplit | undefined,
+  options?: {
+    moduleSetupStatuses?: Record<string, string>;
+    installedModuleDefinitions?: Record<string, ConnectPermissionRequest['moduleDefinition']>;
+  },
+): string {
   if (!split || !refreshAddsAccess(split)) return 'wants to renew its access to your profile';
-  const names = [...new Set(split.added.map((request) => nameForRequestedModule(request.moduleDefinition)))];
+  const names = [...new Set(split.added.map((request) => nameForRequestedModule(request.moduleDefinition, {
+    setupStatus         : options?.moduleSetupStatuses?.[request.moduleDefinition.module],
+    installedDefinition : options?.installedModuleDefinitions?.[request.moduleDefinition.module],
+  })))];
   const listed = names.length > 3
     ? formatList([...names.slice(0, 2), `${names.length - 2} more`])
     : formatList(names);

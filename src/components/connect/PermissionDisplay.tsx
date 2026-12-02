@@ -27,6 +27,7 @@ import {
   Share2,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
+import type { DwnModuleDefinition } from '@enbox/agent';
 import type { ConnectPermissionRequest } from '@enbox/connect';
 import type { ModuleSetupStatus } from '@/features/connect/module-install';
 import {
@@ -42,6 +43,8 @@ import {
   isCanonicalModuleDefinition,
   isContextCompanionDefinition,
   nameFromModuleUri,
+  sanitizeModuleDescription,
+  sanitizeModuleTitle,
   type ModuleDisplay,
 } from '@/lib/module-names';
 import { collectStructurePaths, isEncryptedType } from '@/lib/module-structure';
@@ -66,6 +69,8 @@ interface PermissionDisplayProps {
   permissions: ConnectPermissionRequest[];
   /** Setup status keyed by module URI. */
   moduleSetupStatuses?: Record<string, ModuleSetupStatus>;
+  /** Installed owner module definitions keyed by module URI (preferred over requester metadata). */
+  installedModuleDefinitions?: Record<string, DwnModuleDefinition>;
   /** Number of active matching sessions for this app + identity. */
   existingSessionCount?: number;
   /** Trust anchor shown in section copy, usually the verified origin. */
@@ -102,10 +107,12 @@ export interface AccessSection {
 type ModuleAccess = {
   permission: ConnectPermissionRequest;
   moduleUri: string;
-  /** Curated name for pinned modules; otherwise named from the URI itself. */
+  /** Curated name for pinned modules; installed or sanitized author title once inspected, else derived from URI. */
   name: string;
-  /** Curated description, only for pinned modules. */
+  /** Curated description for pinned modules, or sanitized author description once inspected. */
   description?: string;
+  /** Sanitized title proposed by the requester on an overridable conflict, if any. */
+  proposedName?: string;
   /** Glyph facts: core icons only for pinned, matching definitions. */
   glyph: ModuleDisplay;
   isKnownModule: boolean;
@@ -138,9 +145,29 @@ function hostLabel(value: string): string {
   }
 }
 
+function selectMetadataDefinition(
+  setupStatus: ModuleSetupStatus,
+  requestedDefinition: DwnModuleDefinition,
+  installedDefinition: DwnModuleDefinition | undefined,
+): DwnModuleDefinition | undefined {
+  if (setupStatus === 'install') {
+    return requestedDefinition;
+  }
+  if (
+    setupStatus === 'configured'
+    || setupStatus === 'upgrade'
+    || setupStatus === 'conflict'
+    || setupStatus === 'override'
+  ) {
+    return installedDefinition;
+  }
+  return undefined;
+}
+
 function getModuleAccess(
   permissions: ConnectPermissionRequest[],
   moduleSetupStatuses?: Record<string, ModuleSetupStatus>,
+  installedModuleDefinitions?: Record<string, DwnModuleDefinition>,
 ): ModuleAccess[] {
   return mergePermissionRequestsByModule(permissions).map((permission) => {
     const definition = permission.moduleDefinition;
@@ -149,18 +176,28 @@ function getModuleAccess(
     const isKnownModule = !isContextCompanion && isCanonicalModuleDefinition(definition);
     const info = isKnownModule ? getModuleInfo(moduleUri) : undefined;
     const companionRoot = isContextCompanion ? getContextCompanionRootUri(moduleUri) : undefined;
+    const setupStatus = moduleSetupStatuses?.[moduleUri] ?? 'checking';
+    const metadataSource = !isKnownModule && !isContextCompanion
+      ? selectMetadataDefinition(setupStatus, definition, installedModuleDefinitions?.[moduleUri])
+      : undefined;
     const display = describeModule(moduleUri, definition);
-    // A verified companion is labelled by its root (plus a "Shared contexts"
-    // tag); anything else unpinned is named from its own URI.
+    // Curated names win for canonical core modules; companions use their root;
+    // third-party modules prefer installed owner metadata over requester claims
+    // and never flash requester metadata while inspection is checking/unavailable.
     const name = info?.name
-      ?? (companionRoot ? getModuleName(companionRoot) : nameFromModuleUri(moduleUri));
+      ?? (companionRoot ? getModuleName(companionRoot) : (sanitizeModuleTitle(metadataSource?.metadata?.title) ?? nameFromModuleUri(moduleUri)));
+    const description = info?.description ?? sanitizeModuleDescription(metadataSource?.metadata?.description);
+    const proposedName = !isKnownModule && !isContextCompanion && setupStatus === 'override'
+      ? sanitizeModuleTitle(definition.metadata?.title)
+      : undefined;
 
     return {
       permission,
       moduleUri,
       name,
-      description : info?.description,
-      glyph       : { ...display, name, isCore: isKnownModule },
+      description,
+      proposedName,
+      glyph       : { ...display, name, description, isCore: isKnownModule },
       isKnownModule,
       isContextCompanion,
       paths: collectStructurePaths(
@@ -170,7 +207,7 @@ function getModuleAccess(
       sharesDecryptionKeys: permission.permissionScopes.some((scope) =>
         scope.interface === 'Records' && scope.method === 'Read'
       ),
-      setupStatus: moduleSetupStatuses?.[moduleUri] ?? 'checking',
+      setupStatus,
     };
   });
 }
@@ -257,21 +294,28 @@ function AccessItemMeta({ item }: { item: ModuleAccess }) {
   }
 
   return (
-    <p className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-text-tertiary">
-      <span title={THIRD_PARTY_HINT}>Third-party</span>
-      {item.isContextCompanion && (
-        <>
-          <Dot />
-          <span title={SHARED_CONTEXTS_HINT}>Shared contexts</span>
-        </>
+    <div className="mt-1 space-y-1">
+      <p className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-text-tertiary">
+        <span title={THIRD_PARTY_HINT}>Third-party</span>
+        {item.isContextCompanion && (
+          <>
+            <Dot />
+            <span title={SHARED_CONTEXTS_HINT}>Shared contexts</span>
+          </>
+        )}
+        {item.hasEncryptedTypes && (
+          <>
+            <Dot />
+            <EncryptedNote keysShared={sharesKeys(item)} />
+          </>
+        )}
+      </p>
+      {item.description && (
+        <p className="line-clamp-2 text-xs text-text-secondary" title={item.description}>
+          {item.description}
+        </p>
       )}
-      {item.hasEncryptedTypes && (
-        <>
-          <Dot />
-          <EncryptedNote keysShared={sharesKeys(item)} />
-        </>
-      )}
-    </p>
+    </div>
   );
 }
 
@@ -606,7 +650,13 @@ function ModuleOverrideNotice({
       <ul className="mt-2 space-y-1.5">
         {overrides.map((item) => (
           <li key={item.moduleUri} className="min-w-0">
+            <p className="truncate text-xs font-medium text-text-primary">{item.name}</p>
             <ModuleUri uri={item.moduleUri} />
+            {item.proposedName && item.proposedName !== item.name && (
+              <p className="mt-0.5 truncate text-[11px] text-text-tertiary">
+                App labels replacement as &ldquo;{item.proposedName}&rdquo;
+              </p>
+            )}
           </li>
         ))}
       </ul>
@@ -756,6 +806,7 @@ function TechnicalDetails({ access }: { access: ModuleAccess[] }) {
 export function PermissionDisplay({
   permissions,
   moduleSetupStatuses,
+  installedModuleDefinitions,
   existingSessionCount = 0,
   requesterLabel,
   sessionDurationSeconds,
@@ -769,10 +820,10 @@ export function PermissionDisplay({
 }: PermissionDisplayProps) {
   if (permissions.length === 0) return null;
 
-  const access = getModuleAccess(permissions, moduleSetupStatuses);
+  const access = getModuleAccess(permissions, moduleSetupStatuses, installedModuleDefinitions);
   const withScopes = (items: ModuleAccess[]) => items.filter((item) => item.permission.permissionScopes.length > 0);
   const sections = accessSections
-    ?.map((section) => ({ ...section, access: withScopes(getModuleAccess(section.permissions, moduleSetupStatuses)) }))
+    ?.map((section) => ({ ...section, access: withScopes(getModuleAccess(section.permissions, moduleSetupStatuses, installedModuleDefinitions)) }))
     .filter((section) => section.access.length > 0);
 
   return (

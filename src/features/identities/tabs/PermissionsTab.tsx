@@ -146,8 +146,8 @@ function AccessRowItem({
   revokeLabel?: string;
 }) {
   const nameId = useId();
-  const name = accessRowName(row);
   const display = useModuleDisplay(row.module);
+  const name = display?.name ?? accessRowName(row);
   const detail = accessRowDetail(row, display);
   // Modules are keyed by URI: anything that isn't a built-in definition is third-party.
   const thirdParty = display !== undefined && !display.isCore;

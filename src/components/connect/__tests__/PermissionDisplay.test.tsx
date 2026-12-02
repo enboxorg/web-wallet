@@ -718,4 +718,59 @@ describe('PermissionDisplay', () => {
     expect(screen.queryByText('Shared contexts')).not.toBeInTheDocument();
     expect(shownUris(screen.getByRole('listitem', { name: 'Contexts' }))).toEqual([spoofedContextsUri]);
   });
+
+  it('enforces installed-over-requested metadata trust rules across setup statuses', () => {
+    const uri = 'https://example.com/modules/budgets/v1';
+    const requested: ConnectPermissionRequest['moduleDefinition'] = {
+      module    : uri,
+      published : true,
+      metadata  : {
+        title       : 'Spoofed ✅ Bank',
+        description : 'Track budgets in $ and € 🛡️',
+      },
+      types     : { item: { dataFormats: ['application/json'] } },
+      structure : { item: {} },
+    };
+    const installed: ConnectPermissionRequest['moduleDefinition'] = {
+      ...requested,
+      metadata: {
+        title       : 'Owner Budgets',
+        description : 'Installed owner description in $.',
+      },
+    };
+    const permissions: ConnectPermissionRequest[] = [{
+      moduleDefinition : requested,
+      permissionScopes : [{ interface: 'Records', method: 'Read', module: uri }],
+    }];
+
+    // While checking (or unavailable), never flash untrusted requester metadata in the consent row.
+    const { rerender } = render(
+      <PermissionDisplay permissions={permissions} moduleSetupStatuses={{ [uri]: 'checking' }} />,
+    );
+    const checkingRow = screen.getByRole('listitem', { name: 'Budgets' });
+    expect(checkingRow).toBeInTheDocument();
+    expect(within(checkingRow).queryByText(/Spoofed/)).not.toBeInTheDocument();
+    expect(within(checkingRow).queryByText(/Track budgets/)).not.toBeInTheDocument();
+
+    // When already installed (configured / upgrade / override), show installed owner metadata only.
+    rerender(
+      <PermissionDisplay
+        permissions={permissions}
+        moduleSetupStatuses={{ [uri]: 'configured' }}
+        installedModuleDefinitions={{ [uri]: installed }}
+      />,
+    );
+    const configuredRow = screen.getByRole('listitem', { name: 'Owner Budgets' });
+    expect(within(configuredRow).getByText('Installed owner description in $.')).toBeInTheDocument();
+    expect(within(configuredRow).getByText('Third-party')).toBeInTheDocument();
+
+    // On a fresh install, show sanitized requester title & currency-preserving description alongside Third-party + URI.
+    rerender(
+      <PermissionDisplay permissions={permissions} moduleSetupStatuses={{ [uri]: 'install' }} />,
+    );
+    const installRow = screen.getByRole('listitem', { name: 'Spoofed Bank' });
+    expect(within(installRow).getByText('Track budgets in $ and €')).toBeInTheDocument();
+    expect(within(installRow).getByText('Third-party')).toBeInTheDocument();
+    expect(shownUris(installRow)).toEqual([uri]);
+  });
 });

@@ -15,14 +15,29 @@ const MAX_LENGTH = 64;
 // Symbols (except "+", common in product names), pictographs, enclosing marks
 // such as the keycap, and emoji variation selectors.
 const SYMBOLS = /[\p{Extended_Pictographic}\p{S}\p{Me}︎️]/gu;
+// Currency symbols ($, €, £, ¥, etc.) — harmless in descriptive copy.
+const CURRENCY = /\p{Sc}/u;
 // Control, format (bidi, zero-width), private-use, surrogate and unassigned.
 const INVISIBLE = /\p{C}/gu;
 
-export function sanitizeDisplayText(value: string | null | undefined, maxLength = MAX_LENGTH): string {
+export interface SanitizeDisplayTextOptions {
+  /** Preserve currency symbols (e.g. `$`, `€`) in descriptive copy while still stripping badges/emoji. */
+  preserveCurrency?: boolean;
+}
+
+export function sanitizeDisplayText(
+  value: string | null | undefined,
+  maxLength = MAX_LENGTH,
+  options?: SanitizeDisplayTextOptions,
+): string {
   if (!value) return '';
   const cleaned = value
     .replace(/\s+/g, ' ')
-    .replace(SYMBOLS, (character) => (character === '+' ? character : ' '))
+    .replace(SYMBOLS, (character) => (
+      character === '+' || (options?.preserveCurrency === true && CURRENCY.test(character))
+        ? character
+        : ' '
+    ))
     .replace(INVISIBLE, '')
     .replace(/\s+/g, ' ')
     .trim();

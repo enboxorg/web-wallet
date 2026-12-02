@@ -177,6 +177,43 @@ describe('describeModule', () => {
     expect(profile).toMatchObject({ name: 'Profile', isCore: true, host: 'identity.foundation' });
     expect(profile.description).toContain('display name');
   });
+
+  it('uses sanitized metadata for third-party modules while keeping core modules curated', () => {
+    const thirdPartyUri = 'https://example.com/modules/budgets/v1';
+    const thirdParty = describeModule(thirdPartyUri, {
+      module    : thirdPartyUri,
+      published : true,
+      metadata  : {
+        title       : '✅ Household Budgets',
+        description : 'Track monthly expenses in $ or € 🛡️.',
+      },
+      types     : { item: {} },
+      structure : { item: {} },
+    });
+    expect(thirdParty.name).toBe('Household Budgets');
+    expect(thirdParty.description).toBe('Track monthly expenses in $ or € .');
+
+    // Symbol-only metadata.title falls back to the URI-derived name.
+    const emptyTitle = describeModule(thirdPartyUri, {
+      module    : thirdPartyUri,
+      published : true,
+      metadata  : { title: '✅✅✅' },
+      types     : { item: {} },
+      structure : { item: {} },
+    });
+    expect(emptyTitle.name).toBe('Budgets');
+
+    // Curated core modules ignore wire metadata completely.
+    const spoofedProfile = describeModule('https://identity.foundation/modules/profile', {
+      module    : 'https://identity.foundation/modules/profile',
+      published : true,
+      metadata  : { title: 'Fake Profile', description: 'Spoofed description' },
+      types     : {},
+      structure : {},
+    });
+    expect(spoofedProfile.name).toBe('Profile');
+    expect(spoofedProfile.description).toContain('display name');
+  });
 });
 
 describe('humanizeSlug', () => {

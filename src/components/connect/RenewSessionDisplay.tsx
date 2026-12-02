@@ -1,4 +1,5 @@
 import { useId } from 'react';
+import type { DwnModuleDefinition } from '@enbox/agent';
 import type { ConnectPermissionRequest } from '@enbox/connect';
 import {
   AlertTriangle,
@@ -24,6 +25,7 @@ interface RenewSessionDisplayProps {
   ownerLabel?: string;
   ownerSupported: boolean;
   moduleSetupStatuses?: Record<string, ModuleSetupStatus>;
+  installedModuleDefinitions?: Record<string, DwnModuleDefinition>;
   requesterLabel?: string;
   sessionDurationSeconds?: number;
   requestedSessionTtlSeconds?: number;
@@ -66,6 +68,7 @@ export function RenewSessionDisplay({
   ownerLabel,
   ownerSupported,
   moduleSetupStatuses,
+  installedModuleDefinitions,
   requesterLabel,
   sessionDurationSeconds,
   requestedSessionTtlSeconds,
@@ -153,6 +156,7 @@ export function RenewSessionDisplay({
       <PermissionDisplay
         permissions={permissions}
         moduleSetupStatuses={moduleSetupStatuses}
+        installedModuleDefinitions={installedModuleDefinitions}
         existingSessionCount={0}
         requesterLabel={requesterLabel}
         sessionDurationSeconds={sessionDurationSeconds}

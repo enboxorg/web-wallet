@@ -63,7 +63,7 @@ import {
 import {
   getOverridableModules,
   moduleSetupAllowsApproval,
-  useModuleSetupStatuses,
+  useModuleSetupInspection,
 } from './use-module-setup-statuses';
 import { claimConnectDecision, requireConnectApprovalContext } from './connect-decision';
 import { getConnectErrorMessage } from './connect-error';
@@ -628,7 +628,7 @@ export default function DWebConnectPage() {
     });
     return () => { cancelled = true; };
   }, [onboardingSupported, origin, blindEndpoints.length]);
-  const checkedModuleSetupStatuses = useModuleSetupStatuses(
+  const checkedModuleSetup = useModuleSetupInspection(
     approvalDid,
     agent as NonNullable<typeof agent>,
     agent ? permissions : EMPTY_PERMISSION_REQUESTS,
@@ -642,8 +642,12 @@ export default function DWebConnectPage() {
         permission.moduleDefinition.module,
         'install' as const,
       ]))
-      : checkedModuleSetupStatuses,
-  [checkedModuleSetupStatuses, needsOnboarding, permissions]);
+      : checkedModuleSetup.statuses,
+  [checkedModuleSetup.statuses, needsOnboarding, permissions]);
+  const installedModuleDefinitions = useMemo(
+    () => (needsOnboarding ? {} : checkedModuleSetup.installedDefinitions),
+    [checkedModuleSetup.installedDefinitions, needsOnboarding],
+  );
   const overridableModules = getOverridableModules(moduleSetupStatuses);
   const moduleSetupReady = moduleSetupAllowsApproval(
     permissions,
@@ -655,7 +659,7 @@ export default function DWebConnectPage() {
   const requestSummary = authenticationOnly
     ? 'is asking you to sign in with your profile'
     : isRefresh
-      ? refreshRequestSummary(refreshSplit)
+      ? refreshRequestSummary(refreshSplit, { moduleSetupStatuses, installedModuleDefinitions })
       : hasDataAccess ? 'wants to connect to your profile' : 'wants to connect';
   // The verified address as people read it in a browser bar: no "https://".
   const originDisplay = origin ? origin.replace(/^https:\/\//i, '') : 'Unknown website';
@@ -794,6 +798,7 @@ export default function DWebConnectPage() {
                 ownerLabel={refreshOwnerOption?.label}
                 ownerSupported={refreshOwnerOption !== undefined}
                 moduleSetupStatuses={moduleSetupStatuses}
+                installedModuleDefinitions={installedModuleDefinitions}
                 requesterLabel={requesterLabel}
                 sessionDurationSeconds={sessionDurationSeconds}
                 requestedSessionTtlSeconds={connectRequest?.requestedSessionTtlSeconds}
@@ -849,6 +854,7 @@ export default function DWebConnectPage() {
                   <PermissionDisplay
                     permissions={permissions}
                     moduleSetupStatuses={moduleSetupStatuses}
+                    installedModuleDefinitions={installedModuleDefinitions}
                     existingSessionCount={existingSessions.length}
                     requesterLabel={requesterLabel}
                     sessionDurationSeconds={sessionDurationSeconds}
@@ -863,6 +869,7 @@ export default function DWebConnectPage() {
                 <ModuleOverrideConfirmDialog
                   open={showOverrideConfirm}
                   modules={overridableModules}
+                  installedModuleDefinitions={installedModuleDefinitions}
                   onConfirm={() => {
                     setShowOverrideConfirm(false);
                     void handleApprove();

@@ -103,6 +103,10 @@ function ModuleRow({ row }: { row: ModuleRowModel }) {
         )}
         contentClassName="space-y-4 border-t border-border-subtle bg-surface-0/40 px-4 py-4 sm:pl-[4.25rem]"
       >
+        {!display.isCore && display.description && (
+          <p className="text-xs leading-relaxed text-text-secondary">{display.description}</p>
+        )}
+
         <div className="space-y-1.5">
           <p className="text-[11px] font-medium uppercase tracking-wider text-text-ghost">Module URI</p>
           <div className="flex min-w-0 items-center gap-1 rounded-lg bg-surface-2 py-1 pl-3 pr-1">
