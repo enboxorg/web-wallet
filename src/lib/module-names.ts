@@ -248,11 +248,24 @@ export function getModuleName(uri: string): string {
   return nameFromModuleUri(uri);
 }
 
+const MODULE_TITLE_MAX_LENGTH = 80;
+const MODULE_DESCRIPTION_MAX_LENGTH = 240;
+
+/** Sanitize a wire `metadata.title` for wallet UI; returns `undefined` when empty after stripping. */
+export function sanitizeModuleTitle(title: string | null | undefined): string | undefined {
+  return sanitizeDisplayText(title, MODULE_TITLE_MAX_LENGTH) || undefined;
+}
+
+/** Sanitize a wire `metadata.description` for wallet UI, keeping currency symbols like `$` and `€`. */
+export function sanitizeModuleDescription(description: string | null | undefined): string | undefined {
+  return sanitizeDisplayText(description, MODULE_DESCRIPTION_MAX_LENGTH, { preserveCurrency: true }) || undefined;
+}
+
 /** Everything a management view needs to label a module consistently. */
 export interface ModuleDisplay {
   uri: string;
   name: string;
-  /** Curated description, only for wallet-known modules. */
+  /** Curated description for core modules, or sanitized author `metadata.description` for third-party modules. */
   description?: string;
   host?: string;
   version?: string;
@@ -269,22 +282,28 @@ export interface ModuleDisplay {
 
 /**
  * Display facts for a module. Pass the installed definition when available:
- * without it a module is never presented as a shared-contexts companion.
+ * without it a module is never presented as a shared-contexts companion or
+ * labelled from wire `metadata`. Curated core modules always override wire
+ * `metadata`.
  */
 export function describeModule(uri: string, definition?: DwnModuleDefinition): ModuleDisplay {
   const info = MODULE_REGISTRY[uri];
   const parts = parseModuleUri(uri);
+  const companionOf = !info && definition !== undefined && isContextCompanionDefinition(definition)
+    ? getContextCompanionRootUri(uri)
+    : undefined;
+  const thirdPartyTitle = !info && !companionOf ? sanitizeModuleTitle(definition?.metadata?.title) : undefined;
+  const thirdPartyDescription = !info && !companionOf ? sanitizeModuleDescription(definition?.metadata?.description) : undefined;
+
   return {
     uri,
-    name        : getModuleName(uri),
-    description : info?.description,
+    name        : info?.name ?? thirdPartyTitle ?? getModuleName(uri),
+    description : info?.description ?? thirdPartyDescription,
     host        : parts.host,
     version     : parts.version,
     shortUri    : parts.shortUri,
     isCore      : info !== undefined,
-    companionOf : !info && definition !== undefined && isContextCompanionDefinition(definition)
-      ? getContextCompanionRootUri(uri)
-      : undefined,
+    companionOf,
   };
 }
 
@@ -318,14 +337,29 @@ export function getScopeLabel(scope: { interface: string; method: string }): str
 /**
  * Short name for a requested module, as the consent rows label it: curated
  * names only for pinned, matching definitions; a verified contexts companion
- * by its root ("Notes shared contexts"); anything else from its own URI.
+ * by its root ("Notes shared contexts"); installed metadata once inspection
+ * settles on an existing install, or sanitized requester metadata on a fresh
+ * install; anything uninspected falls back to its own URI.
  */
-export function nameForRequestedModule(definition: DwnModuleDefinition): string {
+export function nameForRequestedModule(
+  definition: DwnModuleDefinition,
+  options?: {
+    setupStatus?: string;
+    installedDefinition?: DwnModuleDefinition;
+  },
+): string {
   const uri = definition.module;
   if (isContextCompanionDefinition(definition)) {
     const root = getContextCompanionRootUri(uri);
     return `${root ? getModuleName(root) : nameFromModuleUri(uri)} shared contexts`;
   }
   if (isCanonicalModuleDefinition(definition)) return MODULE_REGISTRY[uri].name;
+  const status = options?.setupStatus;
+  if (status === 'install') {
+    return sanitizeModuleTitle(definition.metadata?.title) ?? nameFromModuleUri(uri);
+  }
+  if (status === 'configured' || status === 'upgrade' || status === 'conflict' || status === 'override') {
+    return sanitizeModuleTitle(options?.installedDefinition?.metadata?.title) ?? nameFromModuleUri(uri);
+  }
   return nameFromModuleUri(uri);
 }

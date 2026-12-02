@@ -285,4 +285,36 @@ describe('module-install', () => {
     )).resolves.toBe('conflict');
   });
 
+  it('rejects duplicate intra-request definitions whose top-level metadata differs and reports installedDefinition', async () => {
+    const base: DwnModuleDefinition = {
+      module    : 'https://example.com/modules/events/v1',
+      published : true,
+      types     : { event: { dataFormats: ['application/json'] } },
+      structure : { event: {} },
+    };
+    const metaA: DwnModuleDefinition = { ...base, metadata: { title: 'Events A' } };
+    const metaB: DwnModuleDefinition = { ...base, metadata: { title: 'Events B' } };
+
+    expect(getRequestedModuleDefinitionsConflictMessage([metaA, metaA])).toBeUndefined();
+    expect(getRequestedModuleDefinitionsConflictMessage([metaA, metaB])).toMatch(
+      /includes different definitions for module/,
+    );
+
+    const processDwnRequest = vi.fn().mockResolvedValue({
+      reply: {
+        status  : { code: 200, detail: 'OK' },
+        entries : [{ descriptor: { definition: metaA } }],
+      },
+    });
+    let observedInstalled: DwnModuleDefinition | undefined;
+    const status = await queryModuleSetupStatus(
+      'did:example:owner',
+      { dwn: createDwn(), processDwnRequest },
+      metaB,
+      { onInstalledDefinition: (installed) => { observedInstalled = installed; } },
+    );
+    expect(status).toBe('configured');
+    expect(observedInstalled).toEqual(metaA);
+  });
+
 });

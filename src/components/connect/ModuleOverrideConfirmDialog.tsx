@@ -6,16 +6,19 @@
  * reconfigure runs.
  */
 import { RefreshCw } from 'lucide-react';
+import type { DwnModuleDefinition } from '@enbox/agent';
 
 import { Dialog } from '@/components/ui/Dialog';
 import { Button } from '@/components/ui/Button';
 import { ModuleUri } from '@/components/modules/ModuleUri';
-import { getModuleName } from '@/lib/module-names';
+import { describeModule } from '@/lib/module-names';
 
 interface ModuleOverrideConfirmDialogProps {
   open: boolean;
   /** URIs of the modules that will be replaced. */
   modules: string[];
+  /** Installed owner module definitions keyed by module URI. */
+  installedModuleDefinitions?: Record<string, DwnModuleDefinition>;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -23,6 +26,7 @@ interface ModuleOverrideConfirmDialogProps {
 export function ModuleOverrideConfirmDialog({
   open,
   modules,
+  installedModuleDefinitions,
   onConfirm,
   onCancel,
 }: ModuleOverrideConfirmDialogProps) {
@@ -40,7 +44,9 @@ export function ModuleOverrideConfirmDialog({
         <ul className="space-y-2">
           {modules.map((uri) => (
             <li key={uri} className="rounded-xl border border-border-default bg-surface-2 px-3.5 py-2.5">
-              <p className="text-sm font-medium text-text-primary">{getModuleName(uri)}</p>
+              <p className="text-sm font-medium text-text-primary">
+                {describeModule(uri, installedModuleDefinitions?.[uri]).name}
+              </p>
               <ModuleUri uri={uri} className="mt-0.5" />
             </li>
           ))}

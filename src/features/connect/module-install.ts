@@ -80,7 +80,7 @@ export function getRequestedModuleDefinitionsConflictMessage(
     if (unsafeDefinition) return unsafeDefinition;
 
     const existing = byModule.get(definition.module);
-    if (existing && !moduleDefinitionsMatch(existing, definition)) {
+    if (existing && !authoredModuleDefinitionsEqual(existing, definition, { includeMetadata: true })) {
       return `The request includes different definitions for module '${definition.module}'.`;
     }
     byModule.set(definition.module, definition);
@@ -93,7 +93,10 @@ export async function queryModuleSetupStatus(
   selectedDid: string,
   agent: ModuleInspectionAgent,
   moduleDefinition: DwnModuleDefinition,
-  options: { reuseInstalledDefinition?: boolean } = {},
+  options: {
+    reuseInstalledDefinition?: boolean;
+    onInstalledDefinition?: (definition: DwnModuleDefinition | undefined) => void;
+  } = {},
 ): Promise<ResolvedModuleSetupStatus> {
   if (getRequestedModuleDefinitionConflictMessage(moduleDefinition) !== undefined) {
     return 'conflict';
@@ -104,6 +107,7 @@ export async function queryModuleSetupStatus(
     ownerDid   : selectedDid,
     definition : moduleDefinition,
   });
+  options.onInstalledDefinition?.(inspection.installedDefinition);
 
   // Installation-only dependencies reuse the owner's selected policy. The
   // approval ceremony validates its imported contracts before any mutation.

@@ -35,4 +35,10 @@ describe('sanitizeDisplayText', () => {
     expect(sanitizeDisplayText('✅✅✅')).toBe('');
     expect(sanitizeDisplayText(undefined)).toBe('');
   });
+
+  it('preserves currency symbols only when preserveCurrency is enabled while still stripping badges', () => {
+    expect(sanitizeDisplayText('Track expenses in $ or € ✅', 240)).toBe('Track expenses in or');
+    expect(sanitizeDisplayText('Track expenses in $ or € ✅', 240, { preserveCurrency: true }))
+      .toBe('Track expenses in $ or €');
+  });
 });
