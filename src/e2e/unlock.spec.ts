@@ -3,6 +3,14 @@ import { waitForAppInit, enterPin, clearSiteData } from './fixtures/test-utils';
 
 test.describe('Wallet Setup (first visit)', () => {
   test.beforeEach(async ({ page }) => {
+    // Default DWNs (cf-east / cf-west) require blind-token invite codes in
+    // production; stub `/info` here so offline PIN-fallback UI tests stay
+    // deterministic without hitting external endpoints or needing an invite.
+    await page.route('https://*.dwn.enbox.id/info', (route) => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ registrationRequirements: [] }),
+    }));
     await page.goto('/');
     await clearSiteData(page);
     await page.reload();

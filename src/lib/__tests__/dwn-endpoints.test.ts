@@ -86,7 +86,7 @@ describe('DWN endpoint configuration', () => {
     }
   });
 
-  it('uses hosted defaults when the build override is invalid', async () => {
+  it('uses Cloudflare hosted defaults when the build override is invalid', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.stubEnv(
       'VITE_DWN_ENDPOINTS',
@@ -97,19 +97,24 @@ describe('DWN endpoint configuration', () => {
     try {
       const endpoints = await import('../dwn-endpoints');
       expect(endpoints.DEFAULT_DWN_ENDPOINTS).toEqual([
-        'https://enbox-dwn.fly.dev',
-        'https://dev.aws.dwn.enbox.id',
+        'https://cf-east.dwn.enbox.id',
+        'https://cf-west.dwn.enbox.id',
       ]);
       expect(endpoints.getConfiguredDwnEndpoints()).toEqual(endpoints.DEFAULT_DWN_ENDPOINTS);
       expect(warn).toHaveBeenCalledOnce();
     } finally {
       vi.unstubAllEnvs();
+      vi.resetModules();
       warn.mockRestore();
     }
   });
 
-  it('defaults to Cloudflare DWNs and custom wallet URL when VITE_PRODUCT_THEME is orange', async () => {
-    vi.stubEnv('VITE_PRODUCT_THEME', 'orange');
+  it.each([
+    ['', 'https://enbox-wallet.pages.dev'],
+    ['blue', 'https://blue-enbox-wallet.pages.dev'],
+    ['orange', 'https://wallet.enbox.id'],
+  ])('defaults to Cloudflare DWNs and expected wallet URL when VITE_PRODUCT_THEME is %j', async (theme, expectedWalletUrl) => {
+    vi.stubEnv('VITE_PRODUCT_THEME', theme);
     vi.stubEnv('VITE_DWN_ENDPOINTS', '');
     vi.resetModules();
 
@@ -123,14 +128,14 @@ describe('DWN endpoint configuration', () => {
         'https://cf-east.dwn.enbox.id',
         'https://cf-west.dwn.enbox.id',
       ]);
-      expect(endpoints.WALLET_URL).toBe('https://wallet.enbox.id');
+      expect(endpoints.WALLET_URL).toBe(expectedWalletUrl);
     } finally {
       vi.unstubAllEnvs();
       vi.resetModules();
     }
   });
 
-  it('falls back to Cloudflare DWNs when orange build override is invalid', async () => {
+  it('falls back to Cloudflare DWNs when build override is invalid on themed builds', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.stubEnv('VITE_PRODUCT_THEME', 'orange');
     vi.stubEnv('VITE_DWN_ENDPOINTS', 'http://insecure.example');
@@ -150,7 +155,7 @@ describe('DWN endpoint configuration', () => {
     }
   });
 
-  it('allows explicit VITE_DWN_ENDPOINTS override on orange theme', async () => {
+  it('allows explicit VITE_DWN_ENDPOINTS override', async () => {
     vi.stubEnv('VITE_PRODUCT_THEME', 'orange');
     vi.stubEnv('VITE_DWN_ENDPOINTS', 'https://custom-cf.example/');
     vi.resetModules();

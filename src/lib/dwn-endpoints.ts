@@ -3,21 +3,12 @@ import { STORAGE_KEYS } from './constants';
 const LOCAL_DWN_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 const STORED_ENDPOINTS_VERSION = 1;
 const BUILT_IN_DWN_ENDPOINTS = [
-  'https://enbox-dwn.fly.dev',
-  'https://dev.aws.dwn.enbox.id',
-] as const;
-
-const CLOUDFLARE_DWN_ENDPOINTS = [
   'https://cf-east.dwn.enbox.id',
   'https://cf-west.dwn.enbox.id',
 ] as const;
 
 function getProductTheme(): string {
   return import.meta.env.VITE_PRODUCT_THEME || '';
-}
-
-function getBuiltInDwnEndpoints(): readonly string[] {
-  return getProductTheme() === 'orange' ? CLOUDFLARE_DWN_ENDPOINTS : BUILT_IN_DWN_ENDPOINTS;
 }
 
 /**
@@ -34,13 +25,15 @@ export const DEFAULT_DWN_ENDPOINTS: string[] = (() => {
     .split(',')
     .map((endpoint: string) => endpoint.trim())
     .filter(Boolean);
-  const builtIn = getBuiltInDwnEndpoints();
-  return resolveDefaultDwnEndpoints(overrides.length > 0 ? overrides : builtIn, builtIn);
+  return resolveDefaultDwnEndpoints(
+    overrides.length > 0 ? overrides : BUILT_IN_DWN_ENDPOINTS,
+    BUILT_IN_DWN_ENDPOINTS,
+  );
 })();
 
 function resolveDefaultDwnEndpoints(
   configured: readonly string[],
-  fallback: readonly string[] = getBuiltInDwnEndpoints(),
+  fallback: readonly string[] = BUILT_IN_DWN_ENDPOINTS,
 ): string[] {
   try {
     return normalizeDwnEndpoints(configured);
