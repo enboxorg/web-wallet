@@ -28,10 +28,9 @@ function productBrandPlugin(brand: string): Plugin {
 }
 
 /**
- * Emits `/.well-known/enbox-connect` tailored to the active product theme
- * (or `VITE_CONNECT_SERVER_URL`) so the Cloudflare `orange` build advertises
- * its matching Connect relay rather than the legacy Fly default copied from
- * `public/.well-known/enbox-connect`.
+ * Emits `/.well-known/enbox-connect` using `VITE_CONNECT_SERVER_URL` when set,
+ * or the hosted Cloudflare DWN Connect relay (`https://cf-east.dwn.enbox.id/connect`)
+ * by default across all product themes.
  */
 function connectDiscoveryPlugin(connectServerUrl: string): Plugin {
   const payload = `${JSON.stringify({ connectServerUrl }, null, 2)}\n`;
@@ -67,11 +66,8 @@ function resolveProductBrand(theme: string | undefined): 'blue' | 'orange' | 'ro
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   const brand = resolveProductBrand(env.VITE_PRODUCT_THEME);
-  const connectServerUrl = env.VITE_CONNECT_SERVER_URL?.trim() || (
-    brand === 'orange'
-      ? 'https://cf-east.dwn.enbox.id/connect'
-      : 'https://enbox-dwn.fly.dev/connect'
-  );
+  const connectServerUrl = env.VITE_CONNECT_SERVER_URL?.trim()
+    || 'https://cf-east.dwn.enbox.id/connect';
 
   return {
     base: '/',

@@ -268,8 +268,8 @@ Build-time product themes via `VITE_PRODUCT_THEME`:
 
 | Variant | Accent | Default DWNs | Demo |
 |---------|--------|--------------|------|
-| Default | Rose / Pink | Fly + AWS (`enbox-dwn.fly.dev`, `dev.aws.dwn.enbox.id`) | [enbox-wallet.pages.dev](https://enbox-wallet.pages.dev) |
-| Blue | Blue | Fly + AWS (`enbox-dwn.fly.dev`, `dev.aws.dwn.enbox.id`) | [blue-enbox-wallet.pages.dev](https://blue-enbox-wallet.pages.dev) |
+| Default | Rose / Pink | Cloudflare East + West (`cf-east.dwn.enbox.id`, `cf-west.dwn.enbox.id`) | [enbox-wallet.pages.dev](https://enbox-wallet.pages.dev) |
+| Blue | Blue | Cloudflare East + West (`cf-east.dwn.enbox.id`, `cf-west.dwn.enbox.id`) | [blue-enbox-wallet.pages.dev](https://blue-enbox-wallet.pages.dev) |
 | Orange | Cloudflare Orange | Cloudflare East + West (`cf-east.dwn.enbox.id`, `cf-west.dwn.enbox.id`) | [wallet.enbox.id](https://wallet.enbox.id) |
 
 ```bash
