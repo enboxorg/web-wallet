@@ -39,6 +39,7 @@ export type OnboardingStorageFundingInput =
 const DEFAULT_STARTER_HANDOFF_API_BASE = 'https://api.briand.app';
 const ALLOWED_STARTER_HANDOFF_ORIGINS = new Set([
   'https://api.briand.app',
+  'https://private-api.briand.app',
   'https://briand-api.fly.dev',
 ]);
 const HANDOFF_ID_PATTERN = /^[A-Za-z0-9_-]{12,64}$/;
