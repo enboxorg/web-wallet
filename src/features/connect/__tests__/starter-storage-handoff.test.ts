@@ -248,6 +248,12 @@ describe('starter-storage-handoff', () => {
       apiBase: 'https://api.briand.app',
     });
 
+    const privateEncoded = 'aHR0cHM6Ly9wcml2YXRlLWFwaS5icmlhbmQuYXBw'; // https://private-api.briand.app
+    expect(parseStarterHandoffToken(`abcdefghijklmnop.${privateEncoded}`)).toEqual({
+      handoffId: 'abcdefghijklmnop',
+      apiBase: 'https://private-api.briand.app',
+    });
+
     const localEncoded = 'aHR0cDovLzEyNy4wLjAuMTo4Nzg3'; // http://127.0.0.1:8787
     expect(parseStarterHandoffToken(`abcdefghijklmnop.${localEncoded}`)).toEqual({
       handoffId: 'abcdefghijklmnop',
@@ -304,6 +310,55 @@ describe('starter-storage-handoff', () => {
       mintUrl: 'https://mint.enbox.id',
       blocksPerEndpoint: 2,
       tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
+    });
+
+    const privateFetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (
+        url === 'https://private-api.briand.app/api/onboarding/storage-handoff/abcdefghijklmnop'
+        && (!init?.method || init.method === 'GET')
+      ) {
+        return new Response(
+          JSON.stringify({
+            available: true,
+            claimed: false,
+            credits: 4,
+            blocksPerEndpoint: 2,
+            storageMbPerNode: 100,
+            expiresAt: '2026-12-01T00:00:00.000Z',
+          }),
+          { status: 200 },
+        );
+      }
+      if (
+        url === 'https://private-api.briand.app/api/onboarding/storage-handoff/abcdefghijklmnop/claim'
+        && init?.method === 'POST'
+      ) {
+        return new Response(
+          JSON.stringify({
+            mintUrl: 'https://mint.enbox.id',
+            blocksPerEndpoint: 2,
+            tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm3', sig: 's3' }],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    const privateToken = `abcdefghijklmnop.${privateEncoded}`;
+    expect(await probeRemoteStarterCredits(privateToken, privateFetchMock as unknown as typeof fetch)).toEqual({
+      handoffId: 'abcdefghijklmnop',
+      apiBase: 'https://private-api.briand.app',
+      credits: 4,
+      blocksPerEndpoint: 2,
+      storageMbPerNode: 100,
+      expiresAt: '2026-12-01T00:00:00.000Z',
+    });
+    expect(await claimRemoteStarterCredits(privateToken, privateFetchMock as unknown as typeof fetch)).toEqual({
+      mintUrl: 'https://mint.enbox.id',
+      blocksPerEndpoint: 2,
+      tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm3', sig: 's3' }],
     });
   });
 
