@@ -1,13 +1,30 @@
+import type { ServerInfo } from '@enbox/dwn-clients';
+
 import {
   type BlindToken,
   DEFAULT_MINT_URL,
-  fetchEndpointBlindTokenInfo,
   type InvitePreview,
   parseKeyId,
   previewInvite,
+  type ServerBlindTokenDescriptor,
 } from '@/lib/blind-tokens';
-import { claimAndStoreInvite, importMintCredits } from '@/enbox/blind-token-vault';
-import { ensureRegistrationForDids } from '@/enbox/registration';
+import {
+  type EndpointTariffCost,
+  evaluateCreditNeeds,
+  parseDwnRegistrationCapabilities,
+  probeDwnEndpoint,
+  selectPreferredRegistrationMethod,
+} from '@/lib/dwn-gate';
+import {
+  type BlindTokenVaultSummary,
+  claimAndStoreInvite,
+  getVaultSummary,
+  importMintCredits,
+} from '@/enbox/blind-token-vault';
+import {
+  ensureRegistrationForDids,
+  type RegistrationExecutionOptions,
+} from '@/enbox/registration';
 import type { EnboxAgent } from '@/enbox/types';
 
 export interface OpenerStarterAvailability {
@@ -168,90 +185,115 @@ export async function validateStarterInviteCode(params: {
   return { inviteCode: trimmed, preview };
 }
 
+/** Check shared vault credits and claim `inviteCode` only when a compatible shortfall remains. */
+export async function claimInviteForShortfall(params: {
+  agent: EnboxAgent;
+  creditEndpoints: readonly string[];
+  blindDescriptors: Readonly<Record<string, ServerBlindTokenDescriptor>>;
+  blindTariffs?: Readonly<Record<string, EndpointTariffCost>>;
+  unavailableTariffEndpoints?: readonly string[];
+  inviteCode: string;
+  cachedPreview: InvitePreview | null;
+  fallbackSummary?: BlindTokenVaultSummary | null;
+}): Promise<{ summary: BlindTokenVaultSummary | null; claimed: boolean }> {
+  const summary = await getVaultSummary(params.agent).catch(() => params.fallbackSummary ?? null);
+  const needed = evaluateCreditNeeds(params.creditEndpoints, params.blindDescriptors, summary, {
+    tariffs: params.blindTariffs,
+    unavailableTariffEndpoints: params.unavailableTariffEndpoints,
+  });
+  if (needed.incompatibleMintMessage) throw new Error(needed.incompatibleMintMessage);
+  if (needed.priceUnavailableMessage) throw new Error(needed.priceUnavailableMessage);
+  if (needed.shortfall <= 0) return { summary, claimed: false };
+  const validated = await validateStarterInviteCode({ inviteCode: params.inviteCode, blindEndpointsCount: needed.shortfall, cachedPreview: params.cachedPreview });
+  const claimed = await claimAndStoreInvite(params.agent, { mintUrl: DEFAULT_MINT_URL, inviteCode: validated.inviteCode });
+  return { summary: claimed.summary, claimed: true };
+}
+
+function identifyPaidEndpoints(dwnEndpoints: readonly string[], blindEndpoints?: readonly string[], serverInfoByEndpoint?: Record<string, ServerInfo>): Set<string> {
+  if (blindEndpoints !== undefined) return new Set(blindEndpoints);
+  const paid = new Set<string>();
+  for (const ep of dwnEndpoints) {
+    const info = serverInfoByEndpoint?.[ep];
+    if (!info) continue;
+    try { if (selectPreferredRegistrationMethod(parseDwnRegistrationCapabilities(info)) === 'blind-token') paid.add(ep); } catch { /* ignore */ }
+  }
+  return paid;
+}
+
 /**
- * Register the agent/vault DID after vault creation & credit import so blind-token-v1
- * DWNs have storage tokens in the vault first. When 2+ blocks per node are available
- * (e.g. Starter Pack), dedicate 1 block/node to the vault/sync DID and leave the rest
- * for the primary identity DID; on minimal 1-block invites, skip agent registration so
- * the full allocation goes to the user's primary identity.
+ * Register the agent/vault DID after vault creation & credit import. On 2+ blocks/node,
+ * dedicate 1 block/node to the agent DID; on 1-block allocations, reserve paid credits
+ * for the primary identity while still registering agentDid on non-credit endpoints.
  */
 export async function registerAgentDidForOnboarding(params: {
   agent: EnboxAgent;
   dwnEndpoints: string[];
   blindEndpointsCount: number;
+  blindEndpoints?: readonly string[];
   totalBlocksPerEndpoint?: number;
+  serverInfoByEndpoint?: Record<string, ServerInfo>;
+  acceptedTermsHashesByEndpoint?: Record<string, string>;
 }): Promise<number | undefined> {
-  const { agent, dwnEndpoints, blindEndpointsCount, totalBlocksPerEndpoint } = params;
-  if (
-    dwnEndpoints.length === 0
-    || !agent.agentDid?.uri
-    || typeof agent.rpc?.getServerInfo !== 'function'
-  ) {
-    return totalBlocksPerEndpoint;
-  }
+  const { agent, dwnEndpoints, blindEndpointsCount, blindEndpoints, totalBlocksPerEndpoint, serverInfoByEndpoint, acceptedTermsHashesByEndpoint } = params;
+  if (dwnEndpoints.length === 0 || !agent.agentDid?.uri || typeof agent.rpc?.getServerInfo !== 'function') return totalBlocksPerEndpoint;
 
-  if (blindEndpointsCount === 0) {
-    await ensureRegistrationForDids(agent, dwnEndpoints, [agent.agentDid.uri]);
+  const baseOptions: RegistrationExecutionOptions = {
+    ...(serverInfoByEndpoint ? { serverInfoByEndpoint } : {}),
+    ...(acceptedTermsHashesByEndpoint ? { acceptedTermsHashesByEndpoint } : {}),
+  };
+  const register = async (eps: string[], extra?: RegistrationExecutionOptions) => {
+    const opts = { ...baseOptions, ...extra };
+    await (Object.keys(opts).length > 0
+      ? ensureRegistrationForDids(agent, eps, [agent.agentDid.uri], opts)
+      : ensureRegistrationForDids(agent, eps, [agent.agentDid.uri]));
     await agent.sync?.refreshIdentityRouting?.(agent.agentDid.uri).catch(() => {});
-    return totalBlocksPerEndpoint;
-  }
+  };
 
+  if (blindEndpointsCount === 0) { await register(dwnEndpoints); return totalBlocksPerEndpoint; }
   if (totalBlocksPerEndpoint && totalBlocksPerEndpoint >= 2) {
-    await ensureRegistrationForDids(agent, dwnEndpoints, [agent.agentDid.uri], {
-      storageBlocksPerEndpoint: 1,
-    });
-    await agent.sync?.refreshIdentityRouting?.(agent.agentDid.uri).catch(() => {});
+    await register(dwnEndpoints, { storageBlocksPerEndpoint: 1 });
     return totalBlocksPerEndpoint - 1;
   }
-
+  const paidSet = identifyPaidEndpoints(dwnEndpoints, blindEndpoints, serverInfoByEndpoint);
+  const freeEndpoints = paidSet.size > 0 ? dwnEndpoints.filter((ep) => !paidSet.has(ep)) : [];
+  if (freeEndpoints.length > 0) await register(freeEndpoints);
   return totalBlocksPerEndpoint;
 }
 
-/**
- * Stores onboarding storage credits (either pre-claimed universal Mint tokens or
- * a manual invite code) into the newly unlocked vault and registers the agent DID,
- * returning the remaining storage blocks per endpoint for the primary identity DID.
- */
+/** Stores onboarding storage credits and registers the agent DID, returning blocks left for the primary identity. */
 export async function applyOnboardingStorageFunding(params: {
   agent: EnboxAgent;
   dwnEndpoints: string[];
   blindEndpointsCount: number;
+  blindEndpoints?: readonly string[];
+  creditsPerBlockRound?: number;
   funding: OnboardingStorageFundingInput;
+  serverInfoByEndpoint?: Record<string, ServerInfo>;
+  acceptedTermsHashesByEndpoint?: Record<string, string>;
   onStatus?: (message: string) => void;
 }): Promise<number | undefined> {
-  const { agent, dwnEndpoints, blindEndpointsCount, funding, onStatus } = params;
+  const { agent, blindEndpointsCount, funding, onStatus } = params;
+  const creditsPerRound = Math.max(1, params.creditsPerBlockRound ?? Math.max(1, blindEndpointsCount));
   let totalBlocksPerEndpoint: number | undefined;
 
   if (funding.source === 'tokens') {
     onStatus?.('Adding storage credits...');
-    await importMintCredits(agent, {
-      tokens: funding.claim.tokens,
-      mintUrl: funding.claim.mintUrl || DEFAULT_MINT_URL,
-    });
-    totalBlocksPerEndpoint = funding.claim.blocksPerEndpoint;
+    const imported = await importMintCredits(agent, { tokens: funding.claim.tokens, mintUrl: funding.claim.mintUrl || DEFAULT_MINT_URL });
+    totalBlocksPerEndpoint = (imported?.addedCredits ?? 0) > 0 && blindEndpointsCount > 0
+      ? Math.min(funding.claim.blocksPerEndpoint, computeInitialStorageBlocks(imported.addedCredits, creditsPerRound))
+      : funding.claim.blocksPerEndpoint;
   } else if (funding.source === 'invite' && blindEndpointsCount > 0) {
     onStatus?.('Redeeming storage invite...');
-    const redeemed = await claimAndStoreInvite(agent, {
-      mintUrl: DEFAULT_MINT_URL,
-      inviteCode: funding.inviteCode,
-    });
-    totalBlocksPerEndpoint = computeInitialStorageBlocks(
-      redeemed.addedCredits,
-      Math.max(1, blindEndpointsCount),
-    );
+    const redeemed = await claimAndStoreInvite(agent, { mintUrl: DEFAULT_MINT_URL, inviteCode: funding.inviteCode });
+    totalBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, creditsPerRound);
   }
 
-  return registerAgentDidForOnboarding({
-    agent,
-    dwnEndpoints,
-    blindEndpointsCount,
-    totalBlocksPerEndpoint,
-  });
+  return registerAgentDidForOnboarding({ ...params, totalBlocksPerEndpoint });
 }
 
 /**
  * Queries `/info` on each configured endpoint and returns the subset that
- * requires `blind-token-v1` (without provider-auth fallback).
+ * requires `blind-token-v1` (without a non-credit method taking precedence).
  * Fails soft per endpoint when unreachable or un-mocked in unit tests.
  */
 export async function detectBlindTokenEndpoints(
@@ -260,20 +302,11 @@ export async function detectBlindTokenEndpoints(
   signal?: AbortSignal,
 ): Promise<string[]> {
   if (!Array.isArray(endpoints) || endpoints.length === 0 || signal?.aborted) return [];
-  const baseFetch = fetchFn ?? fetch;
-  const effectiveFetch: typeof fetch | undefined = signal
-    ? (input, init) => baseFetch(input, { ...init, signal: init?.signal ?? signal })
-    : fetchFn;
   const checks = await Promise.all(
     endpoints.map(async (endpoint) => {
       try {
-        const info = await fetchEndpointBlindTokenInfo(
-          endpoint,
-          effectiveFetch ? { fetchFn: effectiveFetch } : undefined,
-        );
-        const requiresBlind = info.registrationRequirements.includes('blind-token-v1');
-        const hasProviderAuth = info.registrationRequirements.includes('provider-auth-v0');
-        return requiresBlind && !hasProviderAuth ? endpoint : null;
+        const result = await probeDwnEndpoint(endpoint, { fetchFn, signal });
+        return result.status === 'ready' && result.kind === 'blind-token' ? endpoint : null;
       } catch {
         return null;
       }

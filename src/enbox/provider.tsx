@@ -46,7 +46,10 @@ import {
 import { runEnboxPromise, runEnboxSync } from './effect/runtime';
 import { queryKeys } from './queries/query-keys';
 import { ensureRegistrationForDids } from './registration';
-import { detectBlindTokenEndpoints } from '@/features/connect/starter-storage-handoff';
+import {
+  parseDwnRegistrationCapabilities,
+  selectPreferredRegistrationMethod,
+} from '@/lib/dwn-gate';
 
 const AUTH_FINALIZATION_TIMEOUT_MS = 10_000;
 const AUTH_SHUTDOWN_WAIT_TIMEOUT_MS = 3_000;
@@ -515,13 +518,36 @@ export const EnboxAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         // On a fresh device restore there are no local blind-token credits yet, so
         // only register non-blind-token override endpoints eagerly; blind-token
         // endpoints preserve existing remote tenancy and can be topped up after unlock.
-        const blindOnly = new Set(await detectBlindTokenEndpoints(normalized));
+        let blindOnly: Set<string>;
+        if (options.serverInfoByEndpoint && Object.keys(options.serverInfoByEndpoint).length > 0) {
+          blindOnly = new Set(
+            normalized.filter((ep) => {
+              const info = options.serverInfoByEndpoint?.[ep];
+              if (!info) return false;
+              try {
+                return selectPreferredRegistrationMethod(parseDwnRegistrationCapabilities(info)) === 'blind-token';
+              } catch {
+                return false;
+              }
+            }),
+          );
+        } else {
+          const { detectBlindTokenEndpoints } = await import('@/features/connect/starter-storage-handoff');
+          blindOnly = new Set(await detectBlindTokenEndpoints(normalized));
+        }
         const registerable = normalized.filter((ep) => !blindOnly.has(ep));
         if (registerable.length > 0) {
+          const regOptions = {
+            ...(options.serverInfoByEndpoint ? { serverInfoByEndpoint: options.serverInfoByEndpoint } : {}),
+            ...(options.acceptedTermsHashesByEndpoint
+              ? { acceptedTermsHashesByEndpoint: options.acceptedTermsHashesByEndpoint }
+              : {}),
+          };
           await ensureRegistrationForDids(
             session.agent,
             registerable,
             [session.agent.agentDid.uri],
+            Object.keys(regOptions).length > 0 ? regOptions : undefined,
           );
         }
       }

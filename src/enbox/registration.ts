@@ -6,8 +6,7 @@
  * lost the tenant registration. Session restore and identity import preserve
  * existing remote ownership and must not register implicitly.
  *
- * Supports the provider-auth-v0 flow (authorize → token exchange) and
- * falls back to proof-of-work registration.
+ * Supports provider-auth-v0, proof-of-work-sha256-v0, and blind-token-v1.
  */
 
 import { Effect } from 'effect';
@@ -25,18 +24,280 @@ import {
   registrationError,
 } from './effect/errors';
 import {
-  countAvailableCreditsForEndpoint,
-  redeemStorageBlockForDid,
+  finalizePendingRegistration,
+  prepareRegistrationAttemptTokens,
 } from './blind-token-vault';
 import {
+  BlindTokenHttpError,
+  type DwnQuotaResponse,
   fetchEndpointBlindTokenInfo,
-  InsufficientCreditsError,
+  fetchEndpointQuota,
+  postBlindTokenRegistration,
+  resolveSameOriginEndpointUrl,
   type ServerBlindTokenDescriptor,
-  UnsupportedStorageTariffError,
 } from '@/lib/blind-tokens';
+import {
+  BLIND_TOKEN_WITH_TOS_UNSUPPORTED_REASON,
+  createTimeoutSignal,
+  DEFAULT_GATE_TIMEOUT_MS,
+  parseDwnRegistrationCapabilities,
+  selectPreferredRegistrationMethod,
+  validateBlindTokenDescriptor,
+} from '@/lib/dwn-gate';
+import { normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
 import { fetchWithEffectSignal, withNetworkPolicy } from './effect/network-policy';
 import { runEnboxPromise } from './effect/runtime';
 import { runRegistrationSingleFlight } from './effect/keyed-single-flight';
+
+export const DEFAULT_PAID_REGISTRATION_TIMEOUT_MS = 15_000;
+const DEFAULT_QUOTA_RETRY_DELAYS_MS = [150, 300] as const;
+const DEFAULT_POST_RETRY_DELAYS_MS = [200] as const;
+
+export interface RegistrationExecutionOptions {
+  storageBlocksPerEndpoint?: number;
+  serverInfoByEndpoint?: Record<string, ServerInfo>;
+  acceptedTermsHashesByEndpoint?: Record<string, string>;
+  preferBlindToken?: boolean;
+  quotaTimeoutMs?: number;
+  paidTimeoutMs?: number;
+  quotaRetryDelaysMs?: readonly number[];
+  registrationRetryDelaysMs?: readonly number[];
+}
+
+export type BlindTokenTenantQuotaStatus =
+  | { state: 'unregistered' }
+  | { state: 'registered'; quota: DwnQuotaResponse; lowStorage: boolean }
+  | { state: 'suspended'; quota: DwnQuotaResponse }
+  | { state: 'unknown'; error: unknown };
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isTransientBlindTokenError(error: unknown): boolean {
+  if (error instanceof BlindTokenHttpError) {
+    return error.status >= 500 || error.status === 429 || error.status === 408;
+  }
+  return true;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export function formatUnknownQuotaError(endpoint: string, error: unknown): string {
+  const detail = error instanceof BlindTokenHttpError
+    ? error.detail
+    : error instanceof Error && error.message
+      ? error.message
+      : undefined;
+  return detail
+    ? `Could not verify existing registration status on ${endpoint}: ${detail}. No storage credit was spent.`
+    : `Could not verify existing registration status on ${endpoint}. No storage credit was spent.`;
+}
+
+export function parseValidatedQuotaResponse(raw: unknown, expectedDid: string): DwnQuotaResponse | null {
+  if (!isPlainObject(raw) || raw.did !== expectedDid || typeof raw.registered !== 'boolean' || typeof raw.suspended !== 'boolean') {
+    return null;
+  }
+  if (raw.registered) {
+    if (typeof raw.quotaEnforced !== 'boolean' || !isPlainObject(raw.storage) || !Array.isArray(raw.leases)) return null;
+    const { usedBytes, limitBytes, remainingBytes } = raw.storage;
+    if (
+      typeof usedBytes !== 'number' || !Number.isFinite(usedBytes)
+      || typeof limitBytes !== 'number' || !Number.isFinite(limitBytes)
+      || (remainingBytes !== null && (typeof remainingBytes !== 'number' || !Number.isFinite(remainingBytes)))
+    ) return null;
+  }
+  return raw as unknown as DwnQuotaResponse;
+}
+
+export function isDocumentedUnregisteredError(error: unknown): boolean {
+  if (!(error instanceof BlindTokenHttpError)) return false;
+  return (error.status === 401 && /not a registered tenant/i.test(error.detail))
+    || (error.status === 404 && (error.code === 'TenantNotRegistered' || /not a registered tenant/i.test(error.detail)));
+}
+
+export async function checkBlindTokenTenantStatus(params: {
+  agent: EnboxAgent;
+  endpoint: string;
+  did: string;
+  descriptor: ServerBlindTokenDescriptor;
+  fetchFn?: typeof fetch;
+  timeoutMs?: number;
+  retryDelaysMs?: readonly number[];
+  signal?: AbortSignal;
+}): Promise<BlindTokenTenantQuotaStatus> {
+  const retryDelays = params.retryDelaysMs ?? DEFAULT_QUOTA_RETRY_DELAYS_MS;
+  const timeoutMs = params.timeoutMs ?? DEFAULT_GATE_TIMEOUT_MS;
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+    if (attempt > 0) {
+      await sleepAbortable(retryDelays[attempt - 1]!, params.signal);
+      if (params.signal?.aborted) return { state: 'unknown', error: lastError ?? params.signal.reason };
+    }
+    const timeout = createTimeoutSignal(timeoutMs, params.signal);
+    try {
+      const raw = await fetchEndpointQuota({
+        endpoint: params.endpoint,
+        didUri: params.did,
+        quotaUrl: params.descriptor.quotaUrl,
+        agent: params.agent,
+        fetchFn: params.fetchFn,
+        signal: timeout.signal,
+      });
+      const quota = parseValidatedQuotaResponse(raw, params.did);
+      if (!quota) return { state: 'unknown', error: new Error(`Malformed quota response from ${params.endpoint}.`) };
+      if (quota.suspended) return { state: 'suspended', quota };
+      if (!quota.registered) return { state: 'unregistered' };
+      const lowStorage = quota.quotaEnforced && quota.storage.remainingBytes !== null && quota.storage.remainingBytes <= 0;
+      return { state: 'registered', quota, lowStorage };
+    } catch (error) {
+      if (isDocumentedUnregisteredError(error)) return { state: 'unregistered' };
+      lastError = error;
+      if (params.signal?.aborted || !isTransientBlindTokenError(error)) {
+        return { state: 'unknown', error };
+      }
+    } finally {
+      timeout.cleanup();
+    }
+  }
+
+  return { state: 'unknown', error: lastError };
+}
+
+async function resolveValidatedBlindTokenDescriptor(
+  dwnEndpoint: string,
+  inlineBlindToken: unknown,
+  timeoutMs: number,
+): Promise<ServerBlindTokenDescriptor> {
+  if (inlineBlindToken !== undefined) {
+    const validated = validateBlindTokenDescriptor(inlineBlindToken, dwnEndpoint);
+    if (!validated.ok) throw new Error(validated.reason);
+    return validated.descriptor;
+  }
+  const timeout = createTimeoutSignal(timeoutMs);
+  try {
+    const info = await fetchEndpointBlindTokenInfo(dwnEndpoint, {
+      forceRefresh: true,
+      fetchFn: (input, init) => fetch(input, { ...init, signal: init?.signal ?? timeout.signal }),
+    });
+    const validated = validateBlindTokenDescriptor(info.blindToken, dwnEndpoint);
+    if (!validated.ok) throw new Error(validated.reason);
+    return validated.descriptor;
+  } finally {
+    timeout.cleanup();
+  }
+}
+
+async function executeBlindTokenRegistration(
+  agent: EnboxAgent,
+  dwnEndpoint: string,
+  did: string,
+  inlineBlindToken: unknown,
+  options?: RegistrationExecutionOptions,
+): Promise<void> {
+  const quotaTimeoutMs = options?.quotaTimeoutMs ?? DEFAULT_GATE_TIMEOUT_MS;
+  const paidTimeoutMs = options?.paidTimeoutMs ?? DEFAULT_PAID_REGISTRATION_TIMEOUT_MS;
+  const quotaRetryDelaysMs = options?.quotaRetryDelaysMs ?? DEFAULT_QUOTA_RETRY_DELAYS_MS;
+  const postRetryDelaysMs = options?.registrationRetryDelaysMs ?? DEFAULT_POST_RETRY_DELAYS_MS;
+  const requestedBlocks = Math.max(1, Math.min(32, options?.storageBlocksPerEndpoint ?? 1));
+
+  await runRegistrationSingleFlight(agent, did, dwnEndpoint, async () => {
+    const descriptor = await resolveValidatedBlindTokenDescriptor(dwnEndpoint, inlineBlindToken, quotaTimeoutMs);
+    const status = await checkBlindTokenTenantStatus({
+      agent, endpoint: dwnEndpoint, did, descriptor,
+      timeoutMs: quotaTimeoutMs, retryDelaysMs: quotaRetryDelaysMs,
+    });
+    if (status.state === 'registered') {
+      await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
+      return;
+    }
+    if (status.state === 'suspended') throw new Error(`Account is suspended on ${dwnEndpoint}. No storage credit was spent.`);
+    if (status.state === 'unknown') throw new Error(formatUnknownQuotaError(dwnEndpoint, status.error));
+
+    const registrationUrl = resolveSameOriginEndpointUrl(
+      dwnEndpoint, descriptor.registrationUrl, '/registration', 'registrationUrl',
+    );
+    const deadline = createTimeoutSignal(paidTimeoutMs);
+    let prepared: Awaited<ReturnType<typeof prepareRegistrationAttemptTokens>> | undefined;
+    try {
+      prepared = await prepareRegistrationAttemptTokens(agent, {
+        did, endpoint: dwnEndpoint, descriptor, requestedBlocks, signal: deadline.signal,
+      });
+      const blindTokens = prepared.tokens.map(({ kid, msg, sig }) => ({ kid, msg, sig }));
+      let hadAmbiguousAttempt = false;
+
+      for (let attempt = 0; attempt <= postRetryDelaysMs.length; attempt += 1) {
+        try {
+          await postBlindTokenRegistration({ registrationUrl, did, blindTokens, signal: deadline.signal });
+          await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
+          return;
+        } catch (error) {
+          // Timeout after submission is always ambiguous — never repeat payment after timeout.
+          if (deadline.signal.aborted) {
+            prepared.releaseInFlight();
+            throw error;
+          }
+          if (error instanceof BlindTokenHttpError && error.status === 409) {
+            const reconciled = await checkBlindTokenTenantStatus({
+              agent, endpoint: dwnEndpoint, did, descriptor,
+              timeoutMs: quotaTimeoutMs, retryDelaysMs: [], signal: deadline.signal,
+            });
+            if (reconciled.state === 'registered') {
+              await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
+              return;
+            }
+            if (
+              reconciled.state === 'unregistered'
+              && (error.code === 'TokenAlreadySpent' || /already\s+spent/i.test(error.detail))
+            ) {
+              await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
+              throw error;
+            }
+            // Temporary cf-dwn reservation or unknown quota: preserve pending record for safe retry.
+            prepared.releaseInFlight();
+            throw new Error(`Storage credit is temporarily reserved or unresolved on ${dwnEndpoint}: ${error.detail}. Retry shortly.`);
+          }
+          if (!isTransientBlindTokenError(error)) {
+            if (!hadAmbiguousAttempt) await finalizePendingRegistration(agent, did, dwnEndpoint, 'release');
+            else prepared.releaseInFlight();
+            throw error;
+          }
+
+          hadAmbiguousAttempt = true;
+          // Reconcile read-only quota before resending the exact same token.
+          const reconciled = await checkBlindTokenTenantStatus({
+            agent, endpoint: dwnEndpoint, did, descriptor,
+            timeoutMs: quotaTimeoutMs, retryDelaysMs: [], signal: deadline.signal,
+          });
+          if (reconciled.state === 'registered') {
+            await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
+            return;
+          }
+          if (reconciled.state === 'suspended') {
+            prepared.releaseInFlight();
+            throw new Error(`Account is suspended on ${dwnEndpoint}.`);
+          }
+          if (attempt < postRetryDelaysMs.length && !deadline.signal.aborted) {
+            await sleepAbortable(postRetryDelaysMs[attempt]!, deadline.signal);
+            if (!deadline.signal.aborted) continue;
+          }
+          prepared.releaseInFlight();
+          throw error;
+        }
+      }
+    } finally {
+      deadline.cleanup();
+    }
+  }, JSON.stringify(['blind-token', requestedBlocks]));
+}
 
 function isTokenExpired(token: RegistrationTokenData): boolean {
   if (!token.expiresAt) return false;
@@ -163,130 +424,88 @@ function registerDidWithEndpointEffect(
   did: string,
   serverInfo: ServerInfo,
   tokens: Record<string, RegistrationTokenData>,
-  options?: { storageBlocksPerEndpoint?: number },
+  options?: RegistrationExecutionOptions,
 ) {
   return Effect.gen(function* () {
     const agent = yield* CurrentAgent;
     let updated = { ...tokens };
-    if (serverInfo.registrationRequirements.length === 0) {
+
+    const capabilities = yield* Effect.try({
+      try: () => parseDwnRegistrationCapabilities(serverInfo),
+      catch: registrationError('tenant.parseCapabilities', dwnEndpoint, did),
+    });
+    if (capabilities.hasNoAdvertisedRequirements) return updated;
+    if (!capabilities.isSupported) {
+      return yield* Effect.fail(new DwnRegistrationError({
+        operation: 'tenant.register', endpoint: dwnEndpoint, did, cause: undefined,
+        message: capabilities.unsupportedReason ?? `Endpoint ${dwnEndpoint} uses an unsupported registration method.`,
+      }));
+    }
+
+    const method = selectPreferredRegistrationMethod(capabilities, { preferBlindToken: options?.preferBlindToken });
+    if (!method) return updated;
+    if (method === 'blind-token' && capabilities.requiresTermsOfService) {
+      return yield* Effect.fail(new DwnRegistrationError({
+        operation: 'tenant.registerWithBlindToken', endpoint: dwnEndpoint, did, cause: undefined,
+        message: BLIND_TOKEN_WITH_TOS_UNSUPPORTED_REASON,
+      }));
+    }
+
+    const acceptedTermsHash =
+      options?.acceptedTermsHashesByEndpoint?.[normalizeDwnEndpoint(dwnEndpoint)]
+      ?? options?.acceptedTermsHashesByEndpoint?.[dwnEndpoint];
+    if (capabilities.requiresTermsOfService && !acceptedTermsHash) {
+      return yield* Effect.fail(new DwnRegistrationError({
+        operation: 'tenant.register', endpoint: dwnEndpoint, did, cause: undefined,
+        message: `Terms of service acceptance is required before registering with ${dwnEndpoint}.`,
+      }));
+    }
+
+    if (method === 'blind-token') {
+      yield* Effect.tryPromise({
+        try: () => executeBlindTokenRegistration(agent, dwnEndpoint, did, capabilities.blindToken, options),
+        catch: registrationError('tenant.registerWithBlindToken', dwnEndpoint, did),
+      });
       return updated;
     }
 
-    const inlineBlindTokenDescriptor = (
-      serverInfo as ServerInfo & { blindToken?: ServerBlindTokenDescriptor }
-    ).blindToken;
-    const supportsBlindToken = serverInfo.registrationRequirements?.includes('blind-token-v1') === true;
-
-    const requiresProviderAuth =
-      serverInfo.registrationRequirements?.includes('provider-auth-v0') &&
-      serverInfo.providerAuth !== undefined;
-
-    if (supportsBlindToken) {
-      const blindTokenDescriptor = inlineBlindTokenDescriptor ?? (
-        yield* Effect.tryPromise({
-          try: async () => (await fetchEndpointBlindTokenInfo(dwnEndpoint)).blindToken,
-          catch: registrationError('tenant.fetchBlindTokenDescriptor', dwnEndpoint, did),
-        })
-      );
-
-      if (blindTokenDescriptor !== undefined) {
-        const availableCredits = yield* Effect.tryPromise({
-          try: () => countAvailableCreditsForEndpoint(agent, blindTokenDescriptor),
-          catch: registrationError('tenant.checkBlindTokenCredits', dwnEndpoint, did),
-        });
-
-        if (availableCredits > 0) {
-          const requestedBlocks = Math.max(1, Math.min(32, options?.storageBlocksPerEndpoint ?? 1));
-          const count = Math.max(1, Math.min(requestedBlocks, availableCredits));
-          const blindTokenAttempt = withNetworkPolicy(
-            'tenant.registerWithBlindToken',
-            Effect.tryPromise({
-              try: () =>
-                runRegistrationSingleFlight(
-                  agent,
-                  did,
-                  dwnEndpoint,
-                  () => redeemStorageBlockForDid(agent, {
-                    did,
-                    endpoint: dwnEndpoint,
-                    descriptor: blindTokenDescriptor,
-                    count,
-                  }),
-                ),
-              catch: registrationError('tenant.registerWithBlindToken', dwnEndpoint, did),
-            }),
-            () => registrationTimeout('tenant.registerWithBlindToken', dwnEndpoint, did),
-          );
-
-          if (requiresProviderAuth) {
-            const registeredWithBlindToken = yield* blindTokenAttempt.pipe(
-              Effect.as(true),
-              Effect.catchIf(
-                (error) =>
-                  error.cause instanceof InsufficientCreditsError ||
-                  error.cause instanceof UnsupportedStorageTariffError,
-                () => Effect.succeed(false),
-              ),
-            );
-            if (registeredWithBlindToken) {
-              return updated;
-            }
-          } else {
-            yield* blindTokenAttempt;
-            return updated;
-          }
-        }
-      }
-
-      if (!requiresProviderAuth) {
-        return yield* Effect.fail(
-          new DwnRegistrationError({
-            operation : 'tenant.registerWithBlindToken',
-            endpoint  : dwnEndpoint,
-            did,
-            cause     : undefined,
-            message   : `Storage credits are required to register with ${dwnEndpoint}. Open Settings -> Credits & Storage to claim an invite code.`,
-          }),
-        );
-      }
-    }
-
-    if (requiresProviderAuth) {
-      updated = yield* ensureValidTokenEffect(dwnEndpoint, serverInfo.providerAuth!, updated);
+    if (method === 'provider-auth') {
+      updated = yield* ensureValidTokenEffect(dwnEndpoint, capabilities.providerAuth!, updated);
       yield* withNetworkPolicy(
         'tenant.registerWithToken',
         Effect.tryPromise({
-          try: () =>
-            runRegistrationSingleFlight(
-              agent,
-              did,
-              dwnEndpoint,
-              () => DwnRegistrar.registerTenantWithToken(
-                dwnEndpoint,
-                did,
-                updated[dwnEndpoint].registrationToken,
-              ),
+          try: () => runRegistrationSingleFlight(
+            agent, did, dwnEndpoint,
+            () => DwnRegistrar.registerTenantWithToken(
+              dwnEndpoint, did, updated[dwnEndpoint].registrationToken,
+              ...(acceptedTermsHash ? [acceptedTermsHash] : []),
             ),
+            JSON.stringify(['provider-auth', acceptedTermsHash ?? null]),
+          ),
           catch: registrationError('tenant.registerWithToken', dwnEndpoint, did),
         }),
         () => registrationTimeout('tenant.registerWithToken', dwnEndpoint, did),
       );
-    } else {
-      yield* withNetworkPolicy(
-        'tenant.register',
-        Effect.tryPromise({
-          try: () => runRegistrationSingleFlight(
-            agent,
-            did,
-            dwnEndpoint,
-            () => DwnRegistrar.registerTenant(dwnEndpoint, did),
-          ),
-          catch: registrationError('tenant.register', dwnEndpoint, did),
-        }),
-        () => registrationTimeout('tenant.register', dwnEndpoint, did),
-      );
+      return updated;
     }
 
+    const powOptions = {
+      serverInfo,
+      requireTermsOfService: capabilities.requiresTermsOfService,
+      ...(acceptedTermsHash ? { termsOfServiceHash: acceptedTermsHash } : {}),
+    };
+    yield* withNetworkPolicy(
+      'tenant.register',
+      Effect.tryPromise({
+        try: () => runRegistrationSingleFlight(
+          agent, did, dwnEndpoint,
+          () => DwnRegistrar.registerTenant(dwnEndpoint, did, powOptions),
+          JSON.stringify(['proof-of-work', acceptedTermsHash ?? null]),
+        ),
+        catch: registrationError('tenant.register', dwnEndpoint, did),
+      }),
+      () => registrationTimeout('tenant.register', dwnEndpoint, did),
+    );
     return updated;
   });
 }
@@ -296,7 +515,7 @@ export async function ensureRegistrationForDids(
   agent: EnboxAgent,
   dwnEndpoints: string[],
   dids: string[],
-  options?: { storageBlocksPerEndpoint?: number },
+  options?: RegistrationExecutionOptions,
 ): Promise<void> {
   await runEnboxPromise(
     ensureRegistrationEffect(dwnEndpoints, dids, options).pipe(
@@ -308,7 +527,7 @@ export async function ensureRegistrationForDids(
 export function ensureRegistrationEffect(
   dwnEndpoints: string[],
   dids: string[],
-  options?: { storageBlocksPerEndpoint?: number },
+  options?: RegistrationExecutionOptions,
 ) {
   return Effect.gen(function* () {
     const agent = yield* CurrentAgent;
@@ -333,7 +552,10 @@ export function ensureRegistrationEffect(
     let tokens = yield* tokenStore.get;
 
     for (const endpoint of endpointsToRegister) {
-      const serverInfo = yield* withNetworkPolicy(
+      const normalized = normalizeDwnEndpoint(endpoint);
+      const providedServerInfo =
+        options?.serverInfoByEndpoint?.[normalized] ?? options?.serverInfoByEndpoint?.[endpoint];
+      const serverInfo = providedServerInfo ?? (yield* withNetworkPolicy(
         'serverInfo.get',
         Effect.tryPromise({
           try: async (): Promise<ServerInfo> => agent.rpc.getServerInfo(endpoint),
@@ -351,7 +573,7 @@ export function ensureRegistrationEffect(
             return undefined;
           })
         ),
-      );
+      ));
 
       if (!serverInfo) continue;
 

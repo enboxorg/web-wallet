@@ -71,6 +71,11 @@ test.describe('Wallet Setup (first visit)', () => {
   });
 
   test('can replace the managed list with one actor-specific DWN', async ({ page }) => {
+    await page.route('https://actor-a.example/dwn/info', (route) => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ registrationRequirements: [] }),
+    }));
     await page.getByRole('button', { name: /network options/i }).click();
     await expect(
       page.getByRole('textbox', { name: /^DWN endpoint/ }).first(),

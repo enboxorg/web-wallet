@@ -7,9 +7,16 @@
  * Everything is editable later from the identity page.
  */
 
+import type { ServerInfo } from '@enbox/dwn-clients';
+
 import { createIdentity } from '@/enbox/mutations/identity-mutations';
 import type { EnboxAgent } from '@/enbox/types';
 import { generateAvatar, generateBanner, generateName } from './identity-generators';
+
+export interface PendingRegistrationContext {
+  serverInfoByEndpoint?: Record<string, ServerInfo>;
+  acceptedTermsHashesByEndpoint?: Record<string, string>;
+}
 
 /** Session flag: this tab just ran first-time onboarding. */
 export const JUST_ONBOARDED_KEY = 'enbox:justOnboarded';
@@ -18,6 +25,7 @@ export const JUST_ONBOARDED_KEY = 'enbox:justOnboarded';
 export const STARTER_STORAGE_BLOCKS_KEY = 'enbox:starterStorageBlocks';
 
 export function markJustOnboarded(): void {
+  justOnboardedCache = true;
   try {
     sessionStorage.setItem(JUST_ONBOARDED_KEY, '1');
   } catch {
@@ -32,6 +40,17 @@ export function markJustOnboarded(): void {
  */
 let justOnboardedCache: boolean | null = null;
 let pendingStarterStorageBlocksCache: number | null = null;
+let pendingRegistrationContextCache: PendingRegistrationContext | null = null;
+
+export function setPendingRegistrationContext(context: PendingRegistrationContext | null): void {
+  pendingRegistrationContextCache = context;
+}
+
+export function consumePendingRegistrationContext(): PendingRegistrationContext | undefined {
+  const ctx = pendingRegistrationContextCache ?? undefined;
+  pendingRegistrationContextCache = null;
+  return ctx;
+}
 
 export function setPendingInitialStorageBlocks(blocks: number): void {
   const normalized = Number.isFinite(blocks) && blocks > 0 ? Math.floor(blocks) : 0;
@@ -80,12 +99,17 @@ export function consumeJustOnboarded(): boolean {
 export function clearJustOnboarded(): void {
   justOnboardedCache = false;
   pendingStarterStorageBlocksCache = null;
+  pendingRegistrationContextCache = null;
 }
 
 export async function autoCreateIdentity(
   agent: EnboxAgent,
   dwnEndpoints: string[],
-  options?: { storageBlocksPerEndpoint?: number },
+  options?: {
+    storageBlocksPerEndpoint?: number;
+    serverInfoByEndpoint?: Record<string, ServerInfo>;
+    acceptedTermsHashesByEndpoint?: Record<string, string>;
+  },
 ) {
   const seed = agent.agentDid.uri;
   const displayName = generateName(seed);
@@ -98,5 +122,9 @@ export async function autoCreateIdentity(
     hero,
     dwnEndpoints,
     ...(options?.storageBlocksPerEndpoint ? { storageBlocksPerEndpoint: options.storageBlocksPerEndpoint } : {}),
+    ...(options?.serverInfoByEndpoint ? { serverInfoByEndpoint: options.serverInfoByEndpoint } : {}),
+    ...(options?.acceptedTermsHashesByEndpoint
+      ? { acceptedTermsHashesByEndpoint: options.acceptedTermsHashesByEndpoint }
+      : {}),
   });
 }

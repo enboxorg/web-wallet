@@ -7,6 +7,7 @@ import type { ConnectPermissionRequest, ConnectRequest } from '@enbox/connect';
 import { Button } from '@/components/ui/Button';
 import { Loader } from '@/components/ui/Loader';
 import { NetworkOptionsDisclosure } from '@/components/ui/DwnEndpointEditor';
+import { TermsOfServiceBox } from '@/components/ui/TermsOfServiceBox';
 import { StarterStorageOnboardingSection } from '@/components/connect/StarterStorageInviteBox';
 import {
   ConsentBrandBar,
@@ -34,7 +35,6 @@ import { queryKeys } from '@/enbox/queries/query-keys';
 import { useAllPermissions } from '@/enbox/hooks/use-all-permissions';
 import { truncateDid } from '@/lib/utils';
 import {
-  getDwnEndpointValidationError,
   isDevWallet,
   normalizeDwnEndpoints,
 } from '@/lib/dwn-endpoints';
@@ -86,7 +86,7 @@ import {
   validateStarterInviteCode,
   type OpenerStarterAvailability,
 } from './starter-storage-handoff';
-import { useBlindTokenEndpoints } from './use-blind-token-endpoints';
+import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 
 type Phase = 'waiting' | 'request' | 'connecting' | 'done' | 'error' | 'not-popup';
 
@@ -429,17 +429,32 @@ export default function DWebConnectPage() {
   // over the freshest request state, which arrives via the transport
   // after first render.
 
-  type OnboardingFunding =
+  type OnboardingFundingBase = {
+    endpoints: string[];
+    blindEndpoints: string[];
+    creditsPerBlockRound: number;
+    registrationOptions?: { serverInfoByEndpoint?: Record<string, any>; acceptedTermsHashesByEndpoint?: Record<string, string> };
+  };
+
+  type OnboardingFunding = OnboardingFundingBase & (
     | { source: 'none'; blindEndpointsCount: 0 }
     | { source: 'opener'; blindEndpointsCount: number }
-    | { source: 'manual'; inviteCode: string; blindEndpointsCount: number };
+    | { source: 'manual'; inviteCode: string; blindEndpointsCount: number }
+  );
 
   async function ensureOnboardingFundingReady(): Promise<OnboardingFunding> {
     normalizeDwnEndpoints(onboardDwnEndpoints);
-    const resolvedBlindEndpoints = await resolveBlindEndpoints();
-    if (resolvedBlindEndpoints.length === 0) {
-      return { source: 'none', blindEndpointsCount: 0 };
-    }
+    const verified = await onboardGates.verifyForSubmit();
+    if (!verified.ok) throw new Error(verified.message);
+    const { snapshot, registrationOptions } = verified;
+    const base: OnboardingFundingBase = {
+      endpoints: snapshot.confirmedEndpoints,
+      blindEndpoints: snapshot.creditEndpoints,
+      creditsPerBlockRound: snapshot.requiredCredits,
+      registrationOptions,
+    };
+    const resolvedBlindEndpoints = snapshot.creditEndpoints;
+    if (resolvedBlindEndpoints.length === 0) return { ...base, source: 'none', blindEndpointsCount: 0 };
 
     let resolvedOpenerStarter = openerStarter;
     const probeKey = `${origin}|${resolvedBlindEndpoints.length}`;
@@ -448,21 +463,14 @@ export default function DWebConnectPage() {
       setOpenerStarter(resolvedOpenerStarter);
       setOpenerProbeCheckedKey(probeKey);
     }
-    if (resolvedOpenerStarter && origin) {
-      return { source: 'opener', blindEndpointsCount: resolvedBlindEndpoints.length };
-    }
+    if (snapshot.priceUnavailableMessage) throw new Error(snapshot.priceUnavailableMessage);
+    if (resolvedOpenerStarter && origin) return { ...base, source: 'opener', blindEndpointsCount: resolvedBlindEndpoints.length };
+    if (snapshot.incompatibleMintMessage) throw new Error(snapshot.incompatibleMintMessage);
     try {
-      const validated = await validateStarterInviteCode({
-        inviteCode: starterInviteCode,
-        blindEndpointsCount: resolvedBlindEndpoints.length,
-        cachedPreview: starterInvitePreview,
-      });
+      const validated = await validateStarterInviteCode({ inviteCode: starterInviteCode, blindEndpointsCount: snapshot.requiredCredits, cachedPreview: starterInvitePreview });
       setStarterInvitePreview(validated.preview);
-      return { source: 'manual', inviteCode: validated.inviteCode, blindEndpointsCount: resolvedBlindEndpoints.length };
-    } catch (err) {
-      setStarterInvitePreview(null);
-      throw err;
-    }
+      return { ...base, source: 'manual', inviteCode: validated.inviteCode, blindEndpointsCount: resolvedBlindEndpoints.length };
+    } catch (err) { setStarterInvitePreview(null); throw err; }
   }
 
   async function completeOnboardingAndConnect(
@@ -470,7 +478,7 @@ export default function DWebConnectPage() {
     viaPasskey: boolean,
     funding: OnboardingFunding,
   ) {
-    const targetEndpoints = normalizeDwnEndpoints(onboardDwnEndpoints);
+    const targetEndpoints = normalizeDwnEndpoints(funding.endpoints);
     setPhase('connecting');
     setStatusMessage('Creating your wallet...');
 
@@ -497,16 +505,16 @@ export default function DWebConnectPage() {
     }
 
     const storageBlocksPerEndpoint = await applyOnboardingStorageFunding({
-      agent: liveAgent,
-      dwnEndpoints: targetEndpoints,
-      blindEndpointsCount: funding.blindEndpointsCount,
-      funding: storageFunding,
-      onStatus: setStatusMessage,
+      agent: liveAgent, dwnEndpoints: targetEndpoints,
+      blindEndpointsCount: funding.blindEndpointsCount, blindEndpoints: funding.blindEndpoints,
+      creditsPerBlockRound: funding.creditsPerBlockRound,
+      funding: storageFunding, ...funding.registrationOptions, onStatus: setStatusMessage,
     });
 
     setStatusMessage('Setting up your profile...');
-    const identity = storageBlocksPerEndpoint
-      ? await autoCreateIdentity(liveAgent, targetEndpoints, { storageBlocksPerEndpoint })
+    const identityOpts = { ...(storageBlocksPerEndpoint ? { storageBlocksPerEndpoint } : {}), ...funding.registrationOptions };
+    const identity = Object.keys(identityOpts).length > 0
+      ? await autoCreateIdentity(liveAgent, targetEndpoints, identityOpts)
       : await autoCreateIdentity(liveAgent, targetEndpoints);
     const approvalDid = identity.did.uri;
     // Standalone/popup onboarding runs without <WalletBackgroundServices>, so
@@ -615,19 +623,13 @@ export default function DWebConnectPage() {
     && (connectRequest === undefined
       || connectRequest.supportedDidMethods.includes('did:dht'));
 
-  const onboardEndpointsInvalid = getDwnEndpointValidationError(onboardDwnEndpoints) !== null;
-  const normalizedOnboardEndpoints = useMemo(() => {
-    try {
-      return normalizeDwnEndpoints(onboardDwnEndpoints);
-    } catch {
-      return [];
-    }
-  }, [onboardDwnEndpoints]);
-
-  const { blindEndpoints, resolveBlindEndpoints } = useBlindTokenEndpoints(
-    normalizedOnboardEndpoints,
-    onboardingSupported && !onboardEndpointsInvalid,
-  );
+  const onboardGates = useDwnEndpointGates(onboardDwnEndpoints, { enabled: onboardingSupported });
+  const blindEndpoints = onboardGates.creditEndpoints;
+  const manualIncompatibleMint = !openerStarter ? onboardGates.incompatibleMintMessage : null;
+  const creditBlock = manualIncompatibleMint ?? onboardGates.priceUnavailableMessage;
+  const onboardGateAlert = onboardGates.blockingMessage ?? creditBlock;
+  const onboardSubmitDisabled =
+    onboardGates.hasBlockingIssues || Boolean(creditBlock) || onboardGates.unacceptedTerms;
 
   useEffect(() => {
     if (!onboardingSupported || !origin || blindEndpoints.length === 0) {
@@ -845,24 +847,38 @@ export default function DWebConnectPage() {
                         Development wallet: data stored on the free dev DWN is ephemeral and may be wiped.
                       </ConsentNotice>
                     )}
-                    <StarterStorageOnboardingSection
-                      blindEndpointCount={blindEndpoints.length}
-                      starterStorageMbPerNode={openerStarter?.storageMbPerNode}
-                      appLabel={displayAppName ?? requesterLabel}
-                      inviteCode={starterInviteCode}
-                      onInviteCodeChange={(code) => {
-                        setStarterInviteCode(code);
-                        setOnboardError(null);
-                      }}
-                      preview={starterInvitePreview}
-                      onPreviewChange={setStarterInvitePreview}
+                    {onboardGateAlert && (
+                      <p className="text-sm text-error" role="alert">
+                        {onboardGateAlert}
+                      </p>
+                    )}
+                    <TermsOfServiceBox
+                      termsEndpoints={onboardGates.termsEndpoints}
+                      acceptedHashes={onboardGates.acceptedTerms}
+                      disabled={onboardBusy}
+                      onToggle={(ep, hash, acc) => { setOnboardError(null); onboardGates.toggleTerms(ep, hash, acc); }}
                     />
+                    {!creditBlock && (
+                      <StarterStorageOnboardingSection
+                        blindEndpointCount={blindEndpoints.length}
+                        requiredCredits={onboardGates.requiredCredits}
+                        starterStorageMbPerNode={openerStarter?.storageMbPerNode}
+                        appLabel={displayAppName ?? requesterLabel}
+                        inviteCode={starterInviteCode}
+                        onInviteCodeChange={(code) => {
+                          setStarterInviteCode(code);
+                          setOnboardError(null);
+                        }}
+                        preview={starterInvitePreview}
+                        onPreviewChange={setStarterInvitePreview}
+                      />
+                    )}
                     <NetworkOptionsDisclosure
                       endpoints={onboardDwnEndpoints}
-                      onChange={(nextEndpoints) => {
-                        setOnboardDwnEndpoints(nextEndpoints);
-                        setOnboardError(null);
-                      }}
+                      gateEntries={onboardGates.entries}
+                      onRetryEndpoint={onboardGates.retryEndpoint}
+                      disabled={onboardBusy}
+                      onChange={(next) => { setOnboardDwnEndpoints(next); setOnboardError(null); }}
                     />
                   </div>
                 ) : identityOptions.length > 0 ? (
@@ -942,7 +958,7 @@ export default function DWebConnectPage() {
                   className="min-w-0 flex-[2]"
                   onClick={handleCreateWalletAndConnect}
                   loading={onboardBusy}
-                  disabled={onboardEndpointsInvalid}
+                  disabled={onboardSubmitDisabled}
                 >
                   <Fingerprint className="size-4" />
                   Create wallet & connect

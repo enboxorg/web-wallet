@@ -3,6 +3,7 @@ import type { SyncEvent } from '@enbox/agent';
 import { useEffect } from 'react';
 
 import { useAuthStore } from '@/stores/auth-store';
+import { useTermsRepairStore } from '@/stores/terms-repair-store';
 
 import {
   isRepairableRegistrationFailure,
@@ -15,10 +16,11 @@ export function useRegistrationRepair(): void {
 
   useEffect(() => {
     if (!agent) {
+      useTermsRepairStore.getState().reset();
       return;
     }
 
-    return agent.sync.on((event: SyncEvent): void => {
+    const unsubscribe = agent.sync.on((event: SyncEvent): void => {
       if (event.type !== 'repair:failed' || !isRepairableRegistrationFailure(event.error)) {
         return;
       }
@@ -29,5 +31,10 @@ export function useRegistrationRepair(): void {
         );
       });
     });
+
+    return () => {
+      unsubscribe();
+      useTermsRepairStore.getState().reset();
+    };
   }, [agent]);
 }

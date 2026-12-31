@@ -31,6 +31,7 @@ import { Button } from '@/components/ui/Button';
 import { Loader } from '@/components/ui/Loader';
 import { ErrorAlert } from '@/components/ui/ErrorAlert';
 import { NetworkOptionsDisclosure } from '@/components/ui/DwnEndpointEditor';
+import { TermsOfServiceBox } from '@/components/ui/TermsOfServiceBox';
 import { StarterStorageOnboardingSection } from '@/components/connect/StarterStorageInviteBox';
 import {
   PermissionDisplay,
@@ -85,7 +86,6 @@ import { runEnboxPromise } from '@/enbox/effect/runtime';
 import { publishWalletEvent } from '@/enbox/effect/wallet-events';
 import { cn, truncateDid } from '@/lib/utils';
 import {
-  getDwnEndpointValidationError,
   isDevWallet,
   normalizeDwnEndpoints,
 } from '@/lib/dwn-endpoints';
@@ -126,7 +126,7 @@ import {
   validateStarterInviteCode,
   type RemoteStarterAvailability,
 } from './starter-storage-handoff';
-import { useBlindTokenEndpoints } from './use-blind-token-endpoints';
+import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 
 type Phase = 'loading' | 'scanning' | 'request' | 'verify' | 'authorizing' | 'connected' | 'error';
 
@@ -322,19 +322,13 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     && (connectionRequest === undefined
       || connectionRequest.supportedDidMethods.includes('did:dht'));
 
-  const onboardEndpointsInvalid = getDwnEndpointValidationError(onboardDwnEndpoints) !== null;
-  const normalizedOnboardEndpoints = useMemo(() => {
-    try {
-      return normalizeDwnEndpoints(onboardDwnEndpoints);
-    } catch {
-      return [];
-    }
-  }, [onboardDwnEndpoints]);
-
-  const { blindEndpoints, resolveBlindEndpoints } = useBlindTokenEndpoints(
-    normalizedOnboardEndpoints,
-    onboardingSupported && !onboardEndpointsInvalid,
-  );
+  const onboardGates = useDwnEndpointGates(onboardDwnEndpoints, { enabled: onboardingSupported });
+  const blindEndpoints = onboardGates.creditEndpoints;
+  const manualIncompatibleMint = !remoteStarter ? onboardGates.incompatibleMintMessage : null;
+  const creditBlock = manualIncompatibleMint ?? onboardGates.priceUnavailableMessage;
+  const onboardGateAlert = onboardGates.blockingMessage ?? creditBlock;
+  const onboardSubmitDisabled =
+    onboardGates.hasBlockingIssues || Boolean(creditBlock) || onboardGates.unacceptedTerms;
 
   useEffect(() => {
     if (!onboardingSupported || !starterHandoffToken || blindEndpoints.length === 0) {
@@ -975,17 +969,32 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   // over the freshest request state, which arrives via the deep link
   // after first render.
 
-  type AppOnboardingFunding =
+  type AppOnboardingFundingBase = {
+    endpoints: string[];
+    blindEndpoints: string[];
+    creditsPerBlockRound: number;
+    registrationOptions?: { serverInfoByEndpoint?: Record<string, any>; acceptedTermsHashesByEndpoint?: Record<string, string> };
+  };
+
+  type AppOnboardingFunding = AppOnboardingFundingBase & (
     | { source: 'none'; blindEndpointsCount: 0 }
     | { source: 'remote'; token: string; blindEndpointsCount: number }
-    | { source: 'manual'; inviteCode: string; blindEndpointsCount: number };
+    | { source: 'manual'; inviteCode: string; blindEndpointsCount: number }
+  );
 
   async function ensureOnboardingFundingReady(): Promise<AppOnboardingFunding> {
     normalizeDwnEndpoints(onboardDwnEndpoints);
-    const resolvedBlindEndpoints = await resolveBlindEndpoints();
-    if (resolvedBlindEndpoints.length === 0) {
-      return { source: 'none', blindEndpointsCount: 0 };
-    }
+    const verified = await onboardGates.verifyForSubmit();
+    if (!verified.ok) throw new Error(verified.message);
+    const { snapshot, registrationOptions } = verified;
+    const base: AppOnboardingFundingBase = {
+      endpoints: snapshot.confirmedEndpoints,
+      blindEndpoints: snapshot.creditEndpoints,
+      creditsPerBlockRound: snapshot.requiredCredits,
+      registrationOptions,
+    };
+    const resolvedBlindEndpoints = snapshot.creditEndpoints;
+    if (resolvedBlindEndpoints.length === 0) return { ...base, source: 'none', blindEndpointsCount: 0 };
 
     let resolvedRemoteStarter = remoteStarter;
     if (!resolvedRemoteStarter && starterHandoffToken && remoteProbeCheckedToken !== starterHandoffToken) {
@@ -993,21 +1002,14 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       setRemoteStarter(resolvedRemoteStarter);
       setRemoteProbeCheckedToken(starterHandoffToken);
     }
-    if (resolvedRemoteStarter && starterHandoffToken) {
-      return { source: 'remote', token: starterHandoffToken, blindEndpointsCount: resolvedBlindEndpoints.length };
-    }
+    if (snapshot.priceUnavailableMessage) throw new Error(snapshot.priceUnavailableMessage);
+    if (resolvedRemoteStarter && starterHandoffToken) return { ...base, source: 'remote', token: starterHandoffToken, blindEndpointsCount: resolvedBlindEndpoints.length };
+    if (snapshot.incompatibleMintMessage) throw new Error(snapshot.incompatibleMintMessage);
     try {
-      const validated = await validateStarterInviteCode({
-        inviteCode: starterInviteCode,
-        blindEndpointsCount: resolvedBlindEndpoints.length,
-        cachedPreview: starterInvitePreview,
-      });
+      const validated = await validateStarterInviteCode({ inviteCode: starterInviteCode, blindEndpointsCount: snapshot.requiredCredits, cachedPreview: starterInvitePreview });
       setStarterInvitePreview(validated.preview);
-      return { source: 'manual', inviteCode: validated.inviteCode, blindEndpointsCount: resolvedBlindEndpoints.length };
-    } catch (err) {
-      setStarterInvitePreview(null);
-      throw err;
-    }
+      return { ...base, source: 'manual', inviteCode: validated.inviteCode, blindEndpointsCount: resolvedBlindEndpoints.length };
+    } catch (err) { setStarterInvitePreview(null); throw err; }
   }
 
   async function completeOnboardingAndConnect(
@@ -1015,7 +1017,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     viaPasskey: boolean,
     funding: AppOnboardingFunding,
   ) {
-    const targetEndpoints = normalizeDwnEndpoints(onboardDwnEndpoints);
+    const targetEndpoints = normalizeDwnEndpoints(funding.endpoints);
     setPhase('authorizing');
     setStatusMessage('Creating your wallet...');
 
@@ -1044,20 +1046,19 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     }
 
     const storageBlocksPerEndpoint = await applyOnboardingStorageFunding({
-      agent: liveAgent,
-      dwnEndpoints: targetEndpoints,
-      blindEndpointsCount: funding.blindEndpointsCount,
+      agent: liveAgent, dwnEndpoints: targetEndpoints,
+      blindEndpointsCount: funding.blindEndpointsCount, blindEndpoints: funding.blindEndpoints,
+      creditsPerBlockRound: funding.creditsPerBlockRound,
       funding: remoteClaim
         ? { source: 'tokens', claim: remoteClaim }
-        : funding.source === 'manual'
-          ? { source: 'invite', inviteCode: funding.inviteCode }
-          : { source: 'none' },
-      onStatus: setStatusMessage,
+        : funding.source === 'manual' ? { source: 'invite', inviteCode: funding.inviteCode } : { source: 'none' },
+      ...funding.registrationOptions, onStatus: setStatusMessage,
     });
 
     setStatusMessage('Setting up your profile...');
-    const identity = storageBlocksPerEndpoint
-      ? await autoCreateIdentity(liveAgent, targetEndpoints, { storageBlocksPerEndpoint })
+    const identityOpts = { ...(storageBlocksPerEndpoint ? { storageBlocksPerEndpoint } : {}), ...funding.registrationOptions };
+    const identity = Object.keys(identityOpts).length > 0
+      ? await autoCreateIdentity(liveAgent, targetEndpoints, identityOpts)
       : await autoCreateIdentity(liveAgent, targetEndpoints);
     const approvalDid = identity.did.uri;
     // Standalone onboarding runs without <WalletBackgroundServices>, so update
@@ -1525,24 +1526,38 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                         Development wallet: data stored on the free dev DWN is ephemeral and may be wiped.
                       </ConsentNotice>
                     )}
-                    <StarterStorageOnboardingSection
-                      blindEndpointCount={blindEndpoints.length}
-                      starterStorageMbPerNode={remoteStarter?.storageMbPerNode}
-                      appLabel={displayAppName ?? 'app'}
-                      inviteCode={starterInviteCode}
-                      onInviteCodeChange={(code) => {
-                        setStarterInviteCode(code);
-                        setOnboardError(null);
-                      }}
-                      preview={starterInvitePreview}
-                      onPreviewChange={setStarterInvitePreview}
+                    {onboardGateAlert && (
+                      <p className="text-sm text-error" role="alert">
+                        {onboardGateAlert}
+                      </p>
+                    )}
+                    <TermsOfServiceBox
+                      termsEndpoints={onboardGates.termsEndpoints}
+                      acceptedHashes={onboardGates.acceptedTerms}
+                      disabled={onboardBusy}
+                      onToggle={(ep, hash, acc) => { setOnboardError(null); onboardGates.toggleTerms(ep, hash, acc); }}
                     />
+                    {!creditBlock && (
+                      <StarterStorageOnboardingSection
+                        blindEndpointCount={blindEndpoints.length}
+                        requiredCredits={onboardGates.requiredCredits}
+                        starterStorageMbPerNode={remoteStarter?.storageMbPerNode}
+                        appLabel={displayAppName ?? 'app'}
+                        inviteCode={starterInviteCode}
+                        onInviteCodeChange={(code) => {
+                          setStarterInviteCode(code);
+                          setOnboardError(null);
+                        }}
+                        preview={starterInvitePreview}
+                        onPreviewChange={setStarterInvitePreview}
+                      />
+                    )}
                     <NetworkOptionsDisclosure
                       endpoints={onboardDwnEndpoints}
-                      onChange={(nextEndpoints) => {
-                        setOnboardDwnEndpoints(nextEndpoints);
-                        setOnboardError(null);
-                      }}
+                      gateEntries={onboardGates.entries}
+                      onRetryEndpoint={onboardGates.retryEndpoint}
+                      disabled={onboardBusy}
+                      onChange={(next) => { setOnboardDwnEndpoints(next); setOnboardError(null); }}
                     />
                   </div>
                 ) : identityOptions.length > 0 ? (
@@ -1622,7 +1637,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                   className="min-w-0 flex-[2]"
                   onClick={handleCreateWalletAndConnect}
                   loading={onboardBusy}
-                  disabled={onboardEndpointsInvalid}
+                  disabled={onboardSubmitDisabled}
                 >
                   <Fingerprint className="size-4" />
                   Create wallet & connect

@@ -1,16 +1,15 @@
 import { useState, useCallback } from 'react';
 import { KeyRound, ShieldCheck } from 'lucide-react';
 import { DwnEndpointEditor } from '@/components/ui/DwnEndpointEditor';
+import { TermsOfServiceBox } from '@/components/ui/TermsOfServiceBox';
 import { PinInput } from '@/components/ui/PinInput';
 import { SeedPhraseInput } from '@/components/ui/SeedPhraseInput';
 import { Button } from '@/components/ui/Button';
 import { Loader } from '@/components/ui/Loader';
 import { StepIndicator } from '@/components/ui/StepIndicator';
 import { PIN_LENGTH } from '@/lib/constants';
-import {
-  getConfiguredDwnEndpoints,
-  getDwnEndpointValidationError,
-} from '@/lib/dwn-endpoints';
+import { getConfiguredDwnEndpoints } from '@/lib/dwn-endpoints';
+import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 import {
   canCreatePasskeyVault,
   isPasskeyVaultUnsupportedError,
@@ -51,10 +50,18 @@ export function RestoreWalletPage({
   const [phrase, setPhrase] = useState('');
   const [dwnEndpoints, setDwnEndpoints] = useState<string[]>(getConfiguredDwnEndpoints);
   const [isEndpointOverrideEnabled, setIsEndpointOverrideEnabled] = useState(false);
+  const [verifyingEndpoints, setVerifyingEndpoints] = useState(false);
+  const [confirmedOverride, setConfirmedOverride] = useState<
+    Pick<WalletRestoreOptions, 'dwnEndpoints' | 'serverInfoByEndpoint' | 'acceptedTermsHashesByEndpoint'> | undefined
+  >(undefined);
   const [pin, setPin] = useState('');
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [localLoading, setLocalLoading] = useState(false);
+
+  const gates = useDwnEndpointGates(dwnEndpoints, {
+    enabled: step === 'endpoints' && isEndpointOverrideEnabled,
+  });
 
   const handlePhraseSubmit = useCallback((value: string) => {
     setPhrase(value);
@@ -64,9 +71,24 @@ export function RestoreWalletPage({
       : passkeyAvailable ? 'security-method' : 'create-pin');
   }, [allowEndpointSelection, passkeyAvailable]);
 
-  const handleEndpointsContinue = useCallback(() => {
-    setStep(passkeyAvailable ? 'security-method' : 'create-pin');
-  }, [passkeyAvailable]);
+  const handleEndpointsContinue = useCallback(async () => {
+    if (!isEndpointOverrideEnabled) {
+      setConfirmedOverride(undefined);
+      setLocalError(null);
+      setStep(passkeyAvailable ? 'security-method' : 'create-pin');
+      return;
+    }
+    setVerifyingEndpoints(true);
+    setLocalError(null);
+    try {
+      const verified = await gates.verifyForSubmit();
+      if (!verified.ok) { setLocalError(verified.message); return; }
+      setConfirmedOverride({ dwnEndpoints: verified.snapshot.confirmedEndpoints, ...verified.registrationOptions });
+      setStep(passkeyAvailable ? 'security-method' : 'create-pin');
+    } finally {
+      setVerifyingEndpoints(false);
+    }
+  }, [gates, isEndpointOverrideEnabled, passkeyAvailable]);
 
   const handlePinCreated = useCallback((value: string) => {
     setAuthMethod('pin');
@@ -86,14 +108,14 @@ export function RestoreWalletPage({
         await onRestore(
           phrase,
           pin,
-          isEndpointOverrideEnabled ? { dwnEndpoints } : undefined,
+          isEndpointOverrideEnabled ? (confirmedOverride ?? { dwnEndpoints }) : undefined,
         );
         markPinAuthMethod();
       } catch (err) {
         setLocalError(err instanceof Error ? err.message : 'Failed to restore wallet');
       }
     },
-    [dwnEndpoints, isEndpointOverrideEnabled, pin, phrase, onRestore],
+    [confirmedOverride, dwnEndpoints, isEndpointOverrideEnabled, pin, phrase, onRestore],
   );
 
   const handleUsePasskey = useCallback(async () => {
@@ -108,7 +130,7 @@ export function RestoreWalletPage({
           phrase,
           password,
           {
-            ...(isEndpointOverrideEnabled ? { dwnEndpoints } : {}),
+            ...(isEndpointOverrideEnabled ? (confirmedOverride ?? { dwnEndpoints }) : {}),
             onVaultPasswordCommitted,
           },
         ),
@@ -125,7 +147,7 @@ export function RestoreWalletPage({
     } finally {
       setLocalLoading(false);
     }
-  }, [dwnEndpoints, isEndpointOverrideEnabled, onRestore, phrase]);
+  }, [confirmedOverride, dwnEndpoints, isEndpointOverrideEnabled, onRestore, phrase]);
 
   const handleUsePin = useCallback(() => {
     setAuthMethod('pin');
@@ -207,12 +229,30 @@ export function RestoreWalletPage({
                 <p className="text-sm text-text-secondary">
                   These endpoints will deliberately replace the endpoints discovered during recovery.
                 </p>
-                <DwnEndpointEditor endpoints={dwnEndpoints} onChange={setDwnEndpoints} />
+                <DwnEndpointEditor
+                  endpoints={dwnEndpoints}
+                  gateEntries={gates.entries}
+                  onRetryEndpoint={gates.retryEndpoint}
+                  disabled={verifyingEndpoints}
+                  onChange={(next) => { setDwnEndpoints(next); setConfirmedOverride(undefined); setLocalError(null); }}
+                />
+                {gates.blockingMessage && <p className="text-sm text-error" role="alert">{gates.blockingMessage}</p>}
+                <TermsOfServiceBox
+                  termsEndpoints={gates.termsEndpoints}
+                  acceptedHashes={gates.acceptedTerms}
+                  disabled={verifyingEndpoints}
+                  onToggle={(ep, hash, acc) => { setLocalError(null); gates.toggleTerms(ep, hash, acc); }}
+                />
                 <Button
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={() => setIsEndpointOverrideEnabled(false)}
+                  disabled={verifyingEndpoints}
+                  onClick={() => {
+                    setIsEndpointOverrideEnabled(false);
+                    setConfirmedOverride(undefined);
+                    setLocalError(null);
+                  }}
                   className="self-start"
                 >
                   Use endpoints from DID document
@@ -228,14 +268,20 @@ export function RestoreWalletPage({
               </Button>
             )}
 
+            {localError && (
+              <p className="text-sm text-error" role="alert">
+                {localError}
+              </p>
+            )}
+
             <div className="flex gap-3">
-              <Button variant="ghost" onClick={handleBack}>
+              <Button variant="ghost" onClick={handleBack} disabled={verifyingEndpoints}>
                 Back
               </Button>
               <Button
-                onClick={handleEndpointsContinue}
-                disabled={isEndpointOverrideEnabled
-                  && getDwnEndpointValidationError(dwnEndpoints) !== null}
+                onClick={() => void handleEndpointsContinue()}
+                loading={verifyingEndpoints}
+                disabled={isEndpointOverrideEnabled && (gates.hasBlockingIssues || gates.unacceptedTerms)}
               >
                 Continue
               </Button>

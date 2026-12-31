@@ -13,6 +13,7 @@
  */
 
 import type { Enbox } from '@enbox/browser';
+import type { ServerInfo } from '@enbox/dwn-clients';
 
 import { Effect } from 'effect';
 import {
@@ -23,7 +24,20 @@ import {
 import type { EnboxAgent } from '../types';
 import { installModulesEffect } from '../modules';
 import { ensureIdentitySyncOptionsEffect } from '../identity-sync';
-import { ensureRegistrationEffect } from '../registration';
+import { ensureRegistrationEffect, type RegistrationExecutionOptions } from '../registration';
+import { getVaultSummary } from '../blind-token-vault';
+import { fetchEndpointBlindTokenInfo, type MintConfigDocument, type ServerBlindTokenDescriptor } from '@/lib/blind-tokens';
+import {
+  BLIND_TOKEN_WITH_TOS_UNSUPPORTED_REASON,
+  createTimeoutSignal,
+  DEFAULT_GATE_TIMEOUT_MS,
+  type EndpointTariffCost,
+  evaluateCreditNeeds,
+  parseDwnRegistrationCapabilities,
+  resolveEndpointTariff,
+  selectPreferredRegistrationMethod,
+  validateBlindTokenDescriptor,
+} from '@/lib/dwn-gate';
 import { normalizeDwnEndpoints, WALLET_URL } from '@/lib/dwn-endpoints';
 import { withPromiseTimeout } from '@/lib/promise-timeout';
 import {
@@ -212,6 +226,97 @@ export interface CreateIdentityParams {
   hero?: Blob;
   dwnEndpoints: string[];
   storageBlocksPerEndpoint?: number;
+  serverInfoByEndpoint?: Record<string, ServerInfo>;
+  acceptedTermsHashesByEndpoint?: Record<string, string>;
+}
+
+/** Validate gates (supported method, ToS hash, valid blindToken, credits) before identity.create. */
+function preflightIdentityCreationGatesEffect(
+  dwnEndpoints: readonly string[],
+  params: Pick<CreateIdentityParams, 'serverInfoByEndpoint' | 'acceptedTermsHashesByEndpoint'>,
+) {
+  return Effect.gen(function* () {
+    const agent = yield* CurrentAgent;
+    const canFetch = typeof agent.rpc?.getServerInfo === 'function';
+    if (!params.serverInfoByEndpoint && !canFetch) return params.serverInfoByEndpoint;
+
+    const resolved: Record<string, ServerInfo> = { ...(params.serverInfoByEndpoint ?? {}) };
+    const blindEndpoints: string[] = [];
+    const blindDescriptors: Record<string, ServerBlindTokenDescriptor> = {};
+
+    for (const ep of dwnEndpoints) {
+      let info = resolved[ep];
+      if (!info && canFetch) {
+        info = yield* Effect.tryPromise({
+          try: () => withPromiseTimeout(() => agent.rpc.getServerInfo(ep), DEFAULT_GATE_TIMEOUT_MS, () => new Error(`Timed out fetching /info from ${ep}.`)),
+          catch: sdkError('identity.preflightServerInfo'),
+        });
+        resolved[ep] = info;
+      }
+      if (!info) continue;
+
+      const caps = yield* Effect.try({ try: () => parseDwnRegistrationCapabilities(info), catch: sdkError('identity.preflightCapabilities') });
+      if (!caps.isSupported) return yield* Effect.fail(new Error(caps.unsupportedReason ?? `Endpoint ${ep} is unsupported.`));
+      const method = selectPreferredRegistrationMethod(caps);
+      if (method === 'blind-token' && caps.requiresTermsOfService) return yield* Effect.fail(new Error(BLIND_TOKEN_WITH_TOS_UNSUPPORTED_REASON));
+      if (caps.requiresTermsOfService && !params.acceptedTermsHashesByEndpoint?.[ep]) {
+        return yield* Effect.fail(new Error(`Terms of service acceptance is required before registering with ${ep}.`));
+      }
+      if (method === 'blind-token') {
+        let rawBlind: unknown = caps.blindToken;
+        if (rawBlind === undefined) {
+          const direct = yield* Effect.tryPromise({
+            try: async () => {
+              const timeout = createTimeoutSignal(DEFAULT_GATE_TIMEOUT_MS);
+              try {
+                return await fetchEndpointBlindTokenInfo(ep, {
+                  forceRefresh: true,
+                  fetchFn: (i, init) => fetch(i, { ...init, signal: init?.signal ?? timeout.signal }),
+                });
+              } finally {
+                timeout.cleanup();
+              }
+            },
+            catch: sdkError('identity.preflightBlindTokenInfo'),
+          });
+          rawBlind = direct.blindToken;
+        }
+        const validated = validateBlindTokenDescriptor(rawBlind, ep);
+        if (!validated.ok) return yield* Effect.fail(new Error(validated.reason));
+        resolved[ep] = { ...info, blindToken: validated.descriptor } as ServerInfo;
+        blindEndpoints.push(ep);
+        blindDescriptors[ep] = validated.descriptor;
+      }
+    }
+
+    if (blindEndpoints.length > 0) {
+      const summary = yield* Effect.tryPromise({ try: () => getVaultSummary(agent), catch: sdkError('identity.preflightVault') });
+      const mintConfigs = new Map<string, { config: MintConfigDocument | null; error?: string }>();
+      const blindTariffs: Record<string, EndpointTariffCost> = {};
+      const unavailableTariffEndpoints: string[] = [];
+      for (const ep of blindEndpoints) {
+        const res = yield* Effect.tryPromise({
+          try: () => resolveEndpointTariff(blindDescriptors[ep]!, { preferredMintUrl: summary?.mintUrl, mintConfigs }),
+          catch: sdkError('identity.preflightTariff'),
+        });
+        if (res.status === 'unsupported') return yield* Effect.fail(new Error(res.reason));
+        if (res.status === 'ok') blindTariffs[ep] = res.tariff;
+        else unavailableTariffEndpoints.push(ep);
+      }
+      const needs = evaluateCreditNeeds(blindEndpoints, blindDescriptors, summary, {
+        tariffs: blindTariffs,
+        unavailableTariffEndpoints,
+      });
+      if (needs.incompatibleMintMessage) return yield* Effect.fail(new Error(needs.incompatibleMintMessage));
+      if (needs.priceUnavailableMessage) return yield* Effect.fail(new Error(needs.priceUnavailableMessage));
+      if (needs.shortfall > 0) {
+        return yield* Effect.fail(new Error(
+          `Insufficient credits: need ${needs.totalNeeded}, have ${needs.coveredCredits} to register with ${blindEndpoints.join(', ')}. Claim a storage invite or add credits first.`,
+        ));
+      }
+    }
+    return Object.keys(resolved).length > 0 ? resolved : undefined;
+  });
 }
 
 /** A published identity whose recoverable local/remote setup still needs retrying. */
@@ -246,7 +351,8 @@ export function createIdentityEffect(params: CreateIdentityParams) {
       try   : () => normalizeDwnEndpoints(params.dwnEndpoints),
       catch : sdkError('identity.validateDwnEndpoints'),
     });
-  // 1. Create the DID + identity
+    const resolvedServerInfo = yield* preflightIdentityCreationGatesEffect(dwnEndpoints, params);
+    // 1. Create the DID + identity
     const identity = yield* Effect.tryPromise({
       try: () =>
         agent.identity.create({
@@ -293,12 +399,15 @@ export function createIdentityEffect(params: CreateIdentityParams) {
       //    Must happen before sync registration — with live sync active,
       //    sync option setup hot-adds a subscription that requires the DID
       //    to be a recognised tenant on the remote DWN.
-      yield* params.storageBlocksPerEndpoint
-        ? ensureRegistrationEffect(
-            dwnEndpoints,
-            [did],
-            { storageBlocksPerEndpoint: params.storageBlocksPerEndpoint },
-          )
+      const regOptions: RegistrationExecutionOptions = {
+        ...(params.storageBlocksPerEndpoint ? { storageBlocksPerEndpoint: params.storageBlocksPerEndpoint } : {}),
+        ...(resolvedServerInfo ? { serverInfoByEndpoint: resolvedServerInfo } : {}),
+        ...(params.acceptedTermsHashesByEndpoint
+          ? { acceptedTermsHashesByEndpoint: params.acceptedTermsHashesByEndpoint }
+          : {}),
+      };
+      yield* Object.keys(regOptions).length > 0
+        ? ensureRegistrationEffect(dwnEndpoints, [did], regOptions)
         : ensureRegistrationEffect(dwnEndpoints, [did]);
 
       // 3. Install modules locally before writing records. Remote propagation
@@ -604,6 +713,8 @@ export function importIdentityEffect(
 export interface UpdateDwnEndpointsParams {
   did: string;
   endpoints: string[];
+  serverInfoByEndpoint?: Record<string, ServerInfo>;
+  acceptedTermsHashesByEndpoint?: Record<string, string>;
 }
 
 export async function updateDwnEndpoints(
@@ -624,11 +735,21 @@ export function updateDwnEndpointsEffect(params: UpdateDwnEndpointsParams) {
       try   : () => normalizeDwnEndpoints(params.endpoints),
       catch : sdkError('identity.validateDwnEndpoints'),
     });
+    const regOptions: RegistrationExecutionOptions = {
+      ...(params.serverInfoByEndpoint ? { serverInfoByEndpoint: params.serverInfoByEndpoint } : {}),
+      ...(params.acceptedTermsHashesByEndpoint
+        ? { acceptedTermsHashesByEndpoint: params.acceptedTermsHashesByEndpoint }
+        : {}),
+    };
     // Registration is idempotent and must complete before the DID document is
     // published. Do not subtract endpoints using an ordinary resolver-cache
     // read: a stale cached document could make a newly authoritative endpoint
     // look existing and leave the identity unregistered after publication.
-    yield* ensureRegistrationEffect(endpoints, [params.did]);
+    if (Object.keys(regOptions).length > 0) {
+      yield* ensureRegistrationEffect(endpoints, [params.did], regOptions);
+    } else {
+      yield* ensureRegistrationEffect(endpoints, [params.did]);
+    }
     yield* Effect.tryPromise({
       try: () =>
         agent.identity.setDwnEndpoints({

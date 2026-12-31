@@ -1199,7 +1199,12 @@ describe('AppConnectPage', () => {
   });
 
   describe('deep-link arrival with no wallet (relay-path onboarding)', () => {
+    let defaultFetchSpy: ReturnType<typeof vi.spyOn>;
+
     beforeEach(() => {
+      defaultFetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+        new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 }),
+      );
       mocks.createPasskeyVault.mockImplementation(
         async (activate) => activate('wrapped-vault-password'),
       );
@@ -1218,6 +1223,10 @@ describe('AppConnectPage', () => {
         return 'recovery phrase words';
       });
       mocks.autoCreateIdentity.mockResolvedValue({ did: { uri: 'did:dht:fresh' } });
+    });
+
+    afterEach(() => {
+      defaultFetchSpy.mockRestore();
     });
 
     it('offers create-wallet-and-connect and requires SAS verification before approving with the new profile', async () => {
@@ -1260,7 +1269,11 @@ describe('AppConnectPage', () => {
         { did: { uri: 'did:dht:fresh' } },
       ]);
       expect(mocks.connectVault).toHaveBeenCalledWith('wrapped-vault-password', ['https://dwn.example']);
-      expect(mocks.autoCreateIdentity).toHaveBeenCalledWith(mocks.agent, ['https://dwn.example']);
+      expect(mocks.autoCreateIdentity).toHaveBeenCalledWith(
+        mocks.agent,
+        ['https://dwn.example'],
+        expect.objectContaining({ serverInfoByEndpoint: { 'https://dwn.example': { registrationRequirements: [] } } }),
+      );
       expect(mocks.createPasskeyVault).toHaveBeenCalledWith(expect.any(Function));
       expect(mocks.createPasskeyVault.mock.invocationCallOrder[0])
         .toBeLessThan(mocks.approveConnectRequest.mock.invocationCallOrder[0]);
@@ -1303,7 +1316,7 @@ describe('AppConnectPage', () => {
         expect(create).toBeDisabled();
 
         fireEvent.change(input, { target: { value: 'https://dev.dwn.enbox.id/' } });
-        expect(create).toBeEnabled();
+        await waitFor(() => expect(create).toBeEnabled());
         fireEvent.click(create);
 
         expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
@@ -1315,10 +1328,12 @@ describe('AppConnectPage', () => {
           agentWithRegistration,
           ['https://dev.dwn.enbox.id'],
           ['did:dht:agent'],
+          expect.objectContaining({ serverInfoByEndpoint: { 'https://dev.dwn.enbox.id': { registrationRequirements: [] } } }),
         );
         expect(mocks.autoCreateIdentity).toHaveBeenCalledWith(
           agentWithRegistration,
           ['https://dev.dwn.enbox.id'],
+          expect.objectContaining({ serverInfoByEndpoint: { 'https://dev.dwn.enbox.id': { registrationRequirements: [] } } }),
         );
       } finally {
         vi.unstubAllEnvs();
@@ -1355,13 +1370,30 @@ describe('AppConnectPage', () => {
     });
 
     it('auto-claims remote starter storage credits from ?st= handoff on QR onboarding without manual invite entry', async () => {
+      defaultFetchSpy.mockRestore();
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
         const url = String(input);
         if (url === 'https://dwn.example/info') {
           return new Response(
-            JSON.stringify({ registrationRequirements: ['blind-token-v1'] }),
+            JSON.stringify({
+              registrationRequirements: ['blind-token-v1'],
+              blindToken: {
+                audience: 'dwn-example',
+                issuerUrls: ['https://mint.enbox.id'],
+                units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+              },
+            }),
             { status: 200 },
           );
+        }
+        if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
+          return new Response(JSON.stringify({
+            version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+            mintDenominations: [{ unit: 'c1', credits: 1 }],
+            tariffs: [{ aud: 'dwn-example', unit: 'storage-50mb-1yr', credits: 1 }],
+            currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+            keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-example:storage-50mb-1yr:2026-Q4', aud: 'dwn-example', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
+          }), { status: 200 });
         }
         if (url === 'https://api.briand.app/api/onboarding/storage-handoff/handoffToken123456' && (!init?.method || init.method === 'GET')) {
           return new Response(
@@ -1409,9 +1441,9 @@ describe('AppConnectPage', () => {
             mintUrl: 'https://mint.enbox.id',
           });
         });
-        expect(mocks.autoCreateIdentity).toHaveBeenCalledWith(mocks.agent, ['https://dwn.example'], {
+        expect(mocks.autoCreateIdentity).toHaveBeenCalledWith(mocks.agent, ['https://dwn.example'], expect.objectContaining({
           storageBlocksPerEndpoint: 2,
-        });
+        }));
         expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
         await confirmMatchingSymbols();
         expect(await screen.findByText('Connected!')).toBeInTheDocument();
@@ -1673,38 +1705,45 @@ describe('AppConnectPage', () => {
     });
 
     it('supports inline onboarding for a same-device redirect request without SAS', async () => {
-      mocks.createPasskeyVault.mockImplementation(
-        async (activate) => activate('wrapped-vault-password'),
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+        new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 }),
       );
-      mocks.authState.firstTime = true;
-      useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
-      mocks.connectVault.mockImplementation(async () => {
-        useAuthStore.setState({ agent: mocks.agent as never, firstTime: false });
-        return 'recovery phrase words';
-      });
-      mocks.autoCreateIdentity.mockResolvedValue({ did: { uri: 'did:dht:fresh-redirect' } });
-      mocks.fetchConnectRequest.mockResolvedValue(redirectRequest);
-      mocks.approveRedirectConnectRequest.mockResolvedValue({
-        request: redirectRequest,
-        returnUrl: 'https://notes.example/connect-callback#enbox_state=state-1&enbox_key=secret-key',
-      });
-      setPageUrl(DEEP_LINK_FRAGMENT);
+      try {
+        mocks.createPasskeyVault.mockImplementation(
+          async (activate) => activate('wrapped-vault-password'),
+        );
+        mocks.authState.firstTime = true;
+        useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+        mocks.connectVault.mockImplementation(async () => {
+          useAuthStore.setState({ agent: mocks.agent as never, firstTime: false });
+          return 'recovery phrase words';
+        });
+        mocks.autoCreateIdentity.mockResolvedValue({ did: { uri: 'did:dht:fresh-redirect' } });
+        mocks.fetchConnectRequest.mockResolvedValue(redirectRequest);
+        mocks.approveRedirectConnectRequest.mockResolvedValue({
+          request: redirectRequest,
+          returnUrl: 'https://notes.example/connect-callback#enbox_state=state-1&enbox_key=secret-key',
+        });
+        setPageUrl(DEEP_LINK_FRAGMENT);
 
-      renderWithProviders(<AppConnectPage standalone />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
+        renderWithProviders(<AppConnectPage standalone />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
 
-      fireEvent.click(await screen.findByRole('button', { name: /create wallet & connect/i }));
+        fireEvent.click(await screen.findByRole('button', { name: /create wallet & connect/i }));
 
-      await waitFor(() => expect(mocks.approveRedirectConnectRequest).toHaveBeenCalledWith(
-        'did:dht:fresh-redirect',
-        redirectRequest,
-        DEFAULT_APPROVAL_SECONDS,
-        mocks.agent,
-        [],
-        expect.objectContaining({ onProgress: expect.any(Function) }),
-      ));
-      expect(mocks.navigateToRedirectReturn).toHaveBeenCalledWith(
-        'https://notes.example/connect-callback#enbox_state=state-1&enbox_key=secret-key',
-      );
+        await waitFor(() => expect(mocks.approveRedirectConnectRequest).toHaveBeenCalledWith(
+          'did:dht:fresh-redirect',
+          redirectRequest,
+          DEFAULT_APPROVAL_SECONDS,
+          mocks.agent,
+          [],
+          expect.objectContaining({ onProgress: expect.any(Function) }),
+        ));
+        expect(mocks.navigateToRedirectReturn).toHaveBeenCalledWith(
+          'https://notes.example/connect-callback#enbox_state=state-1&enbox_key=secret-key',
+        );
+      } finally {
+        fetchSpy.mockRestore();
+      }
     });
 
     it('reuses boot-primed origin verification once under StrictMode and preserves verified badge across onboarding retry', async () => {

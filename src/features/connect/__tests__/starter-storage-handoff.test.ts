@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 
 import {
+  applyOnboardingStorageFunding,
   claimOpenerStarterCredits,
   claimRemoteStarterCredits,
   computeInitialStorageBlocks,
@@ -15,6 +16,18 @@ import { ensureRegistrationForDids } from '@/enbox/registration';
 
 vi.mock('@/enbox/registration', () => ({
   ensureRegistrationForDids: vi.fn(async () => {}),
+}));
+
+vi.mock('@/enbox/blind-token-vault', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/enbox/blind-token-vault')>(),
+  claimAndStoreInvite: vi.fn(async () => ({
+    addedCredits: 2,
+    tokens: [],
+    summary: {
+      mintUrl: 'https://mint.enbox.id', totalCredits: 2, mintTokenCount: 2,
+      expiredMintTokenCount: 0, denominations: [], serviceTokenCounts: {}, totalServiceTokenCount: 0,
+    },
+  })),
 }));
 
 describe('starter-storage-handoff', () => {
@@ -48,7 +61,7 @@ describe('starter-storage-handoff', () => {
             blindToken: {
               audience: 'dwn-cf-east',
               issuerUrls: ['https://mint.enbox.id'],
-              units: [{ name: 'storage-50mb-1yr', credits: 1 }],
+              units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31536000 }],
             },
           }),
           { status: 200 },
@@ -242,6 +255,45 @@ describe('starter-storage-handoff', () => {
     expect(legacyResult).toBeUndefined();
   });
 
+  it('registers agentDid on free endpoints during mixed paid+free 1-block onboarding (including stripped serverInfo)', async () => {
+    vi.mocked(ensureRegistrationForDids).mockClear();
+    const refreshIdentityRouting = vi.fn(async () => {});
+    const agent = {
+      agentDid: { uri: 'did:dht:agent789' },
+      rpc: { getServerInfo: vi.fn() },
+      sync: { refreshIdentityRouting },
+    } as any;
+
+    const remaining = await registerAgentDidForOnboarding({
+      agent,
+      dwnEndpoints: ['https://cf-east.dwn.enbox.id', 'https://dev.dwn.enbox.id'],
+      blindEndpointsCount: 1,
+      blindEndpoints: ['https://cf-east.dwn.enbox.id'],
+      totalBlocksPerEndpoint: 1,
+    });
+    expect(ensureRegistrationForDids).toHaveBeenCalledWith(agent, ['https://dev.dwn.enbox.id'], ['did:dht:agent789']);
+    expect(remaining).toBe(1);
+
+    vi.mocked(ensureRegistrationForDids).mockClear();
+    await registerAgentDidForOnboarding({
+      agent,
+      dwnEndpoints: ['https://cf-east.dwn.enbox.id', 'https://dev.dwn.enbox.id'],
+      blindEndpointsCount: 1,
+      totalBlocksPerEndpoint: 1,
+      serverInfoByEndpoint: {
+        'https://cf-east.dwn.enbox.id': { registrationRequirements: ['blind-token-v1'] } as any,
+        'https://dev.dwn.enbox.id': { registrationRequirements: ['proof-of-work-sha256-v0'] } as any,
+      },
+    });
+    expect(ensureRegistrationForDids).toHaveBeenCalledTimes(1);
+    expect(ensureRegistrationForDids).toHaveBeenCalledWith(
+      agent,
+      ['https://dev.dwn.enbox.id'],
+      ['did:dht:agent789'],
+      expect.objectContaining({ serverInfoByEndpoint: expect.anything() }),
+    );
+  });
+
   it('parses, probes, and claims remote starter storage credit handoff tokens safely', async () => {
     expect(parseStarterHandoffToken('abcdefghijklmnop')).toEqual({
       handoffId: 'abcdefghijklmnop',
@@ -387,5 +439,28 @@ describe('starter-storage-handoff', () => {
     });
     expect(validated).toEqual({ inviteCode: 'ENBOX-GOOD', preview: cached });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses tariff-aware creditsPerBlockRound when splitting agent vs primary identity blocks', async () => {
+    vi.mocked(ensureRegistrationForDids).mockClear();
+    const agent = {
+      agentDid: { uri: 'did:dht:agent-tariff' },
+      rpc: { getServerInfo: vi.fn() },
+      sync: { refreshIdentityRouting: vi.fn(async () => {}) },
+    } as never;
+
+    // 2 credits claimed for a single 2-credit-tariff paid endpoint -> 1 block total -> reserves paid credit for primary identity!
+    const remainingBlocks = await applyOnboardingStorageFunding({
+      agent,
+      dwnEndpoints: ['https://expensive.example', 'https://free.example'],
+      blindEndpointsCount: 1,
+      blindEndpoints: ['https://expensive.example'],
+      creditsPerBlockRound: 2,
+      funding: { source: 'invite', inviteCode: 'ENBOX-2CR' },
+    });
+
+    expect(remainingBlocks).toBe(1);
+    expect(ensureRegistrationForDids).toHaveBeenCalledTimes(1);
+    expect(ensureRegistrationForDids).toHaveBeenCalledWith(agent, ['https://free.example'], ['did:dht:agent-tariff']);
   });
 });

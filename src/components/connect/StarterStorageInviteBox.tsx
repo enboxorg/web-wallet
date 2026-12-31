@@ -122,6 +122,7 @@ export function StarterStorageInviteBox({
 
 export interface StarterStorageOnboardingSectionProps {
   blindEndpointCount: number;
+  requiredCredits?: number;
   starterStorageMbPerNode?: number;
   appLabel: string;
   inviteCode: string;
@@ -136,6 +137,7 @@ export interface StarterStorageOnboardingSectionProps {
  */
 export function StarterStorageOnboardingSection({
   blindEndpointCount,
+  requiredCredits,
   starterStorageMbPerNode,
   appLabel,
   inviteCode,
@@ -166,7 +168,7 @@ export function StarterStorageOnboardingSection({
   return (
     <StarterStorageInviteBox
       compact
-      blindEndpointCount={blindEndpointCount}
+      blindEndpointCount={requiredCredits ?? blindEndpointCount}
       inviteCode={inviteCode}
       onInviteCodeChange={onInviteCodeChange}
       preview={preview}
