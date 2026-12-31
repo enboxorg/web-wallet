@@ -254,8 +254,14 @@ describe('validateHostedBuildEnv (vite.config.ts)', () => {
     VITE_DWN_ENDPOINTS: 'https://dev.dwn.enbox.id',
   };
 
-  it('accepts valid prod and dev hosted configurations', () => {
+  it('accepts valid prod, production, and dev hosted configurations', () => {
     expect(validateHostedBuildEnv(validProd)).toEqual({
+      walletEnv: 'prod',
+      walletUrl: 'https://wallet.enbox.id',
+      connectServerUrl: 'https://cf-east.dwn.enbox.id/connect',
+      dwnEndpoints: ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
+    });
+    expect(validateHostedBuildEnv({ ...validProd, VITE_WALLET_ENV: 'production' })).toEqual({
       walletEnv: 'prod',
       walletUrl: 'https://wallet.enbox.id',
       connectServerUrl: 'https://cf-east.dwn.enbox.id/connect',
@@ -269,10 +275,13 @@ describe('validateHostedBuildEnv (vite.config.ts)', () => {
     });
   });
 
-  it('allows local builds without VITE_WALLET_ENV', () => {
+  it('allows local builds without VITE_WALLET_ENV but fails CI production builds when missing', () => {
     expect(validateHostedBuildEnv({})).toEqual({
       connectServerUrl: 'https://cf-east.dwn.enbox.id/connect',
     });
+    expect(() => validateHostedBuildEnv({}, { requireHostedEnv: true })).toThrow(
+      /VITE_WALLET_ENV .* required/,
+    );
   });
 
   it.each([
@@ -280,15 +289,20 @@ describe('validateHostedBuildEnv (vite.config.ts)', () => {
     ['missing VITE_WALLET_URL', { ...validDev, VITE_WALLET_URL: '' }, /VITE_WALLET_URL is required/],
     ['.pages.dev VITE_WALLET_URL', { ...validDev, VITE_WALLET_URL: 'https://enbox-wallet.pages.dev' }, /\.pages\.dev/],
     ['HTTP VITE_WALLET_URL', { ...validDev, VITE_WALLET_URL: 'http://dev-wallet.enbox.id' }, /must use HTTPS/],
+    ['misspelled dev wallet hostname', { ...validDev, VITE_WALLET_URL: 'https://dev-walet.enbox.id' }, /requires VITE_WALLET_URL="https:\/\/dev-wallet\.enbox\.id"/],
     ['missing VITE_CONNECT_SERVER_URL', { ...validDev, VITE_CONNECT_SERVER_URL: '' }, /VITE_CONNECT_SERVER_URL is required/],
+    ['wrong dev relay path', { ...validDev, VITE_CONNECT_SERVER_URL: 'https://dev.dwn.enbox.id/relay' }, /requires VITE_CONNECT_SERVER_URL="https:\/\/dev\.dwn\.enbox\.id\/connect"/],
+    ['wrong prod relay path', { ...validProd, VITE_CONNECT_SERVER_URL: 'https://cf-east.dwn.enbox.id' }, /requires VITE_CONNECT_SERVER_URL="https:\/\/cf-east\.dwn\.enbox\.id\/connect"/],
     ['missing VITE_DWN_ENDPOINTS', { ...validDev, VITE_DWN_ENDPOINTS: '' }, /VITE_DWN_ENDPOINTS is required/],
+    ['misspelled dev DWN host', { ...validDev, VITE_DWN_ENDPOINTS: 'https://dev-typo.dwn.enbox.id' }, /requires VITE_DWN_ENDPOINTS="https:\/\/dev\.dwn\.enbox\.id"/],
+    ['incomplete prod DWN endpoints', { ...validProd, VITE_DWN_ENDPOINTS: 'https://cf-east.dwn.enbox.id' }, /requires VITE_DWN_ENDPOINTS=/],
     ['duplicate VITE_DWN_ENDPOINTS', { ...validProd, VITE_DWN_ENDPOINTS: 'https://cf-east.dwn.enbox.id,https://cf-east.dwn.enbox.id/' }, /duplicate/i],
-    ['dev targeting prod wallet', { ...validDev, VITE_WALLET_URL: 'https://wallet.enbox.id' }, /production wallet\.enbox\.id/],
-    ['dev targeting prod relay', { ...validDev, VITE_CONNECT_SERVER_URL: 'https://cf-east.dwn.enbox.id/connect' }, /production Connect relay/],
-    ['dev targeting prod DWN', { ...validDev, VITE_DWN_ENDPOINTS: 'https://cf-east.dwn.enbox.id' }, /production Cloudflare DWN/],
-    ['prod targeting dev wallet', { ...validProd, VITE_WALLET_URL: 'https://dev-wallet.enbox.id' }, /dev-wallet\.enbox\.id/],
-    ['prod targeting dev relay', { ...validProd, VITE_CONNECT_SERVER_URL: 'https://dev.dwn.enbox.id/connect' }, /dev Connect relay/],
-    ['prod targeting dev DWN', { ...validProd, VITE_DWN_ENDPOINTS: 'https://dev.dwn.enbox.id' }, /ephemeral dev DWN/],
+    ['dev targeting prod wallet', { ...validDev, VITE_WALLET_URL: 'https://wallet.enbox.id' }, /requires VITE_WALLET_URL="https:\/\/dev-wallet\.enbox\.id"/],
+    ['dev targeting prod relay', { ...validDev, VITE_CONNECT_SERVER_URL: 'https://cf-east.dwn.enbox.id/connect' }, /requires VITE_CONNECT_SERVER_URL="https:\/\/dev\.dwn\.enbox\.id\/connect"/],
+    ['dev targeting prod DWN', { ...validDev, VITE_DWN_ENDPOINTS: 'https://cf-east.dwn.enbox.id' }, /requires VITE_DWN_ENDPOINTS="https:\/\/dev\.dwn\.enbox\.id"/],
+    ['prod targeting dev wallet', { ...validProd, VITE_WALLET_URL: 'https://dev-wallet.enbox.id' }, /requires VITE_WALLET_URL="https:\/\/wallet\.enbox\.id"/],
+    ['prod targeting dev relay', { ...validProd, VITE_CONNECT_SERVER_URL: 'https://dev.dwn.enbox.id/connect' }, /requires VITE_CONNECT_SERVER_URL="https:\/\/cf-east\.dwn\.enbox\.id\/connect"/],
+    ['prod targeting dev DWN', { ...validProd, VITE_DWN_ENDPOINTS: 'https://dev.dwn.enbox.id' }, /requires VITE_DWN_ENDPOINTS=/],
   ])('fails fast on %s', (_label, env, expectedError) => {
     expect(() => validateHostedBuildEnv(env)).toThrow(expectedError);
   });
