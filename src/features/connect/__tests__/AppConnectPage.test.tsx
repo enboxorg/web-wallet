@@ -1542,6 +1542,61 @@ describe('AppConnectPage', () => {
         fetchSpy.mockRestore();
       }
     });
+
+    it('ignores stale Check responses when invite code is cleared or replaced mid-flight on relay onboarding', async () => {
+      defaultFetchSpy.mockRestore();
+      const pendingReleases: Array<() => void> = [];
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
+          return new Response(JSON.stringify({
+            version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+            mintDenominations: [{ unit: 'c1', credits: 1 }],
+            tariffs: [{ aud: 'dwn-example', unit: 'storage-50mb-1yr', credits: 1 }],
+            currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+            keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-example:storage-50mb-1yr:2026-Q4', aud: 'dwn-example', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
+          }), { status: 200 });
+        }
+        if (url === 'https://mint.enbox.id/v1/invites/info') {
+          await new Promise<void>((resolve) => { pendingReleases.push(resolve); });
+          return new Response(JSON.stringify({ valid: true, credits: 2, remainingUses: 1, expiresAt: null }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: 'dwn-example', issuerUrls: ['https://mint.enbox.id'],
+            units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+          },
+        }), { status: 200 });
+      });
+
+      try {
+        mocks.dwnEndpoints = ['https://cf-east.dwn.enbox.id'];
+        setPageUrl(DEEP_LINK_FRAGMENT);
+        renderWithProviders(<AppConnectPage />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
+        const input = await screen.findByPlaceholderText(/ENBOX-/i);
+
+        fireEvent.change(input, { target: { value: 'ENBOX-OLD' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+        fireEvent.change(input, { target: { value: '' } });
+        await waitFor(() => expect(pendingReleases).toHaveLength(1));
+        pendingReleases[0]!();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        expect(screen.queryByText(/Everything above is ready/i)).not.toBeInTheDocument();
+
+        fireEvent.change(input, { target: { value: 'ENBOX-FIRST' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+        fireEvent.change(input, { target: { value: 'ENBOX-DIFFERENT' } });
+        await waitFor(() => expect(pendingReleases).toHaveLength(2));
+        pendingReleases[1]!();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        expect(screen.queryByText(/Everything above is ready/i)).not.toBeInTheDocument();
+        expect(screen.getByText(/Enter your invite code above to activate Enbox Cloud storage/i)).toBeInTheDocument();
+      } finally {
+        mocks.dwnEndpoints = ['https://dwn.example'];
+        fetchSpy.mockRestore();
+      }
+    });
   });
 
   it('updates authorizing progress copy from onProgress callbacks', async () => {

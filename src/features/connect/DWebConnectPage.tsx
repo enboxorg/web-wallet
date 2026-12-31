@@ -83,6 +83,7 @@ import type { InvitePreview } from '@/lib/blind-tokens';
 import {
   applyOnboardingStorageFunding,
   claimOpenerStarterCredits,
+  isMatchingValidInvitePreview,
   probeOpenerStarterCredits,
   validateStarterInviteCode,
   type OpenerStarterAvailability,
@@ -986,10 +987,10 @@ export default function DWebConnectPage() {
               hint={onboardingSupported && (() => {
                 const manualInviteRequired = blindEndpoints.length > 0 && !openerStarter;
                 const hasValidatedInvite = manualInviteRequired
-                  && Boolean(
-                    starterInvitePreview?.valid
-                      && starterInvitePreview.remainingUses > 0
-                      && starterInvitePreview.credits >= onboardGates.requiredCredits,
+                  && isMatchingValidInvitePreview(
+                    starterInvitePreview,
+                    starterInviteCode,
+                    onboardGates.requiredCredits,
                   );
                 return getOnboardingDecisionHint({
                   intro: `New to Enbox? This sets up a wallet and profile on this device, then connects it to ${displayAppName ?? requesterLabel}.`,

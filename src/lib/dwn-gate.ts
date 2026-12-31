@@ -90,6 +90,10 @@ export function hasEnboxCloudEndpoint(endpoints: readonly string[]): boolean {
   return endpoints.some(isEnboxCloudEndpoint);
 }
 
+export function areAllEnboxCloudEndpoints(endpoints: readonly string[]): boolean {
+  return endpoints.length > 0 && endpoints.every(isEnboxCloudEndpoint);
+}
+
 export function createTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal) {
   const controller = new AbortController();
   const onAbort = (): void => controller.abort(externalSignal?.reason);

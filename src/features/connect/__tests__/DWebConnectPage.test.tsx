@@ -1519,4 +1519,83 @@ describe('DWebConnectPage', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('ignores stale Check responses when invite code is cleared or changed mid-flight and omits 50 MiB claims on third-party nodes', async () => {
+    mocks.firstTime = true;
+    useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+
+    const pendingReleases: Array<() => void> = [];
+    let thirdPartyTariff = false;
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
+        const unit = thirdPartyTariff ? 'storage-120mb-1yr' : 'storage-50mb-1yr';
+        const credits = thirdPartyTariff ? 2 : 1;
+        return new Response(JSON.stringify({
+          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+          mintDenominations: [{ unit: 'c1', credits: 1 }],
+          tariffs: [{ aud: 'dwn-example', unit, credits }],
+          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: `dwn-example:${unit}:2026-Q4`, aud: 'dwn-example', unit, epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
+        }), { status: 200 });
+      }
+      if (url === 'https://mint.enbox.id/v1/invites/info') {
+        if (!thirdPartyTariff) {
+          await new Promise<void>((resolve) => { pendingReleases.push(resolve); });
+        }
+        return new Response(JSON.stringify({ valid: true, credits: 2, remainingUses: 1, expiresAt: null }), { status: 200 });
+      }
+      const unit = thirdPartyTariff ? 'storage-120mb-1yr' : 'storage-50mb-1yr';
+      const bytes = thirdPartyTariff ? 120 * 1024 * 1024 : 50 * 1024 * 1024;
+      return new Response(JSON.stringify({
+        registrationRequirements: ['blind-token-v1'],
+        blindToken: {
+          audience: 'dwn-example', issuerUrls: ['https://mint.enbox.id'],
+          units: [{ unit, bytes, durationSeconds: 31_536_000 }],
+        },
+      }), { status: 200 });
+    });
+
+    try {
+      mocks.dwnEndpoints = ['https://cf-east.dwn.enbox.id'];
+      const view = render(<DWebConnectPage />);
+      const input = await screen.findByPlaceholderText(/ENBOX-/i);
+
+      // (a) Clearing while Check is in flight ignores stale response.
+      fireEvent.change(input, { target: { value: 'ENBOX-OLD' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+      fireEvent.change(input, { target: { value: '' } });
+      await waitFor(() => expect(pendingReleases).toHaveLength(1));
+      pendingReleases[0]!();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(screen.queryByText(/Everything above is ready/i)).not.toBeInTheDocument();
+      expect(screen.getByText(/Enter your invite code above to activate Enbox Cloud storage/i)).toBeInTheDocument();
+
+      // (b) Replacing with a different code while Check is in flight ignores stale response.
+      fireEvent.change(input, { target: { value: 'ENBOX-FIRST' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+      fireEvent.change(input, { target: { value: 'ENBOX-DIFFERENT' } });
+      await waitFor(() => expect(pendingReleases).toHaveLength(2));
+      pendingReleases[1]!();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(screen.queryByText(/Everything above is ready/i)).not.toBeInTheDocument();
+      expect(screen.getByText(/Enter your invite code above to activate Enbox Cloud storage/i)).toBeInTheDocument();
+      view.unmount();
+
+      // (c) 2-credit third-party DWN shows verified credit count/minimum and NO 50 MiB claim.
+      thirdPartyTariff = true;
+      mocks.dwnEndpoints = ['https://paid.example.com'];
+      render(<DWebConnectPage />);
+      const thirdPartyInput = await screen.findByPlaceholderText(/ENBOX-/i);
+      fireEvent.change(thirdPartyInput, { target: { value: 'TEST-2CR-CODE' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+      expect(await screen.findByText('2 credits')).toBeInTheDocument();
+      expect(screen.getByText('These DWN endpoints require storage credits (2 credit min).')).toBeInTheDocument();
+      expect(screen.queryByText(/50 MiB/i)).not.toBeInTheDocument();
+    } finally {
+      mocks.dwnEndpoints = ['https://dwn.example'];
+      fetchSpy.mockRestore();
+    }
+  });
 });

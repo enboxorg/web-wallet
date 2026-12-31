@@ -57,6 +57,8 @@ export interface InvitePreview {
   credits: number;
   remainingUses: number;
   expiresAt: string | null;
+  /** Normalized (trimmed) invite code that this preview was validated against. */
+  checkedCode?: string;
 }
 
 export interface BlindedRequestItem {

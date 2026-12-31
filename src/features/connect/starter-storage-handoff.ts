@@ -147,8 +147,28 @@ export function computeInitialStorageBlocks(totalCredits: number, blindEndpoints
 }
 
 /**
+ * Returns true only when `preview` was validated against the exact normalized
+ * `inviteCode`, is valid with remaining uses, and covers `requiredCredits`.
+ */
+export function isMatchingValidInvitePreview(
+  preview: InvitePreview | null | undefined,
+  inviteCode: string,
+  requiredCredits: number,
+): boolean {
+  const trimmed = inviteCode.trim();
+  if (!trimmed || !preview?.valid || preview.remainingUses <= 0) {
+    return false;
+  }
+  if (preview.credits < requiredCredits) {
+    return false;
+  }
+  return preview.checkedCode === trimmed;
+}
+
+/**
  * Validates a manual storage invite code against the configured blind-token
- * endpoint count, reusing an already-verified preview when still sufficient.
+ * endpoint count, reusing an already-verified preview only when it matches
+ * the exact normalized invite code and still covers the required credits.
  */
 export async function validateStarterInviteCode(params: {
   inviteCode: string;
@@ -162,12 +182,8 @@ export async function validateStarterInviteCode(params: {
       `Enter an Enbox Node storage invite code first (${params.blindEndpointsCount} credits minimum for cloud nodes).`,
     );
   }
-  if (
-    params.cachedPreview?.valid
-    && params.cachedPreview.remainingUses > 0
-    && params.cachedPreview.credits >= params.blindEndpointsCount
-  ) {
-    return { inviteCode: trimmed, preview: params.cachedPreview };
+  if (isMatchingValidInvitePreview(params.cachedPreview, trimmed, params.blindEndpointsCount)) {
+    return { inviteCode: trimmed, preview: params.cachedPreview! };
   }
   const preview = await previewInvite({
     mintUrl: DEFAULT_MINT_URL,
@@ -182,7 +198,7 @@ export async function validateStarterInviteCode(params: {
       `This invite has ${preview.credits} credit${preview.credits === 1 ? '' : 's'}, but ${params.blindEndpointsCount} are needed for your cloud Enbox Nodes.`,
     );
   }
-  return { inviteCode: trimmed, preview };
+  return { inviteCode: trimmed, preview: { ...preview, checkedCode: trimmed } };
 }
 
 /** Check shared vault credits and claim `inviteCode` only when a compatible shortfall remains. */

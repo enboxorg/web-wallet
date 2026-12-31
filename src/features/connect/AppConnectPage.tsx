@@ -124,6 +124,7 @@ import type { InvitePreview } from '@/lib/blind-tokens';
 import {
   applyOnboardingStorageFunding,
   claimRemoteStarterCredits,
+  isMatchingValidInvitePreview,
   probeRemoteStarterCredits,
   validateStarterInviteCode,
   type RemoteStarterAvailability,
@@ -1665,10 +1666,10 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
               hint={onboardingSupported && (() => {
                 const manualInviteRequired = blindEndpoints.length > 0 && !remoteStarter;
                 const hasValidatedInvite = manualInviteRequired
-                  && Boolean(
-                    starterInvitePreview?.valid
-                      && starterInvitePreview.remainingUses > 0
-                      && starterInvitePreview.credits >= onboardGates.requiredCredits,
+                  && isMatchingValidInvitePreview(
+                    starterInvitePreview,
+                    starterInviteCode,
+                    onboardGates.requiredCredits,
                   );
                 return getOnboardingDecisionHint({
                   intro: `New here? This sets up a wallet and profile on this phone, then connects it to ${displayAppName ?? 'the app'}.`,
