@@ -1,4 +1,21 @@
+import { Badge } from '@/components/ui/Badge';
+import { isDevWallet } from '@/lib/dwn-endpoints';
 import { cn } from '@/lib/utils';
+
+/** Visible environment tag rendered on development wallet builds (`VITE_WALLET_ENV=dev`). */
+export function DevWalletBadge({ className }: { className?: string }) {
+  if (!isDevWallet()) return null;
+  return (
+    <Badge
+      tone="warning"
+      size="sm"
+      title="Development wallet — backed by the ephemeral dev DWN"
+      className={cn('font-mono text-[10px] font-semibold uppercase tracking-wider', className)}
+    >
+      DEV
+    </Badge>
+  );
+}
 
 /**
  * The Enbox mark: three nested boxes stepping forward, with a node in the

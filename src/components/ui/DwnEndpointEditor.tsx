@@ -1,11 +1,12 @@
-import { Plus, X } from 'lucide-react';
+import { useState } from 'react';
+import { ChevronDown, Plus, X } from 'lucide-react';
 
 import { getDwnEndpointValidationError } from '@/lib/dwn-endpoints';
 import { cn } from '@/lib/utils';
 
 import { Button } from './Button';
 
-interface DwnEndpointEditorProps {
+export interface DwnEndpointEditorProps {
   endpoints: string[];
   onChange: (endpoints: string[]) => void;
   className?: string;
@@ -80,6 +81,51 @@ export function DwnEndpointEditor({
         <p className="text-sm text-error" role="alert">
           {validationError}
         </p>
+      )}
+    </div>
+  );
+}
+
+export interface NetworkOptionsDisclosureProps {
+  endpoints: string[];
+  onChange: (endpoints: string[]) => void;
+  defaultOpen?: boolean;
+  className?: string;
+}
+
+/**
+ * Collapsible "Network options" disclosure used during wallet onboarding
+ * (standalone WelcomeScreen and inline connect ceremonies).
+ */
+export function NetworkOptionsDisclosure({
+  endpoints,
+  onChange,
+  defaultOpen = false,
+  className,
+}: NetworkOptionsDisclosureProps) {
+  const [open, setOpen] = useState(defaultOpen);
+
+  return (
+    <div className={cn('w-full', className)}>
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        className="mx-auto flex min-h-9 items-center gap-1 rounded-lg px-3 text-xs font-medium text-text-tertiary transition-colors hover:bg-surface-2 hover:text-text-secondary"
+        aria-expanded={open}
+      >
+        Network options
+        <ChevronDown
+          className={cn('h-3.5 w-3.5 transition-transform', open && 'rotate-180')}
+        />
+      </button>
+      {open && (
+        <div className="surface-card mt-3 rounded-2xl border border-border-default bg-surface-1 p-4 text-left animate-[fadeIn_0.2s_ease-out]">
+          <p className="mb-3 text-xs leading-relaxed text-text-tertiary">
+            Your wallet syncs with these decentralised web nodes. DWN operators can observe
+            your DID and traffic metadata.
+          </p>
+          <DwnEndpointEditor endpoints={endpoints} onChange={onChange} />
+        </div>
       )}
     </div>
   );

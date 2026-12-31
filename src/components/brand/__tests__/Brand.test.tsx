@@ -1,8 +1,13 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
-import { BrandHalo, EnboxMark, EnboxMarkTile, Wordmark } from '../Brand';
+import { BrandHalo, DevWalletBadge, EnboxMark, EnboxMarkTile, Wordmark } from '../Brand';
+import { ConsentBrandBar } from '@/components/connect/ConsentLayout';
 
 describe('Brand', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it('draws the mark as a decorative image', () => {
     render(<EnboxMark className="size-8" />);
     const mark = screen.getByTestId('enbox-mark');
@@ -32,5 +37,24 @@ describe('Brand', () => {
     expect(halo).toHaveAttribute('aria-hidden', 'true');
     expect(halo).toHaveClass('pointer-events-none');
     expect(screen.getAllByTestId('brand-halo-ring')).toHaveLength(5);
+  });
+
+  it('renders DevWalletBadge and ConsentBrandBar DEV pill only when VITE_WALLET_ENV=dev', () => {
+    const { rerender } = render(
+      <>
+        <DevWalletBadge />
+        <ConsentBrandBar />
+      </>,
+    );
+    expect(screen.queryByText('DEV')).not.toBeInTheDocument();
+
+    vi.stubEnv('VITE_WALLET_ENV', 'dev');
+    rerender(
+      <>
+        <DevWalletBadge />
+        <ConsentBrandBar />
+      </>,
+    );
+    expect(screen.getAllByText('DEV')).toHaveLength(2);
   });
 });

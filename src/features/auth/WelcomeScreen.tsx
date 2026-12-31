@@ -12,17 +12,18 @@
  */
 
 import { useCallback, useState } from 'react';
-import { ChevronDown, Fingerprint, ShieldCheck } from 'lucide-react';
+import { Fingerprint, ShieldCheck } from 'lucide-react';
 
 import { Button } from '@/components/ui/Button';
 import { PinInput } from '@/components/ui/PinInput';
 import { Loader } from '@/components/ui/Loader';
-import { DwnEndpointEditor } from '@/components/ui/DwnEndpointEditor';
+import { NetworkOptionsDisclosure } from '@/components/ui/DwnEndpointEditor';
 import { StarterStorageInviteBox } from '@/components/connect/StarterStorageInviteBox';
 import { PIN_LENGTH } from '@/lib/constants';
 import {
   getConfiguredDwnEndpoints,
   getDwnEndpointValidationError,
+  isDevWallet,
 } from '@/lib/dwn-endpoints';
 import { markJustOnboarded } from '@/lib/auto-identity';
 import type { InvitePreview } from '@/lib/blind-tokens';
@@ -35,7 +36,6 @@ import {
 } from '@/lib/passkeys';
 import { AuthLayout } from '@/components/layout/AuthLayout';
 import { EnboxLogo } from './EnboxLogo';
-import { cn } from '@/lib/utils';
 
 export interface WelcomeScreenProps {
   onSetup: (password: string, dwnEndpoints: string[], inviteCode?: string) => Promise<string | undefined>;
@@ -53,7 +53,6 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
   const [localError, setLocalError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [showAdvanced, setShowAdvanced] = useState(false);
   const [dwnEndpoints, setDwnEndpoints] = useState<string[]>(getConfiguredDwnEndpoints);
   const { blindEndpoints, resolveBlindEndpoints } = useBlindTokenEndpoints(dwnEndpoints);
   const [inviteCode, setInviteCode] = useState('');
@@ -165,6 +164,15 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
               </p>
             </div>
 
+            {isDevWallet() && (
+              <p
+                role="note"
+                className="w-full rounded-xl border border-warning/30 bg-warning/[0.06] px-3.5 py-2.5 text-center text-xs leading-relaxed text-text-secondary"
+              >
+                Development wallet: data stored on the free dev DWN is ephemeral and may be wiped.
+              </p>
+            )}
+
             {blindEndpoints.length > 0 && (
               <StarterStorageInviteBox
                 blindEndpointCount={blindEndpoints.length}
@@ -204,33 +212,10 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
             )}
 
             {/* Advanced: DWN endpoint selection, collapsed by default */}
-            <div className="w-full">
-              <button
-                type="button"
-                onClick={() => setShowAdvanced((v) => !v)}
-                className="mx-auto flex min-h-9 items-center gap-1 rounded-lg px-3 text-xs font-medium text-text-tertiary transition-colors hover:bg-surface-2 hover:text-text-secondary"
-                aria-expanded={showAdvanced}
-              >
-                Network options
-                <ChevronDown
-                  className={cn('h-3.5 w-3.5 transition-transform', showAdvanced && 'rotate-180')}
-                />
-              </button>
-              {showAdvanced && (
-                <div className="surface-card mt-3 rounded-2xl border border-border-default bg-surface-1 p-4 text-left animate-[fadeIn_0.2s_ease-out]">
-                  <p className="mb-3 text-xs leading-relaxed text-text-tertiary">
-                    Your wallet syncs with these decentralised web nodes. DWN operators can observe
-                    your DID and traffic metadata.
-                  </p>
-                  <DwnEndpointEditor endpoints={dwnEndpoints} onChange={setDwnEndpoints} />
-                  {endpointsInvalid && (
-                    <p className="mt-2 text-xs text-error" role="alert">
-                      Fix the endpoint list to continue.
-                    </p>
-                  )}
-                </div>
-              )}
-            </div>
+            <NetworkOptionsDisclosure
+              endpoints={dwnEndpoints}
+              onChange={setDwnEndpoints}
+            />
           </div>
         ) : (
           <div className="relative flex w-full flex-col items-center gap-7">

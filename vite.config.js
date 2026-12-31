@@ -50,6 +50,118 @@ function connectDiscoveryPlugin(connectServerUrl) {
         },
     };
 }
+var DEFAULT_CONNECT_SERVER_URL = 'https://cf-east.dwn.enbox.id/connect';
+var HOSTED_PROFILES = {
+    prod: {
+        walletOrigin: 'https://wallet.enbox.id',
+        connectServerUrl: 'https://cf-east.dwn.enbox.id/connect',
+        dwnEndpoints: [
+            'https://cf-east.dwn.enbox.id',
+            'https://cf-west.dwn.enbox.id',
+        ],
+    },
+    dev: {
+        walletOrigin: 'https://dev-wallet.enbox.id',
+        connectServerUrl: 'https://dev.dwn.enbox.id/connect',
+        dwnEndpoints: ['https://dev.dwn.enbox.id'],
+    },
+};
+function parseHttpsUrl(raw, label, _a) {
+    var _b = _a === void 0 ? {} : _a, _c = _b.originOnly, originOnly = _c === void 0 ? false : _c;
+    var value = raw.trim();
+    if (value.length === 0) {
+        throw new Error("".concat(label, " is required for hosted wallet builds."));
+    }
+    var url;
+    try {
+        url = new URL(value);
+    }
+    catch (_d) {
+        throw new Error("".concat(label, " must be a valid absolute HTTPS URL (got \"").concat(raw, "\")."));
+    }
+    if (url.protocol !== 'https:') {
+        throw new Error("".concat(label, " must use HTTPS (got \"").concat(raw, "\")."));
+    }
+    if (url.username !== '' || url.password !== '') {
+        throw new Error("".concat(label, " cannot contain credentials."));
+    }
+    if (url.search !== '' || url.hash !== '') {
+        throw new Error("".concat(label, " cannot contain query strings or fragments."));
+    }
+    if (originOnly && url.pathname !== '' && url.pathname !== '/') {
+        throw new Error("".concat(label, " must be a bare HTTPS origin without a path (got \"").concat(raw, "\")."));
+    }
+    if (url.hostname === 'pages.dev' || url.hostname.endsWith('.pages.dev')) {
+        throw new Error("".concat(label, " cannot use a .pages.dev host (got \"").concat(raw, "\")."));
+    }
+    return url;
+}
+function stripTrailingSlash(url) {
+    var serialized = url.toString();
+    return serialized.endsWith('/') ? serialized.slice(0, -1) : serialized;
+}
+/**
+ * Validates hosted CI builds (`VITE_WALLET_ENV=prod|production|dev`) against
+ * exact expected origins, `/connect` relay URLs, and DWN endpoint sets so
+ * missing, misspelled, `.pages.dev`, or cross-environment values fail the
+ * build immediately instead of silently falling back to production defaults.
+ *
+ * Unconfigured local `vite dev` / `vite build` runs (where `requireHostedEnv`
+ * is false and `VITE_WALLET_ENV` is unset) retain the default local fallback.
+ */
+export function validateHostedBuildEnv(env, options) {
+    var _a, _b, _c, _d, _e, _f, _g;
+    if (options === void 0) { options = {}; }
+    var rawWalletEnv = (_b = (_a = env.VITE_WALLET_ENV) === null || _a === void 0 ? void 0 : _a.trim()) !== null && _b !== void 0 ? _b : '';
+    if (rawWalletEnv === '') {
+        if (options.requireHostedEnv) {
+            throw new Error('VITE_WALLET_ENV ("prod" or "dev") is required for CI/hosted production builds.');
+        }
+        return {
+            connectServerUrl: ((_c = env.VITE_CONNECT_SERVER_URL) === null || _c === void 0 ? void 0 : _c.trim()) || DEFAULT_CONNECT_SERVER_URL,
+        };
+    }
+    var walletEnv = rawWalletEnv === 'production' ? 'prod' : rawWalletEnv;
+    if (walletEnv !== 'prod' && walletEnv !== 'dev') {
+        throw new Error("Invalid VITE_WALLET_ENV \"".concat(rawWalletEnv, "\". Expected \"prod\", \"production\", or \"dev\"."));
+    }
+    var expected = HOSTED_PROFILES[walletEnv];
+    var walletUrl = parseHttpsUrl((_d = env.VITE_WALLET_URL) !== null && _d !== void 0 ? _d : '', 'VITE_WALLET_URL', { originOnly: true });
+    var connectUrl = parseHttpsUrl((_e = env.VITE_CONNECT_SERVER_URL) !== null && _e !== void 0 ? _e : '', 'VITE_CONNECT_SERVER_URL');
+    var normalizedConnectUrl = stripTrailingSlash(connectUrl);
+    var rawEndpoints = (_g = (_f = env.VITE_DWN_ENDPOINTS) === null || _f === void 0 ? void 0 : _f.trim()) !== null && _g !== void 0 ? _g : '';
+    if (rawEndpoints.length === 0) {
+        throw new Error('VITE_DWN_ENDPOINTS is required for hosted wallet builds.');
+    }
+    var parsedEndpoints = rawEndpoints.split(',').map(function (entry) { return parseHttpsUrl(entry, 'VITE_DWN_ENDPOINTS'); });
+    var normalizedEndpoints = parsedEndpoints.map(stripTrailingSlash);
+    if (new Set(normalizedEndpoints).size !== normalizedEndpoints.length) {
+        throw new Error('VITE_DWN_ENDPOINTS must not contain duplicate endpoints.');
+    }
+    if (walletUrl.origin !== expected.walletOrigin) {
+        throw new Error("VITE_WALLET_ENV=".concat(walletEnv, " requires VITE_WALLET_URL=\"").concat(expected.walletOrigin, "\" (got \"").concat(walletUrl.origin, "\")."));
+    }
+    if (normalizedConnectUrl !== expected.connectServerUrl) {
+        throw new Error("VITE_WALLET_ENV=".concat(walletEnv, " requires VITE_CONNECT_SERVER_URL=\"").concat(expected.connectServerUrl, "\" (got \"").concat(normalizedConnectUrl, "\")."));
+    }
+    var expectedSet = new Set(expected.dwnEndpoints);
+    if (normalizedEndpoints.length !== expectedSet.size
+        || normalizedEndpoints.some(function (endpoint) { return !expectedSet.has(endpoint); })) {
+        throw new Error("VITE_WALLET_ENV=".concat(walletEnv, " requires VITE_DWN_ENDPOINTS=\"").concat(expected.dwnEndpoints.join(','), "\" (got \"").concat(normalizedEndpoints.join(','), "\")."));
+    }
+    return {
+        walletEnv: walletEnv,
+        walletUrl: walletUrl.origin,
+        connectServerUrl: normalizedConnectUrl,
+        dwnEndpoints: normalizedEndpoints,
+    };
+}
+export function isHostedBuildEnvironment(env) {
+    return (env.CI === 'true'
+        || env.CI === '1'
+        || env.GITHUB_ACTIONS === 'true'
+        || env.CF_PAGES === '1');
+}
 function resolveProductBrand(theme) {
     if (theme === 'blue')
         return 'blue';
@@ -58,12 +170,15 @@ function resolveProductBrand(theme) {
     return 'rose';
 }
 export default defineConfig(function (_a) {
-    var _b;
-    var mode = _a.mode;
+    var command = _a.command, mode = _a.mode;
     var env = loadEnv(mode, process.cwd(), '');
     var brand = resolveProductBrand(env.VITE_PRODUCT_THEME);
-    var connectServerUrl = ((_b = env.VITE_CONNECT_SERVER_URL) === null || _b === void 0 ? void 0 : _b.trim())
-        || 'https://cf-east.dwn.enbox.id/connect';
+    var isCiProductionBuild = command === 'build'
+        && mode === 'production'
+        && isHostedBuildEnvironment(env);
+    var connectServerUrl = validateHostedBuildEnv(env, {
+        requireHostedEnv: isCiProductionBuild,
+    }).connectServerUrl;
     return {
         base: '/',
         resolve: {

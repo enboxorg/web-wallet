@@ -57,17 +57,165 @@ function connectDiscoveryPlugin(connectServerUrl: string): Plugin {
   };
 }
 
+const DEFAULT_CONNECT_SERVER_URL = 'https://cf-east.dwn.enbox.id/connect';
+
+const HOSTED_PROFILES = {
+  prod: {
+    walletOrigin: 'https://wallet.enbox.id',
+    connectServerUrl: 'https://cf-east.dwn.enbox.id/connect',
+    dwnEndpoints: [
+      'https://cf-east.dwn.enbox.id',
+      'https://cf-west.dwn.enbox.id',
+    ],
+  },
+  dev: {
+    walletOrigin: 'https://dev-wallet.enbox.id',
+    connectServerUrl: 'https://dev.dwn.enbox.id/connect',
+    dwnEndpoints: ['https://dev.dwn.enbox.id'],
+  },
+} as const;
+
+function parseHttpsUrl(raw: string, label: string, { originOnly = false } = {}): URL {
+  const value = raw.trim();
+  if (value.length === 0) {
+    throw new Error(`${label} is required for hosted wallet builds.`);
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`${label} must be a valid absolute HTTPS URL (got "${raw}").`);
+  }
+  if (url.protocol !== 'https:') {
+    throw new Error(`${label} must use HTTPS (got "${raw}").`);
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw new Error(`${label} cannot contain credentials.`);
+  }
+  if (url.search !== '' || url.hash !== '') {
+    throw new Error(`${label} cannot contain query strings or fragments.`);
+  }
+  if (originOnly && url.pathname !== '' && url.pathname !== '/') {
+    throw new Error(`${label} must be a bare HTTPS origin without a path (got "${raw}").`);
+  }
+  if (url.hostname === 'pages.dev' || url.hostname.endsWith('.pages.dev')) {
+    throw new Error(`${label} cannot use a .pages.dev host (got "${raw}").`);
+  }
+  return url;
+}
+
+function stripTrailingSlash(url: URL): string {
+  const serialized = url.toString();
+  return serialized.endsWith('/') ? serialized.slice(0, -1) : serialized;
+}
+
+export interface HostedBuildEnvOptions {
+  /** Require an explicit recognized `VITE_WALLET_ENV` (true for CI production builds). */
+  requireHostedEnv?: boolean;
+}
+
+export interface HostedBuildEnvResult {
+  walletEnv?: 'prod' | 'dev';
+  walletUrl?: string;
+  connectServerUrl: string;
+  dwnEndpoints?: string[];
+}
+
+/**
+ * Validates hosted CI builds (`VITE_WALLET_ENV=prod|production|dev`) against
+ * exact expected origins, `/connect` relay URLs, and DWN endpoint sets so
+ * missing, misspelled, `.pages.dev`, or cross-environment values fail the
+ * build immediately instead of silently falling back to production defaults.
+ *
+ * Unconfigured local `vite dev` / `vite build` runs (where `requireHostedEnv`
+ * is false and `VITE_WALLET_ENV` is unset) retain the default local fallback.
+ */
+export function validateHostedBuildEnv(
+  env: Record<string, string | undefined>,
+  options: HostedBuildEnvOptions = {},
+): HostedBuildEnvResult {
+  const rawWalletEnv = env.VITE_WALLET_ENV?.trim() ?? '';
+  if (rawWalletEnv === '') {
+    if (options.requireHostedEnv) {
+      throw new Error('VITE_WALLET_ENV ("prod" or "dev") is required for CI/hosted production builds.');
+    }
+    return {
+      connectServerUrl: env.VITE_CONNECT_SERVER_URL?.trim() || DEFAULT_CONNECT_SERVER_URL,
+    };
+  }
+
+  const walletEnv = rawWalletEnv === 'production' ? 'prod' : rawWalletEnv;
+  if (walletEnv !== 'prod' && walletEnv !== 'dev') {
+    throw new Error(`Invalid VITE_WALLET_ENV "${rawWalletEnv}". Expected "prod", "production", or "dev".`);
+  }
+
+  const expected = HOSTED_PROFILES[walletEnv];
+  const walletUrl = parseHttpsUrl(env.VITE_WALLET_URL ?? '', 'VITE_WALLET_URL', { originOnly: true });
+  const connectUrl = parseHttpsUrl(env.VITE_CONNECT_SERVER_URL ?? '', 'VITE_CONNECT_SERVER_URL');
+  const normalizedConnectUrl = stripTrailingSlash(connectUrl);
+
+  const rawEndpoints = env.VITE_DWN_ENDPOINTS?.trim() ?? '';
+  if (rawEndpoints.length === 0) {
+    throw new Error('VITE_DWN_ENDPOINTS is required for hosted wallet builds.');
+  }
+  const parsedEndpoints = rawEndpoints.split(',').map((entry) => parseHttpsUrl(entry, 'VITE_DWN_ENDPOINTS'));
+  const normalizedEndpoints = parsedEndpoints.map(stripTrailingSlash);
+  if (new Set(normalizedEndpoints).size !== normalizedEndpoints.length) {
+    throw new Error('VITE_DWN_ENDPOINTS must not contain duplicate endpoints.');
+  }
+
+  if (walletUrl.origin !== expected.walletOrigin) {
+    throw new Error(
+      `VITE_WALLET_ENV=${walletEnv} requires VITE_WALLET_URL="${expected.walletOrigin}" (got "${walletUrl.origin}").`,
+    );
+  }
+  if (normalizedConnectUrl !== expected.connectServerUrl) {
+    throw new Error(
+      `VITE_WALLET_ENV=${walletEnv} requires VITE_CONNECT_SERVER_URL="${expected.connectServerUrl}" (got "${normalizedConnectUrl}").`,
+    );
+  }
+  const expectedSet = new Set<string>(expected.dwnEndpoints);
+  if (
+    normalizedEndpoints.length !== expectedSet.size
+    || normalizedEndpoints.some((endpoint) => !expectedSet.has(endpoint))
+  ) {
+    throw new Error(
+      `VITE_WALLET_ENV=${walletEnv} requires VITE_DWN_ENDPOINTS="${expected.dwnEndpoints.join(',')}" (got "${normalizedEndpoints.join(',')}").`,
+    );
+  }
+
+  return {
+    walletEnv,
+    walletUrl: walletUrl.origin,
+    connectServerUrl: normalizedConnectUrl,
+    dwnEndpoints: normalizedEndpoints,
+  };
+}
+
+export function isHostedBuildEnvironment(env: Record<string, string | undefined>): boolean {
+  return (
+    env.CI === 'true'
+    || env.CI === '1'
+    || env.GITHUB_ACTIONS === 'true'
+    || env.CF_PAGES === '1'
+  );
+}
+
 function resolveProductBrand(theme: string | undefined): 'blue' | 'orange' | 'rose' {
   if (theme === 'blue') return 'blue';
   if (theme === 'orange') return 'orange';
   return 'rose';
 }
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   const brand = resolveProductBrand(env.VITE_PRODUCT_THEME);
-  const connectServerUrl = env.VITE_CONNECT_SERVER_URL?.trim()
-    || 'https://cf-east.dwn.enbox.id/connect';
+  const isCiProductionBuild = command === 'build'
+    && mode === 'production'
+    && isHostedBuildEnvironment(env);
+  const { connectServerUrl } = validateHostedBuildEnv(env, {
+    requireHostedEnv: isCiProductionBuild,
+  });
 
   return {
     base: '/',

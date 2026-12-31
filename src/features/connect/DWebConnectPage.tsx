@@ -6,6 +6,7 @@ import type { ConnectPermissionRequest, ConnectRequest } from '@enbox/connect';
 
 import { Button } from '@/components/ui/Button';
 import { Loader } from '@/components/ui/Loader';
+import { NetworkOptionsDisclosure } from '@/components/ui/DwnEndpointEditor';
 import { StarterStorageOnboardingSection } from '@/components/connect/StarterStorageInviteBox';
 import {
   ConsentBrandBar,
@@ -32,6 +33,11 @@ import { useIdentities } from '@/enbox/hooks/use-identities';
 import { queryKeys } from '@/enbox/queries/query-keys';
 import { useAllPermissions } from '@/enbox/hooks/use-all-permissions';
 import { truncateDid } from '@/lib/utils';
+import {
+  getDwnEndpointValidationError,
+  isDevWallet,
+  normalizeDwnEndpoints,
+} from '@/lib/dwn-endpoints';
 import { autoCreateIdentity } from '@/lib/auto-identity';
 import {
   createPasskeyVault,
@@ -131,6 +137,7 @@ export default function DWebConnectPage() {
   const [openerProbeCheckedKey, setOpenerProbeCheckedKey] = useState<string | null>(null);
   const [starterInviteCode, setStarterInviteCode] = useState('');
   const [starterInvitePreview, setStarterInvitePreview] = useState<InvitePreview | null>(null);
+  const [onboardDwnEndpoints, setOnboardDwnEndpoints] = useState<string[]>(() => [...defaultDwnEndpoints]);
 
   const isPopup = useMemo(() => !!window.opener, []);
   const permissions = connectRequest?.permissionRequests ?? EMPTY_PERMISSION_REQUESTS;
@@ -428,6 +435,7 @@ export default function DWebConnectPage() {
     | { source: 'manual'; inviteCode: string; blindEndpointsCount: number };
 
   async function ensureOnboardingFundingReady(): Promise<OnboardingFunding> {
+    normalizeDwnEndpoints(onboardDwnEndpoints);
     const resolvedBlindEndpoints = await resolveBlindEndpoints();
     if (resolvedBlindEndpoints.length === 0) {
       return { source: 'none', blindEndpointsCount: 0 };
@@ -462,10 +470,11 @@ export default function DWebConnectPage() {
     viaPasskey: boolean,
     funding: OnboardingFunding,
   ) {
+    const targetEndpoints = normalizeDwnEndpoints(onboardDwnEndpoints);
     setPhase('connecting');
     setStatusMessage('Creating your wallet...');
 
-    const recoveryPhrase = await connectVault(vaultPassword, defaultDwnEndpoints);
+    const recoveryPhrase = await connectVault(vaultPassword, targetEndpoints);
     if (!viaPasskey) {
       markPinAuthMethod();
     }
@@ -489,7 +498,7 @@ export default function DWebConnectPage() {
 
     const storageBlocksPerEndpoint = await applyOnboardingStorageFunding({
       agent: liveAgent,
-      dwnEndpoints: defaultDwnEndpoints,
+      dwnEndpoints: targetEndpoints,
       blindEndpointsCount: funding.blindEndpointsCount,
       funding: storageFunding,
       onStatus: setStatusMessage,
@@ -497,8 +506,8 @@ export default function DWebConnectPage() {
 
     setStatusMessage('Setting up your profile...');
     const identity = storageBlocksPerEndpoint
-      ? await autoCreateIdentity(liveAgent, defaultDwnEndpoints, { storageBlocksPerEndpoint })
-      : await autoCreateIdentity(liveAgent, defaultDwnEndpoints);
+      ? await autoCreateIdentity(liveAgent, targetEndpoints, { storageBlocksPerEndpoint })
+      : await autoCreateIdentity(liveAgent, targetEndpoints);
     const approvalDid = identity.did.uri;
     // Standalone/popup onboarding runs without <WalletBackgroundServices>, so
     // update the identities cache immediately to prevent a stale empty [] read.
@@ -606,9 +615,18 @@ export default function DWebConnectPage() {
     && (connectRequest === undefined
       || connectRequest.supportedDidMethods.includes('did:dht'));
 
+  const onboardEndpointsInvalid = getDwnEndpointValidationError(onboardDwnEndpoints) !== null;
+  const normalizedOnboardEndpoints = useMemo(() => {
+    try {
+      return normalizeDwnEndpoints(onboardDwnEndpoints);
+    } catch {
+      return [];
+    }
+  }, [onboardDwnEndpoints]);
+
   const { blindEndpoints, resolveBlindEndpoints } = useBlindTokenEndpoints(
-    defaultDwnEndpoints,
-    onboardingSupported,
+    normalizedOnboardEndpoints,
+    onboardingSupported && !onboardEndpointsInvalid,
   );
 
   useEffect(() => {
@@ -822,6 +840,11 @@ export default function DWebConnectPage() {
                       then connect it to {displayAppName ?? requesterLabel}. You can customise
                       your profile any time.
                     </ConsentOnboardingIntro>
+                    {isDevWallet() && (
+                      <ConsentNotice tone="warning" role="status">
+                        Development wallet: data stored on the free dev DWN is ephemeral and may be wiped.
+                      </ConsentNotice>
+                    )}
                     <StarterStorageOnboardingSection
                       blindEndpointCount={blindEndpoints.length}
                       starterStorageMbPerNode={openerStarter?.storageMbPerNode}
@@ -833,6 +856,13 @@ export default function DWebConnectPage() {
                       }}
                       preview={starterInvitePreview}
                       onPreviewChange={setStarterInvitePreview}
+                    />
+                    <NetworkOptionsDisclosure
+                      endpoints={onboardDwnEndpoints}
+                      onChange={(nextEndpoints) => {
+                        setOnboardDwnEndpoints(nextEndpoints);
+                        setOnboardError(null);
+                      }}
                     />
                   </div>
                 ) : identityOptions.length > 0 ? (
@@ -912,6 +942,7 @@ export default function DWebConnectPage() {
                   className="min-w-0 flex-[2]"
                   onClick={handleCreateWalletAndConnect}
                   loading={onboardBusy}
+                  disabled={onboardEndpointsInvalid}
                 >
                   <Fingerprint className="size-4" />
                   Create wallet & connect

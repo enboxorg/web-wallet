@@ -7,8 +7,70 @@ const BUILT_IN_DWN_ENDPOINTS = [
   'https://cf-west.dwn.enbox.id',
 ] as const;
 
-function getProductTheme(): string {
-  return import.meta.env.VITE_PRODUCT_THEME || '';
+export const PROD_WALLET_URL = 'https://wallet.enbox.id';
+const LOCAL_DEV_WALLET_FALLBACK_URL = 'http://localhost:5174';
+
+/**
+ * Returns true when this build targets the hosted development wallet
+ * (`VITE_WALLET_ENV=dev`), which displays a visible `DEV` indicator and
+ * ephemeral-storage notice.
+ */
+export function isDevWallet(): boolean {
+  return (import.meta.env.VITE_WALLET_ENV || '').trim() === 'dev';
+}
+
+/**
+ * Validate and normalize a canonical HTTPS wallet origin (`VITE_WALLET_URL`).
+ * Rejects non-HTTPS URLs, credentials, paths, query strings, fragments, and
+ * legacy `.pages.dev` origins.
+ */
+export function normalizeWalletOrigin(raw: string): string {
+  const value = raw.trim();
+  if (value.length === 0) {
+    throw new Error('VITE_WALLET_URL cannot be empty.');
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error('VITE_WALLET_URL must be a valid absolute HTTPS origin.');
+  }
+  if (url.protocol !== 'https:') {
+    throw new Error('VITE_WALLET_URL must use HTTPS.');
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw new Error('VITE_WALLET_URL cannot contain credentials.');
+  }
+  if ((url.pathname !== '' && url.pathname !== '/') || url.search !== '' || url.hash !== '') {
+    throw new Error('VITE_WALLET_URL must be an origin without a path, query string, or fragment.');
+  }
+  if (url.hostname === 'pages.dev' || url.hostname.endsWith('.pages.dev')) {
+    throw new Error('VITE_WALLET_URL cannot use a .pages.dev origin.');
+  }
+  return url.origin;
+}
+
+function getLocalDevWalletOrigin(): string {
+  const origin = globalThis.location?.origin;
+  if (origin && origin !== 'null') {
+    return origin;
+  }
+  return LOCAL_DEV_WALLET_FALLBACK_URL;
+}
+
+function resolveWalletUrl(): string {
+  const raw = (import.meta.env.VITE_WALLET_URL || '').trim();
+  if (raw.length > 0) {
+    try {
+      return normalizeWalletOrigin(raw);
+    } catch (error) {
+      console.warn('Invalid VITE_WALLET_URL configuration; falling back to default wallet URL:', error);
+    }
+  }
+  if (import.meta.env.DEV) {
+    return getLocalDevWalletOrigin();
+  }
+  return PROD_WALLET_URL;
 }
 
 /**
@@ -138,12 +200,8 @@ export function setConfiguredDwnEndpoints(endpoints: readonly string[]): string[
  * The public-facing wallet URL used by DWeb Connect handlers
  * and written into wallet records via the Connect module.
  *
- * Respects the VITE_PRODUCT_THEME env var so each themed variant
- * writes its own URL.
+ * Resolved from explicit `VITE_WALLET_URL` (validated HTTPS origin), falling
+ * back in local dev builds to `globalThis.location?.origin || 'http://localhost:5174'`
+ * and in non-dev builds to `https://wallet.enbox.id`.
  */
-export const WALLET_URL: string = (() => {
-  const theme = getProductTheme();
-  if (theme === 'blue') { return 'https://blue-enbox-wallet.pages.dev'; }
-  if (theme === 'orange') { return 'https://wallet.enbox.id'; }
-  return 'https://enbox-wallet.pages.dev';
-})();
+export const WALLET_URL: string = resolveWalletUrl();

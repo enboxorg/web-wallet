@@ -61,6 +61,7 @@ const mocks = vi.hoisted(() => ({
     id: 'agent-1',
     identity: { getDwnEndpoints: vi.fn() },
   },
+  ensureRegistrationForDids: vi.fn(),
   approveConnectRequest: vi.fn(),
   approveRedirectConnectRequest: vi.fn(),
   applyCrossDeviceGrants: vi.fn(),
@@ -192,6 +193,11 @@ vi.mock('../module-install', async (importOriginal) => ({
 vi.mock('@/enbox/blind-token-vault', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/enbox/blind-token-vault')>(),
   importMintCredits: mocks.importMintCredits,
+}));
+
+vi.mock('@/enbox/registration', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/enbox/registration')>(),
+  ensureRegistrationForDids: mocks.ensureRegistrationForDids,
 }));
 
 vi.mock('qr-scanner', () => ({
@@ -1264,6 +1270,59 @@ describe('AppConnectPage', () => {
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.identities.permissionHistory('did:dht:fresh') });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.identities.modules('did:dht:fresh') });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.identities.activity('did:dht:fresh') });
+    });
+
+    it('threads edited Network options through vault creation, agent registration, and identity creation', async () => {
+      setPageUrl(DEEP_LINK_FRAGMENT);
+      const agentWithRegistration = {
+        ...mocks.agent,
+        agentDid: { uri: 'did:dht:agent' },
+        rpc: { getServerInfo: vi.fn() },
+        sync: { refreshIdentityRouting: vi.fn(async () => {}) },
+      };
+      mocks.connectVault.mockImplementation(async () => {
+        useAuthStore.setState({ agent: agentWithRegistration as never, firstTime: false });
+        return 'recovery phrase words';
+      });
+      mocks.ensureRegistrationForDids.mockResolvedValue(undefined);
+      vi.stubEnv('VITE_WALLET_ENV', 'dev');
+      try {
+        renderWithProviders(<AppConnectPage standalone />, {
+          initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}`,
+        });
+
+        const create = await screen.findByRole('button', { name: /create wallet & connect/i });
+        expect(screen.getByText(/ephemeral and may be wiped/i)).toBeInTheDocument();
+
+        const toggle = screen.getByRole('button', { name: /network options/i });
+        expect(toggle).toHaveAttribute('aria-expanded', 'false');
+        fireEvent.click(toggle);
+
+        const input = screen.getByLabelText('DWN endpoint 1');
+        fireEvent.change(input, { target: { value: 'http://remote.invalid' } });
+        expect(create).toBeDisabled();
+
+        fireEvent.change(input, { target: { value: 'https://dev.dwn.enbox.id/' } });
+        expect(create).toBeEnabled();
+        fireEvent.click(create);
+
+        expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
+        expect(mocks.connectVault).toHaveBeenCalledWith(
+          'wrapped-vault-password',
+          ['https://dev.dwn.enbox.id'],
+        );
+        expect(mocks.ensureRegistrationForDids).toHaveBeenCalledWith(
+          agentWithRegistration,
+          ['https://dev.dwn.enbox.id'],
+          ['did:dht:agent'],
+        );
+        expect(mocks.autoCreateIdentity).toHaveBeenCalledWith(
+          agentWithRegistration,
+          ['https://dev.dwn.enbox.id'],
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
 
     it('leaves Authorizing with an error if the wallet locks before approval begins', async () => {
