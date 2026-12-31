@@ -20,7 +20,7 @@ import {
   type BlindTokenTenantQuotaStatus,
 } from '@/enbox/registration';
 import type { InvitePreview } from '@/lib/blind-tokens';
-import { evaluateCreditNeeds, formatEndpointHost } from '@/lib/dwn-gate';
+import { evaluateCreditNeeds, formatEndpointHost, hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
 import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 import { claimInviteForShortfall } from '@/features/connect/starter-storage-handoff';
 
@@ -429,7 +429,7 @@ function EditIdentityForm({ did }: { did: string }) {
               <TermsOfServiceBox termsEndpoints={gates.termsEndpoints} acceptedHashes={gates.acceptedTerms} disabled={updateProfile.isPending || updateEndpoints.isPending || savingEndpoints} onToggle={(ep, hash, acc) => { setEndpointError(null); gates.toggleTerms(ep, hash, acc); }} />
             )}
             {endpointsChanged && !creditBlock && creditNeeds.shortfall > 0 && (
-              <StarterStorageInviteBox blindEndpointCount={creditNeeds.shortfall} hint={`Adding these cloud nodes needs ${creditNeeds.totalNeeded} credit${creditNeeds.totalNeeded === 1 ? '' : 's'} (${creditNeeds.coveredCredits} in vault; ${creditNeeds.shortfall} more needed).`} inviteCode={inviteCode} onInviteCodeChange={(code) => { setInviteCode(code); setEndpointError(null); }} preview={invitePreview} onPreviewChange={setInvitePreview} />
+              <StarterStorageInviteBox blindEndpointCount={creditNeeds.shortfall} creditEndpoints={unregisteredCreditEndpoints} hint={`Adding these ${hasEnboxCloudEndpoint(unregisteredCreditEndpoints) ? 'cloud' : 'DWN'} nodes needs ${creditNeeds.totalNeeded} credit${creditNeeds.totalNeeded === 1 ? '' : 's'} (${creditNeeds.coveredCredits} in vault; ${creditNeeds.shortfall} more needed).`} inviteCode={inviteCode} onInviteCodeChange={(code) => { setInviteCode(code); setEndpointError(null); }} preview={invitePreview} onPreviewChange={setInvitePreview} />
             )}
             {endpointError && <p className="text-sm text-error" role="alert">{endpointError}</p>}
           </Card>

@@ -243,6 +243,7 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
             {!creditBlock && gates.creditEndpoints.length > 0 && (
               <StarterStorageInviteBox
                 blindEndpointCount={gates.requiredCredits}
+                creditEndpoints={gates.creditEndpoints}
                 inviteCode={inviteCode}
                 onInviteCodeChange={(code) => {
                   setInviteCode(code);

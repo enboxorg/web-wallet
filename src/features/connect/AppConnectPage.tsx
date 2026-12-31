@@ -90,6 +90,7 @@ import {
   isDevWallet,
   normalizeDwnEndpoints,
 } from '@/lib/dwn-endpoints';
+import { hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
 import { sanitizeDisplayText } from '@/lib/display-text';
 import { autoCreateIdentity } from '@/lib/auto-identity';
 import {
@@ -1541,6 +1542,8 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                     {!creditBlock && (
                       <StarterStorageOnboardingSection
                         blindEndpointCount={blindEndpoints.length}
+                        creditEndpoints={blindEndpoints}
+                        inConnectFlow
                         requiredCredits={onboardGates.requiredCredits}
                         starterStorageMbPerNode={remoteStarter?.storageMbPerNode}
                         appLabel={displayAppName ?? 'app'}
@@ -1659,13 +1662,25 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                     : authenticationOnly ? 'Sign in' : 'Approve'}
                 </Button>
               )}
-              hint={onboardingSupported && getOnboardingDecisionHint({
-                intro: `New here? This sets up a wallet and profile on this phone, then connects it to ${displayAppName ?? 'the app'}.`,
-                needsInvite: blindEndpoints.length > 0 && !remoteStarter,
-                needsTerms: onboardGates.termsEndpoints.length > 0,
-                isChecking: onboardGates.isChecking,
-                hasGateError: Boolean(onboardGateAlert),
-              })}
+              hint={onboardingSupported && (() => {
+                const manualInviteRequired = blindEndpoints.length > 0 && !remoteStarter;
+                const hasValidatedInvite = manualInviteRequired
+                  && Boolean(
+                    starterInvitePreview?.valid
+                      && starterInvitePreview.remainingUses > 0
+                      && starterInvitePreview.credits >= onboardGates.requiredCredits,
+                  );
+                return getOnboardingDecisionHint({
+                  intro: `New here? This sets up a wallet and profile on this phone, then connects it to ${displayAppName ?? 'the app'}.`,
+                  needsInvite: manualInviteRequired && !hasValidatedInvite,
+                  hasValidatedInvite,
+                  needsTerms: onboardGates.unacceptedTerms,
+                  hasAcceptedTerms: onboardGates.termsEndpoints.length > 0 && !onboardGates.unacceptedTerms,
+                  isEnboxCloudCredit: hasEnboxCloudEndpoint(blindEndpoints),
+                  isChecking: onboardGates.isChecking,
+                  hasGateError: Boolean(onboardGateAlert),
+                });
+              })()}
             />
           )}
         </div>

@@ -9,7 +9,7 @@ import { useAuthStore } from '@/stores/auth-store';
 import { useBlobUrl } from '@/enbox/hooks/use-blob-url';
 import { getVaultSummary, type BlindTokenVaultSummary } from '@/enbox/blind-token-vault';
 import type { InvitePreview } from '@/lib/blind-tokens';
-import { evaluateCreditNeeds } from '@/lib/dwn-gate';
+import { evaluateCreditNeeds, hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
 import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 import { claimInviteForShortfall } from '@/features/connect/starter-storage-handoff';
 import { generateName, generateAvatar, generateBanner } from '@/lib/identity-generators';
@@ -252,7 +252,7 @@ export default function CreateIdentityPage() {
             {gateAlert && <p className="text-sm text-error" role="alert">{gateAlert}</p>}
             <TermsOfServiceBox termsEndpoints={gates.termsEndpoints} acceptedHashes={gates.acceptedTerms} disabled={submitBusy} onToggle={(ep, hash, acc) => { setSubmitError(null); gates.toggleTerms(ep, hash, acc); }} />
             {!creditBlock && creditNeeds.shortfall > 0 && (
-              <StarterStorageInviteBox blindEndpointCount={creditNeeds.shortfall} hint={`Creating a profile on these cloud nodes needs ${creditNeeds.totalNeeded} credit${creditNeeds.totalNeeded === 1 ? '' : 's'} (${creditNeeds.coveredCredits} in vault; ${creditNeeds.shortfall} more needed).`} inviteCode={inviteCode} onInviteCodeChange={(code) => { setInviteCode(code); setSubmitError(null); }} preview={invitePreview} onPreviewChange={setInvitePreview} />
+              <StarterStorageInviteBox blindEndpointCount={creditNeeds.shortfall} creditEndpoints={gates.creditEndpoints} hint={`Creating a profile on these ${hasEnboxCloudEndpoint(gates.creditEndpoints) ? 'cloud' : 'DWN'} nodes needs ${creditNeeds.totalNeeded} credit${creditNeeds.totalNeeded === 1 ? '' : 's'} (${creditNeeds.coveredCredits} in vault; ${creditNeeds.shortfall} more needed).`} inviteCode={inviteCode} onInviteCodeChange={(code) => { setInviteCode(code); setSubmitError(null); }} preview={invitePreview} onPreviewChange={setInvitePreview} />
             )}
           </Card>
         </section>

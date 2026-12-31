@@ -95,6 +95,7 @@ const mocks = vi.hoisted(() => ({
       metadata: { name: 'Alice' },
     },
   ] as any[],
+  dwnEndpoints: ['https://dwn.example'],
 }));
 
 function returnApprovedRequest<T extends object>(_selectedDid: string, request: T): Promise<T> {
@@ -115,7 +116,7 @@ vi.mock('@/enbox/hooks/use-auth', () => ({
     unlock: vi.fn(),
     restore: vi.fn(),
     lock: vi.fn(),
-    dwnEndpoints: ['https://dwn.example'],
+    dwnEndpoints: mocks.dwnEndpoints,
     error: null,
     isLoading: false,
   }),
@@ -1466,6 +1467,9 @@ describe('AppConnectPage', () => {
             keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-example:storage-50mb-1yr:2026-Q4', aud: 'dwn-example', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
           }), { status: 200 });
         }
+        if (url === 'https://mint.enbox.id/v1/invites/info') {
+          return new Response(JSON.stringify({ valid: true, credits: 2, remainingUses: 1, expiresAt: null }), { status: 200 });
+        }
         if (url.endsWith('/registration/terms-of-service')) {
           return new Response('Relay node Terms v1', { status: 200 });
         }
@@ -1494,12 +1498,32 @@ describe('AppConnectPage', () => {
 
         mode = 'invite';
         setPageUrl(DEEP_LINK_FRAGMENT);
-        const utils = renderWithProviders(<AppConnectPage />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
+        const { unmount: unmountThirdParty } = renderWithProviders(<AppConnectPage />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
         expect(await screen.findByPlaceholderText(/ENBOX-/i)).toBeInTheDocument();
+        expect(screen.queryByText(/Nothing else to fill in/i)).not.toBeInTheDocument();
+        expect(screen.getByText(/Enter your invite code above to activate storage credits/i)).toBeInTheDocument();
+        expect(screen.getByText(/Storage credits for these nodes require an invite code from their operator/i)).toBeInTheDocument();
+        expect(screen.queryByText(/Enbox Cloud/i)).not.toBeInTheDocument();
+        expect(screen.queryByText(/invite portal/i)).not.toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: /dev-wallet/i })).not.toBeInTheDocument();
+        unmountThirdParty();
+
+        mocks.dwnEndpoints = ['https://cf-east.dwn.enbox.id'];
+        setPageUrl(DEEP_LINK_FRAGMENT);
+        const utils = renderWithProviders(<AppConnectPage />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
+        const inviteInput = await screen.findByPlaceholderText(/ENBOX-/i);
         expect(screen.queryByText(/Nothing else to fill in/i)).not.toBeInTheDocument();
         expect(screen.getByText(/Enter your invite code above to activate Enbox Cloud storage/i)).toBeInTheDocument();
         expect(screen.getByText(/invite portal is coming soon/i)).toBeInTheDocument();
+        expect(screen.getByText(/switch endpoints in Network options or return to the app and choose Enbox Dev/i)).toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: /dev-wallet/i })).not.toBeInTheDocument();
+
+        fireEvent.change(inviteInput, { target: { value: 'ENBOX-GOOD-CODE' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+        expect(await screen.findByText(/Everything above is ready — create your wallet to continue\./i)).toBeInTheDocument();
+        expect(screen.queryByText(/Enter your invite code above/i)).not.toBeInTheDocument();
         utils.unmount();
+        mocks.dwnEndpoints = ['https://dwn.example'];
 
         mode = 'tos';
         setPageUrl(DEEP_LINK_FRAGMENT);
@@ -1507,7 +1531,14 @@ describe('AppConnectPage', () => {
         expect(await screen.findByText('Relay node Terms v1')).toBeInTheDocument();
         expect(screen.queryByText(/Nothing else to fill in/i)).not.toBeInTheDocument();
         expect(screen.getByText(/Review and accept the node terms above, then create your wallet\./i)).toBeInTheDocument();
+
+        for (const box of screen.getAllByRole('checkbox')) {
+          fireEvent.click(box);
+        }
+        expect(await screen.findByText(/Everything above is ready — create your wallet to continue\./i)).toBeInTheDocument();
+        expect(screen.queryByText(/Review and accept the node terms above/i)).not.toBeInTheDocument();
       } finally {
+        mocks.dwnEndpoints = ['https://dwn.example'];
         fetchSpy.mockRestore();
       }
     });

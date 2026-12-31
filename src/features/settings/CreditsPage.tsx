@@ -512,7 +512,19 @@ export default function CreditsPage() {
               Mint blind credits without revealing which identity or DWN will later spend them.
             </p>
             <p className="mt-1.5 text-xs leading-relaxed text-text-tertiary">
-              Managed Enbox Cloud storage is invite-only during preview — an invite portal is coming soon. For free, no-invite development, use{' '}
+              {(() => {
+                let isEnboxCloudMint = false;
+                try {
+                  const host = new URL(vaultSummary?.mintUrl || DEFAULT_MINT_URL).hostname.toLowerCase();
+                  isEnboxCloudMint = host === 'mint.enbox.id' || host.endsWith('.mint.enbox.id');
+                } catch {
+                  isEnboxCloudMint = false;
+                }
+                return isEnboxCloudMint
+                  ? 'Managed Enbox Cloud storage is invite-only during preview — an invite portal is coming soon.'
+                  : 'Storage credits for this mint require an invite code from its operator.';
+              })()}{' '}
+              For free, no-invite development, use{' '}
               <a
                 href="https://dev-wallet.enbox.id"
                 target="_blank"

@@ -60,6 +60,7 @@ const mocks = vi.hoisted(() => {
         metadata: { name: 'Alice' },
       },
     ] as any[],
+    dwnEndpoints: ['https://dwn.example'],
   };
 });
 
@@ -77,7 +78,7 @@ vi.mock('@/enbox/hooks/use-auth', () => ({
     unlock: vi.fn(),
     restore: vi.fn(),
     lock: vi.fn(),
-    dwnEndpoints: ['https://dwn.example'],
+    dwnEndpoints: mocks.dwnEndpoints,
     error: null,
     isLoading: false,
   }),
@@ -1443,6 +1444,9 @@ describe('DWebConnectPage', () => {
           keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-example:storage-50mb-1yr:2026-Q4', aud: 'dwn-example', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
         }), { status: 200 });
       }
+      if (url === 'https://mint.enbox.id/v1/invites/info') {
+        return new Response(JSON.stringify({ valid: true, credits: 2, remainingUses: 1, expiresAt: null }), { status: 200 });
+      }
       if (url.endsWith('/registration/terms-of-service')) {
         return new Response('Popup node Terms v1', { status: 200 });
       }
@@ -1469,22 +1473,49 @@ describe('DWebConnectPage', () => {
       expect(await screen.findByText(/Nothing else to fill in\./i)).toBeInTheDocument();
       view.unmount();
 
-      // 2. Blind-token invite required -> hides "Nothing else to fill in.", shows invite guidance + coming-soon note.
+      // 2. Third-party blind-token node -> generic credit wording (no Enbox Cloud / invite portal / new-tab link).
       mode = 'invite';
-      const utils = render(<DWebConnectPage />);
+      const { unmount: unmountThirdParty } = render(<DWebConnectPage />);
       expect(await screen.findByPlaceholderText(/ENBOX-/i)).toBeInTheDocument();
+      expect(screen.queryByText(/Nothing else to fill in/i)).not.toBeInTheDocument();
+      expect(screen.getByText(/Enter your invite code above to activate storage credits/i)).toBeInTheDocument();
+      expect(screen.getByText(/Storage credits for these nodes require an invite code from their operator/i)).toBeInTheDocument();
+      expect(screen.queryByText(/Enbox Cloud/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/invite portal/i)).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: /dev-wallet/i })).not.toBeInTheDocument();
+      unmountThirdParty();
+
+      // 3. Enbox Cloud blind-token node -> Enbox Cloud + invite portal wording, no new-tab link, and updates hint once validated.
+      mocks.dwnEndpoints = ['https://cf-east.dwn.enbox.id'];
+      const utils = render(<DWebConnectPage />);
+      const inviteInput = await screen.findByPlaceholderText(/ENBOX-/i);
       expect(screen.queryByText(/Nothing else to fill in/i)).not.toBeInTheDocument();
       expect(screen.getByText(/Enter your invite code above to activate Enbox Cloud storage/i)).toBeInTheDocument();
       expect(screen.getByText(/invite portal is coming soon/i)).toBeInTheDocument();
-      utils.unmount();
+      expect(screen.getByText(/switch endpoints in Network options or return to the app and choose Enbox Dev/i)).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: /dev-wallet/i })).not.toBeInTheDocument();
 
-      // 3. ToS required -> hides "Nothing else to fill in.", shows node terms guidance.
+      fireEvent.change(inviteInput, { target: { value: 'ENBOX-GOOD-CODE' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+      expect(await screen.findByText(/Everything above is ready — create your wallet to continue\./i)).toBeInTheDocument();
+      expect(screen.queryByText(/Enter your invite code above/i)).not.toBeInTheDocument();
+      utils.unmount();
+      mocks.dwnEndpoints = ['https://dwn.example'];
+
+      // 4. ToS required -> hides "Nothing else to fill in.", and updates hint once accepted.
       mode = 'tos';
       render(<DWebConnectPage />);
       expect(await screen.findByText('Popup node Terms v1')).toBeInTheDocument();
       expect(screen.queryByText(/Nothing else to fill in/i)).not.toBeInTheDocument();
       expect(screen.getByText(/Review and accept the node terms above, then create your wallet\./i)).toBeInTheDocument();
+
+      for (const box of screen.getAllByRole('checkbox')) {
+        fireEvent.click(box);
+      }
+      expect(await screen.findByText(/Everything above is ready — create your wallet to continue\./i)).toBeInTheDocument();
+      expect(screen.queryByText(/Review and accept the node terms above/i)).not.toBeInTheDocument();
     } finally {
+      mocks.dwnEndpoints = ['https://dwn.example'];
       fetchSpy.mockRestore();
     }
   });

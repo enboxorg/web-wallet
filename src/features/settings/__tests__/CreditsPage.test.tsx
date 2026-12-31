@@ -409,8 +409,8 @@ describe('CreditsPage', () => {
     expect(mocks.refreshIdentityRouting).toHaveBeenCalledWith('did:dht:alice00000000000000000000000000');
   });
 
-  it('shows invite-only coming-soon guidance and a safe dev-wallet.enbox.id link in Claim invite', async () => {
-    renderWithProviders(<CreditsPage />);
+  it('shows invite-only coming-soon guidance for Enbox Cloud mint and generic operator guidance for third-party mints', async () => {
+    const view = renderWithProviders(<CreditsPage />);
 
     expect(
       await screen.findByText(/invite-only during preview — an invite portal is coming soon/i),
@@ -420,5 +420,23 @@ describe('CreditsPage', () => {
     expect(devLink).toHaveAttribute('href', 'https://dev-wallet.enbox.id');
     expect(devLink).toHaveAttribute('target', '_blank');
     expect(devLink).toHaveAttribute('rel', 'noopener noreferrer');
+    view.unmount();
+
+    mocks.getVaultSummary.mockResolvedValue({
+      mintUrl: 'https://mint.example.com',
+      totalCredits: 0,
+      mintTokenCount: 0,
+      expiredMintTokenCount: 0,
+      denominations: [],
+      serviceTokenCounts: {},
+      totalServiceTokenCount: 0,
+    });
+    renderWithProviders(<CreditsPage />);
+
+    expect(
+      await screen.findByText(/Storage credits for this mint require an invite code from its operator/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Enbox Cloud/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/invite portal/i)).not.toBeInTheDocument();
   });
 });
