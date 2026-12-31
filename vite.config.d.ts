@@ -18,5 +18,6 @@ export interface HostedBuildEnvResult {
  * is false and `VITE_WALLET_ENV` is unset) retain the default local fallback.
  */
 export declare function validateHostedBuildEnv(env: Record<string, string | undefined>, options?: HostedBuildEnvOptions): HostedBuildEnvResult;
+export declare function isHostedBuildEnvironment(env: Record<string, string | undefined>): boolean;
 declare const _default: import("vite").UserConfigFnObject;
 export default _default;

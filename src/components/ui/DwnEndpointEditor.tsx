@@ -104,7 +104,6 @@ export function NetworkOptionsDisclosure({
   className,
 }: NetworkOptionsDisclosureProps) {
   const [open, setOpen] = useState(defaultOpen);
-  const endpointsInvalid = getDwnEndpointValidationError(endpoints) !== null;
 
   return (
     <div className={cn('w-full', className)}>
@@ -126,11 +125,6 @@ export function NetworkOptionsDisclosure({
             your DID and traffic metadata.
           </p>
           <DwnEndpointEditor endpoints={endpoints} onChange={onChange} />
-          {endpointsInvalid && (
-            <p className="mt-2 text-xs text-error" role="alert">
-              Fix the endpoint list to continue.
-            </p>
-          )}
         </div>
       )}
     </div>

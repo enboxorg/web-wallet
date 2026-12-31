@@ -192,6 +192,15 @@ export function validateHostedBuildEnv(
   };
 }
 
+export function isHostedBuildEnvironment(env: Record<string, string | undefined>): boolean {
+  return (
+    env.CI === 'true'
+    || env.CI === '1'
+    || env.GITHUB_ACTIONS === 'true'
+    || env.CF_PAGES === '1'
+  );
+}
+
 function resolveProductBrand(theme: string | undefined): 'blue' | 'orange' | 'rose' {
   if (theme === 'blue') return 'blue';
   if (theme === 'orange') return 'orange';
@@ -203,7 +212,7 @@ export default defineConfig(({ command, mode }) => {
   const brand = resolveProductBrand(env.VITE_PRODUCT_THEME);
   const isCiProductionBuild = command === 'build'
     && mode === 'production'
-    && (env.CI === 'true' || env.GITHUB_ACTIONS === 'true');
+    && isHostedBuildEnvironment(env);
   const { connectServerUrl } = validateHostedBuildEnv(env, {
     requireHostedEnv: isCiProductionBuild,
   });

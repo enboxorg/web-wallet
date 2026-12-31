@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { validateHostedBuildEnv } from '../../../vite.config';
+import { isHostedBuildEnvironment, validateHostedBuildEnv } from '../../../vite.config';
 import { STORAGE_KEYS } from '../constants';
 import {
   DEFAULT_DWN_ENDPOINTS,
@@ -275,13 +275,22 @@ describe('validateHostedBuildEnv (vite.config.ts)', () => {
     });
   });
 
-  it('allows local builds without VITE_WALLET_ENV but fails CI production builds when missing', () => {
+  it('allows local builds without VITE_WALLET_ENV but fails CI/CF Pages production builds when missing', () => {
+    expect(isHostedBuildEnvironment({})).toBe(false);
+    expect(isHostedBuildEnvironment({ CI: 'true' })).toBe(true);
+    expect(isHostedBuildEnvironment({ CI: '1' })).toBe(true);
+    expect(isHostedBuildEnvironment({ GITHUB_ACTIONS: 'true' })).toBe(true);
+    expect(isHostedBuildEnvironment({ CF_PAGES: '1' })).toBe(true);
+
     expect(validateHostedBuildEnv({})).toEqual({
       connectServerUrl: 'https://cf-east.dwn.enbox.id/connect',
     });
-    expect(() => validateHostedBuildEnv({}, { requireHostedEnv: true })).toThrow(
-      /VITE_WALLET_ENV .* required/,
-    );
+    expect(() =>
+      validateHostedBuildEnv({}, { requireHostedEnv: isHostedBuildEnvironment({ CF_PAGES: '1' }) }),
+    ).toThrow(/VITE_WALLET_ENV .* required/);
+    expect(() =>
+      validateHostedBuildEnv({}, { requireHostedEnv: isHostedBuildEnvironment({ CI: '1' }) }),
+    ).toThrow(/VITE_WALLET_ENV .* required/);
   });
 
   it.each([
