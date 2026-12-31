@@ -971,6 +971,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   type AppOnboardingFundingBase = {
     endpoints: string[];
     blindEndpoints: string[];
+    creditsPerBlockRound: number;
     registrationOptions?: { serverInfoByEndpoint?: Record<string, any>; acceptedTermsHashesByEndpoint?: Record<string, string> };
   };
 
@@ -988,6 +989,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     const base: AppOnboardingFundingBase = {
       endpoints: snapshot.confirmedEndpoints,
       blindEndpoints: snapshot.creditEndpoints,
+      creditsPerBlockRound: snapshot.requiredCredits,
       registrationOptions,
     };
     const resolvedBlindEndpoints = snapshot.creditEndpoints;
@@ -1002,7 +1004,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     if (resolvedRemoteStarter && starterHandoffToken) return { ...base, source: 'remote', token: starterHandoffToken, blindEndpointsCount: resolvedBlindEndpoints.length };
     if (snapshot.incompatibleMintMessage) throw new Error(snapshot.incompatibleMintMessage);
     try {
-      const validated = await validateStarterInviteCode({ inviteCode: starterInviteCode, blindEndpointsCount: resolvedBlindEndpoints.length, cachedPreview: starterInvitePreview });
+      const validated = await validateStarterInviteCode({ inviteCode: starterInviteCode, blindEndpointsCount: snapshot.requiredCredits, cachedPreview: starterInvitePreview });
       setStarterInvitePreview(validated.preview);
       return { ...base, source: 'manual', inviteCode: validated.inviteCode, blindEndpointsCount: resolvedBlindEndpoints.length };
     } catch (err) { setStarterInvitePreview(null); throw err; }
@@ -1044,6 +1046,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     const storageBlocksPerEndpoint = await applyOnboardingStorageFunding({
       agent: liveAgent, dwnEndpoints: targetEndpoints,
       blindEndpointsCount: funding.blindEndpointsCount, blindEndpoints: funding.blindEndpoints,
+      creditsPerBlockRound: funding.creditsPerBlockRound,
       funding: remoteClaim
         ? { source: 'tokens', claim: remoteClaim }
         : funding.source === 'manual' ? { source: 'invite', inviteCode: funding.inviteCode } : { source: 'none' },
@@ -1535,6 +1538,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                     {!manualIncompatibleMint && (
                       <StarterStorageOnboardingSection
                         blindEndpointCount={blindEndpoints.length}
+                        requiredCredits={onboardGates.requiredCredits}
                         starterStorageMbPerNode={remoteStarter?.storageMbPerNode}
                         appLabel={displayAppName ?? 'app'}
                         inviteCode={starterInviteCode}

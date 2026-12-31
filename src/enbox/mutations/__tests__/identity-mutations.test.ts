@@ -699,8 +699,41 @@ describe('identity mutations', () => {
     );
     try {
       await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://fallback.example'] }))
-        .rejects.toThrow(/Storage credits are required/i);
+        .rejects.toThrow(/Insufficient credits/i);
     } finally { fallbackSpy.mockRestore(); }
+    expect(agent.identity.create).not.toHaveBeenCalled();
+
+    // Finding #3: 2-credit mint tariff with only 1 credit in vault fails preflight BEFORE identity.create (0 leaked DIDs).
+    const { BLIND_TOKENS_SECRET_KEY } = await import('../../blind-token-vault');
+    const vaultBytes = new TextEncoder().encode(JSON.stringify({
+      version: 1, mintUrl: 'https://mint.enbox.id',
+      mintCredits: [{ kid: 'mint:c1:2026-Q4', msg: 'm1', sig: 's1', credits: 1, addedAt: '2026-11-23T00:00:00.000Z' }],
+      serviceTokens: {},
+    }));
+    agent.secrets.get.mockImplementation(async (k: string) => (k === BLIND_TOKENS_SECRET_KEY ? vaultBytes : undefined));
+    agent.rpc.getServerInfo.mockResolvedValueOnce({
+      registrationRequirements: ['blind-token-v1'],
+      blindToken: {
+        audience: 'dwn-expensive', issuerUrls: ['https://mint.enbox.id'],
+        units: [{ unit: 'storage-100mb-1yr', bytes: 104_857_600, durationSeconds: 31_536_000 }],
+      },
+    });
+    const tariffSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).endsWith('/.well-known/mint-config.json')) {
+        return new Response(JSON.stringify({
+          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+          mintDenominations: [{ unit: 'c1', credits: 1 }],
+          tariffs: [{ aud: 'dwn-expensive', unit: 'storage-100mb-1yr', credits: 2 }],
+          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-expensive:storage-100mb-1yr:2026-Q4', aud: 'dwn-expensive', unit: 'storage-100mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
+        }), { status: 200 });
+      }
+      return new Response('missing', { status: 404 });
+    });
+    try {
+      await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://expensive.example'] }))
+        .rejects.toThrow(/Insufficient credits: need 2, have 1/i);
+    } finally { tariffSpy.mockRestore(); }
     expect(agent.identity.create).not.toHaveBeenCalled();
   });
 });

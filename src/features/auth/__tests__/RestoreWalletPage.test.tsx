@@ -130,7 +130,7 @@ describe('RestoreWalletPage', () => {
     render(<RestoreWalletPage onRestore={vi.fn()} isLoading={false} error={null} />);
     await user.click(screen.getByRole('button', { name: 'Submit phrase' }));
     await user.click(screen.getByRole('button', { name: 'Enter replacement endpoints' }));
-    expect(await screen.findAllByText('Open')).toHaveLength(2);
+    expect(await screen.findAllByText('No signup method advertised')).toHaveLength(2);
 
     slow = true;
     await user.click(screen.getByRole('button', { name: 'Continue' }));

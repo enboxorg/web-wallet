@@ -549,8 +549,21 @@ export async function finalizeBlindToken(
   };
 }
 
-async function readErrorPayload(res: Response): Promise<{ code?: string; detail: string }> {
-  const text = typeof res.text === 'function' ? await res.text() : '';
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e); },
+    );
+  });
+}
+
+async function readErrorPayload(res: Response, signal?: AbortSignal): Promise<{ code?: string; detail: string }> {
+  const text = typeof res.text === 'function' ? await raceAbort(res.text(), signal) : '';
   try {
     const parsed = JSON.parse(text) as { message?: string; detail?: string; code?: string };
     return {
@@ -565,17 +578,21 @@ async function readErrorPayload(res: Response): Promise<{ code?: string; detail:
 export async function fetchMintConfig(
   mintUrl: string = DEFAULT_MINT_URL,
   fetchFn: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<MintConfigDocument> {
   const validatedMintUrl = validateBlindTokenServiceUrl(mintUrl, 'Mint URL');
-  const res = await fetchFn(`${validatedMintUrl}/.well-known/mint-config.json`);
+  const res = await raceAbort(
+    signal ? fetchFn(`${validatedMintUrl}/.well-known/mint-config.json`, { signal }) : fetchFn(`${validatedMintUrl}/.well-known/mint-config.json`),
+    signal,
+  );
   if (!res.ok) {
-    const err = await readErrorPayload(res);
+    const err = await readErrorPayload(res, signal);
     throw new BlindTokenHttpError(
       `Failed to fetch mint config (${res.status}): ${err.detail}`,
       { status: res.status, code: err.code, detail: err.detail },
     );
   }
-  return (await res.json()) as MintConfigDocument;
+  return (await raceAbort(res.json(), signal)) as MintConfigDocument;
 }
 
 export async function previewInvite(params: {
@@ -731,6 +748,7 @@ export async function exchangeTokens(params: {
   targetOutputs?: readonly ExchangeTargetRequest[];
   config?: MintConfigDocument;
   fetchFn?: typeof fetch;
+  signal?: AbortSignal;
 }): Promise<{ tokens: BlindToken[]; change: BlindToken[]; config: MintConfigDocument }> {
   if (params.inputs.length === 0) {
     throw new Error('exchangeTokens requires at least one input token');
@@ -743,7 +761,7 @@ export async function exchangeTokens(params: {
 
   const fetchFn = params.fetchFn ?? fetch;
   const mintUrl = resolveMintUrl(undefined, params.mintUrl);
-  const config = params.config ?? (await fetchMintConfig(mintUrl, fetchFn));
+  const config = params.config ?? (await fetchMintConfig(mintUrl, fetchFn, params.signal));
 
   let inputCredits = 0;
   for (const input of params.inputs) {
@@ -797,23 +815,27 @@ export async function exchangeTokens(params: {
     throw new Error('exchangeTokens requires at least one requested output or change output');
   }
 
-  const res = await fetchFn(`${mintUrl}/v1/exchange`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      inputs: params.inputs,
-      outputs: allSlots.map((s) => s.request),
+  const res = await raceAbort(
+    fetchFn(`${mintUrl}/v1/exchange`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        inputs: params.inputs,
+        outputs: allSlots.map((s) => s.request),
+      }),
+      ...(params.signal ? { signal: params.signal } : {}),
     }),
-  });
+    params.signal,
+  );
   if (!res.ok) {
-    const err = await readErrorPayload(res);
+    const err = await readErrorPayload(res, params.signal);
     throw new BlindTokenHttpError(
       `Token exchange failed (${res.status}): ${err.detail}`,
       { status: res.status, code: err.code, detail: err.detail },
     );
   }
 
-  const body = (await res.json()) as { signatures: BlindSignatureItem[] };
+  const body = (await raceAbort(res.json(), params.signal)) as { signatures: BlindSignatureItem[] };
   const allTokens = await finalizeSlots(allSlots, body.signatures);
 
   return {
@@ -931,27 +953,32 @@ export async function postBlindTokenRegistration(params: {
   did: string;
   blindTokens: readonly BlindToken[];
   fetchFn?: typeof fetch;
+  signal?: AbortSignal;
 }): Promise<DwnRegistrationBlindTokenResult> {
   const registrationUrl = validateBlindTokenServiceUrl(params.registrationUrl, 'registrationUrl', {
     allowQuery: true,
   });
   const fetchFn = params.fetchFn ?? fetch;
-  const res = await fetchFn(registrationUrl, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      registrationData: { did: params.did },
-      blindTokens: params.blindTokens,
+  const res = await raceAbort(
+    fetchFn(registrationUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        registrationData: { did: params.did },
+        blindTokens: params.blindTokens,
+      }),
+      ...(params.signal ? { signal: params.signal } : {}),
     }),
-  });
+    params.signal,
+  );
   if (!res.ok) {
-    const err = await readErrorPayload(res);
+    const err = await readErrorPayload(res, params.signal);
     throw new BlindTokenHttpError(
       `DWN blind-token registration failed (${res.status}): ${err.detail}`,
       { status: res.status, code: err.code, detail: err.detail },
     );
   }
-  return (await res.json()) as DwnRegistrationBlindTokenResult;
+  return (await raceAbort(res.json(), params.signal)) as DwnRegistrationBlindTokenResult;
 }
 
 async function resolveDidSigner(agent: DidPopAgentLike, didUri: string): Promise<DidSignerLike> {
@@ -1027,6 +1054,7 @@ export async function fetchEndpointQuota(params: {
   agent?: DidPopAgentLike;
   fetchFn?: typeof fetch;
   nowMs?: number;
+  signal?: AbortSignal;
 }): Promise<DwnQuotaResponse> {
   const fetchFn = params.fetchFn ?? fetch;
   const endpoint = validateBlindTokenServiceUrl(params.endpoint, 'DWN endpoint');
@@ -1045,16 +1073,20 @@ export async function fetchEndpointQuota(params: {
     nowMs: params.nowMs,
   });
 
-  const res = await fetchFn(url, {
-    method: 'GET',
-    headers: { authorization: authHeader },
-  });
+  const res = await raceAbort(
+    fetchFn(url, {
+      method: 'GET',
+      headers: { authorization: authHeader },
+      ...(params.signal ? { signal: params.signal } : {}),
+    }),
+    params.signal,
+  );
   if (!res.ok) {
-    const err = await readErrorPayload(res);
+    const err = await readErrorPayload(res, params.signal);
     throw new BlindTokenHttpError(
       `Failed to fetch storage quota (${res.status}): ${err.detail}`,
       { status: res.status, code: err.code, detail: err.detail },
     );
   }
-  return (await res.json()) as DwnQuotaResponse;
+  return (await raceAbort(res.json(), params.signal)) as DwnQuotaResponse;
 }

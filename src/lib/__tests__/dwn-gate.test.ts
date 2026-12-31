@@ -102,7 +102,7 @@ describe('dwn-gate', () => {
     expect(powTos.status).toBe('ready');
     expect(powTos.kind).toBe('proof-of-work');
     expect(powTos.termsHash).toBe(hash);
-    expect(getEndpointBadges(powTos).map((b) => b.label)).toEqual(['Free', '+ Terms']);
+    expect(getEndpointBadges(powTos).map((b) => b.label)).toEqual(['Free (PoW)', '+ Terms']);
 
     const blindTos = await probeDwnEndpoint('https://blind-tos.example', { fetchFn: fetchMock as unknown as typeof fetch });
     expect(blindTos.kind).toBe('unsupported');
@@ -160,7 +160,50 @@ describe('dwn-gate', () => {
 
     expect(evaluateCreditNeeds(['https://east.example', 'https://west.example'], { 'https://east.example': east, 'https://west.example': west }, {
       mintUrl: 'https://mint.enbox.id', totalCredits: 1, serviceTokenCounts: {},
-    })).toEqual({ totalNeeded: 2, coveredCredits: 1, shortfall: 1, incompatibleMintMessage: null });
+    })).toEqual({
+      totalNeeded: 2, coveredCredits: 1, shortfall: 1, incompatibleMintMessage: null,
+      creditsPerEndpoint: { 'https://east.example': 1, 'https://west.example': 1 },
+    });
+
+    // Finding #3: 2-credit tariff with 1 available mint credit -> shortfall 1.
+    expect(evaluateCreditNeeds(['https://east.example'], { 'https://east.example': east }, {
+      mintUrl: 'https://mint.enbox.id', totalCredits: 1, serviceTokenCounts: {}, serviceTokensByUnit: {},
+    }, {
+      tariffs: { 'https://east.example': { unit: 'storage-50mb-1yr', creditsPerBlock: 2, mintUrl: 'https://mint.enbox.id' } },
+    })).toEqual({
+      totalNeeded: 2, coveredCredits: 1, shortfall: 1, incompatibleMintMessage: null,
+      creditsPerEndpoint: { 'https://east.example': 2 },
+    });
+
+    // Finding #3: Two endpoints sharing one audience with different supported units + shared universal mint credits.
+    const sharedA = {
+      audience: 'dwn-shared', issuerUrls: ['https://mint.enbox.id'],
+      units: [{ unit: 'unit-50mb', bytes: 50_000_000, durationSeconds: 31_536_000 }],
+      registrationUrl: 'https://a.example/registration', quotaUrl: 'https://a.example/registration/quota',
+    };
+    const sharedB = {
+      audience: 'dwn-shared', issuerUrls: ['https://mint.enbox.id'],
+      units: [{ unit: 'unit-100mb', bytes: 100_000_000, durationSeconds: 31_536_000 }],
+      registrationUrl: 'https://b.example/registration', quotaUrl: 'https://b.example/registration/quota',
+    };
+    expect(evaluateCreditNeeds(
+      ['https://a.example', 'https://b.example'],
+      { 'https://a.example': sharedA, 'https://b.example': sharedB },
+      {
+        mintUrl: 'https://mint.enbox.id', totalCredits: 1,
+        serviceTokenCounts: { 'dwn-shared': { count: 1, totalCredits: 2 } },
+        serviceTokensByUnit: { 'dwn-shared': { 'unit-50mb': 1 } },
+      },
+      {
+        tariffs: {
+          'https://a.example': { unit: 'unit-50mb', creditsPerBlock: 2, mintUrl: 'https://mint.enbox.id' },
+          'https://b.example': { unit: 'unit-100mb', creditsPerBlock: 3, mintUrl: 'https://mint.enbox.id' },
+        },
+      },
+    )).toEqual({
+      totalNeeded: 5, coveredCredits: 3, shortfall: 2, incompatibleMintMessage: null,
+      creditsPerEndpoint: { 'https://a.example': 2, 'https://b.example': 3 },
+    });
 
     const incompatible = evaluateCreditNeeds(['https://other.example'], { 'https://other.example': other }, null);
     expect(incompatible.shortfall).toBe(0);
@@ -168,7 +211,12 @@ describe('dwn-gate', () => {
 
     expect(getEndpointBadges({ raw: DEV_DWN_ENDPOINT, normalized: DEV_DWN_ENDPOINT, status: 'ready', kind: 'provider-auth', requiresTermsOfService: false }).map((b) => b.label)).toEqual(['Free']);
     expect(getEndpointBadges({ raw: 'https://other.example', normalized: 'https://other.example', status: 'ready', kind: 'provider-auth', requiresTermsOfService: false }).map((b) => b.label)).toEqual(['Provider sign-in']);
-    expect(getEndpointBadges({ raw: 'https://open.example', normalized: 'https://open.example', status: 'ready', kind: 'open', requiresTermsOfService: false }).map((b) => b.label)).toEqual(['Open']);
+    expect(getEndpointBadges({ raw: 'https://open.example', normalized: 'https://open.example', status: 'ready', kind: 'open', requiresTermsOfService: false }).map((b) => b.label)).toEqual(['No signup method advertised']);
     expect(getEndpointBadges({ raw: 'https://paid.example', normalized: 'https://paid.example', status: 'ready', kind: 'blind-token', requiresTermsOfService: false }).map((b) => b.label)).toEqual(['Invite / credits']);
+    expect(getEndpointBadges({
+      raw: 'https://mixed.example', normalized: 'https://mixed.example', status: 'ready', kind: 'proof-of-work',
+      requiresTermsOfService: false,
+      capabilities: { methods: ['proof-of-work'], requiresTermsOfService: false, hasNoAdvertisedRequirements: false, unknownRequirements: ['future-gate-v2'], isSupported: true },
+    }).map((b) => b.label)).toEqual(['Free (PoW)', 'Extra requirements']);
   });
 });

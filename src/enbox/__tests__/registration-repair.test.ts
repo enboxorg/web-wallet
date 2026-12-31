@@ -1,7 +1,13 @@
+import { createElement } from 'react';
 import type { SyncEvent } from '@enbox/agent';
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { sha256Hex } from '@/lib/dwn-gate';
+import { useAuthStore } from '@/stores/auth-store';
+import { useTermsRepairStore } from '@/stores/terms-repair-store';
+import { TermsUpdatePromptDialog } from '@/components/ui/TermsUpdatePromptDialog';
 import {
   isRepairableRegistrationFailure,
   repairRegistrationFromSyncEvent,
@@ -44,7 +50,14 @@ function createAgent() {
 describe('registration repair', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    useTermsRepairStore.getState().reset();
+    useAuthStore.setState({ agent: null });
     mocks.ensureRegistrationForDids.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    useTermsRepairStore.getState().reset();
   });
 
   it.each([
@@ -128,7 +141,7 @@ describe('registration repair', () => {
     const second = repairRegistrationFromSyncEvent(
       agent,
       repairFailedEvent(
-        'MessagesQuery failed: 401 Agreed terms-of-service is outdated.',
+        'MessagesQuery failed: 401 Not a registered tenant.',
         { remoteEndpoint: 'https://dwn-b.example' },
       ),
     );
@@ -170,5 +183,96 @@ describe('registration repair', () => {
 
     expect(mocks.ensureRegistrationForDids).not.toHaveBeenCalled();
     expect(agent.sync.refreshIdentityRouting).not.toHaveBeenCalled();
+  });
+
+  it('prompts once per (endpoint, termsHash) on outdated ToS for PoW and provider-auth, retries with accepted hash, and supports decline -> reopen recovery', async () => {
+    const powEp = 'https://pow-updated.example';
+    const provEp = 'https://prov-updated.example';
+    const powTerms = 'Updated PoW Terms v2';
+    const provTerms = 'Updated Provider Terms v2';
+    const powHash = await sha256Hex(powTerms);
+    const provHash = await sha256Hex(provTerms);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === `${powEp}/info`) return new Response(JSON.stringify({ registrationRequirements: ['proof-of-work-sha256-v0', 'terms-of-service'] }), { status: 200 });
+      if (url === `${powEp}/registration/terms-of-service`) return new Response(powTerms, { status: 200 });
+      if (url === `${provEp}/info`) {
+        return new Response(JSON.stringify({
+          registrationRequirements: ['provider-auth-v0', 'terms-of-service'],
+          providerAuth: { authorizeUrl: `${provEp}/auth`, tokenUrl: `${provEp}/token` },
+        }), { status: 200 });
+      }
+      if (url === `${provEp}/registration/terms-of-service`) return new Response(provTerms, { status: 200 });
+      return new Response('missing', { status: 404 });
+    });
+
+    const agent = createAgent();
+    useAuthStore.setState({ agent: agent as never });
+    render(createElement(TermsUpdatePromptDialog));
+
+    // 1. PoW outdated ToS -> prompts once across two DIDs on same endpoint, accepts, retries with exact hash, refreshes routing.
+    const r1 = repairRegistrationFromSyncEvent(
+      agent,
+      repairFailedEvent('MessagesSubscribe failed: 401 Agreed terms-of-service is outdated.', { remoteEndpoint: powEp, tenantDid: 'did:dht:alice' }),
+    );
+    const r2 = repairRegistrationFromSyncEvent(
+      agent,
+      repairFailedEvent('MessagesSubscribe failed: 401 Agreed terms-of-service is outdated.', { remoteEndpoint: powEp, tenantDid: 'did:dht:bob' }),
+    );
+
+    expect(await screen.findByText(powTerms)).toBeInTheDocument();
+    const acceptBtn = screen.getByRole('button', { name: /accept & resume sync/i });
+    expect(acceptBtn).toBeDisabled();
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(acceptBtn);
+
+    await expect(Promise.all([r1, r2])).resolves.toEqual([true, true]);
+    expect(mocks.ensureRegistrationForDids).toHaveBeenCalledWith(
+      agent, [powEp], ['did:dht:alice'],
+      expect.objectContaining({ acceptedTermsHashesByEndpoint: { [powEp]: powHash } }),
+    );
+    expect(mocks.ensureRegistrationForDids).toHaveBeenCalledWith(
+      agent, [powEp], ['did:dht:bob'],
+      expect.objectContaining({ acceptedTermsHashesByEndpoint: { [powEp]: powHash } }),
+    );
+    expect(agent.sync.refreshIdentityRouting).toHaveBeenCalledWith('did:dht:alice');
+    expect(agent.sync.refreshIdentityRouting).toHaveBeenCalledWith('did:dht:bob');
+
+    // 2. Provider-auth outdated ToS -> decline pauses cleanly without re-prompting, shows paused banner, and reopen + accept resumes sync!
+    mocks.ensureRegistrationForDids.mockClear();
+    agent.sync.refreshIdentityRouting.mockClear();
+    const declinedRun = repairRegistrationFromSyncEvent(
+      agent,
+      repairFailedEvent('MessagesSubscribe failed: 401 Agreed terms-of-service is outdated.', { remoteEndpoint: provEp, tenantDid: 'did:dht:alice' }),
+    );
+    expect(await screen.findByText(provTerms)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^decline$/i }));
+    await expect(declinedRun).resolves.toBe(false);
+    expect(mocks.ensureRegistrationForDids).not.toHaveBeenCalled();
+    expect(agent.sync.refreshIdentityRouting).not.toHaveBeenCalled();
+
+    // Repeat event for same (endpoint, termsHash) does NOT re-open modal automatically.
+    await expect(repairRegistrationFromSyncEvent(
+      agent,
+      repairFailedEvent('MessagesSubscribe failed: 401 Agreed terms-of-service is outdated.', { remoteEndpoint: provEp, tenantDid: 'did:dht:alice' }),
+    )).resolves.toBe(false);
+    expect(useTermsRepairStore.getState().activePrompt).toBeNull();
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // Paused banner allows reopening and accepting later.
+    fireEvent.click(await screen.findByRole('button', { name: /review terms/i }));
+    expect(await screen.findByText(provTerms)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: /accept & resume sync/i }));
+    await waitFor(() => {
+      expect(mocks.ensureRegistrationForDids).toHaveBeenCalledWith(
+        agent, [provEp], ['did:dht:alice'],
+        expect.objectContaining({ acceptedTermsHashesByEndpoint: { [provEp]: provHash } }),
+      );
+      expect(agent.sync.refreshIdentityRouting).toHaveBeenCalledWith('did:dht:alice');
+    });
   });
 });

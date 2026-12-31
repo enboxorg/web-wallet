@@ -1,17 +1,25 @@
 import type { SyncEvent } from '@enbox/agent';
 
 import { normalizeDwnEndpoints } from '@/lib/dwn-endpoints';
+import { probeDwnEndpoint } from '@/lib/dwn-gate';
+import { type TermsRepairEntry, useTermsRepairStore } from '@/stores/terms-repair-store';
 
 import type { EnboxAgent } from './types';
 import { makeKeyedSingleFlight } from './effect/keyed-single-flight';
 import { ensureRegistrationForDids } from './registration';
 
+const OUTDATED_TERMS_DETAIL = 'Agreed terms-of-service is outdated.';
 const REPAIRABLE_REGISTRATION_DETAILS = [
   'Not a registered tenant.',
-  'Agreed terms-of-service is outdated.',
+  OUTDATED_TERMS_DETAIL,
 ] as const;
 
 const registrationRepairFlights = makeKeyedSingleFlight();
+
+export function isOutdatedTermsFailure(error: string): boolean {
+  const normalizedError = error.trim();
+  return /(?:^|\D)401(?:\D|$)/.test(normalizedError) && normalizedError.endsWith(OUTDATED_TERMS_DETAIL);
+}
 
 /**
  * Match only the server's definitive registration failures. A suspended
@@ -29,11 +37,28 @@ export function isRepairableRegistrationFailure(error: string): boolean {
   );
 }
 
+/** Complete registration + routing refresh after the user accepts updated terms for a paused endpoint. */
+export async function repairAcceptedTermsForEndpoint(
+  agent: EnboxAgent,
+  entry: TermsRepairEntry,
+): Promise<void> {
+  for (const tenantDid of entry.tenantDids) {
+    const repairKey = JSON.stringify([tenantDid, entry.endpoint]);
+    await registrationRepairFlights.run(agent, repairKey, async (): Promise<void> => {
+      await ensureRegistrationForDids(agent, [entry.endpoint], [tenantDid], {
+        serverInfoByEndpoint: { [entry.endpoint]: entry.serverInfo },
+        acceptedTermsHashesByEndpoint: { [entry.endpoint]: entry.termsHash },
+      });
+      await agent.sync.refreshIdentityRouting(tenantDid);
+    });
+  }
+}
+
 /**
  * Repair a remote tenant registration only after sync receives a definitive
- * server rejection. Refreshing routing removes the durable paused link and
- * immediately reopens live links with the existing scope.
- * Concurrent failures from multiple module projections share one repair.
+ * server rejection. For outdated terms-of-service rejections, fetches fresh
+ * terms, prompts once per `(endpoint, termsHash)`, and retries with the
+ * accepted hash on approval (covering both PoW and provider-auth).
  */
 export async function repairRegistrationFromSyncEvent(
   agent: EnboxAgent,
@@ -45,10 +70,35 @@ export async function repairRegistrationFromSyncEvent(
 
   const [endpoint] = normalizeDwnEndpoints([event.remoteEndpoint]);
   const repairKey = JSON.stringify([event.tenantDid, endpoint]);
-  await registrationRepairFlights.run(agent, repairKey, async (): Promise<void> => {
+  return registrationRepairFlights.run(agent, repairKey, async (): Promise<boolean> => {
+    if (isOutdatedTermsFailure(event.error)) {
+      const probed = await probeDwnEndpoint(endpoint);
+      if (probed.status !== 'ready' || !probed.serverInfo || probed.kind === 'unsupported') {
+        throw new Error(probed.unsupportedReason ?? probed.error ?? `Unable to fetch updated terms of service for ${endpoint}.`);
+      }
+      if (!probed.termsText || !probed.termsHash) {
+        throw new Error(`Endpoint ${endpoint} reported outdated terms of service but did not advertise terms text.`);
+      }
+      const acceptedHash = await useTermsRepairStore.getState().requestAcceptance({
+        endpoint,
+        termsText: probed.termsText,
+        termsHash: probed.termsHash,
+        serverInfo: probed.serverInfo,
+        tenantDid: event.tenantDid,
+      });
+      if (!acceptedHash) {
+        return false;
+      }
+      await ensureRegistrationForDids(agent, [endpoint], [event.tenantDid], {
+        serverInfoByEndpoint: { [endpoint]: probed.serverInfo },
+        acceptedTermsHashesByEndpoint: { [endpoint]: acceptedHash },
+      });
+      await agent.sync.refreshIdentityRouting(event.tenantDid);
+      return true;
+    }
+
     await ensureRegistrationForDids(agent, [endpoint], [event.tenantDid]);
     await agent.sync.refreshIdentityRouting(event.tenantDid);
+    return true;
   });
-
-  return true;
 }

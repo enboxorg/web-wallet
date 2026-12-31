@@ -2,7 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { ServerInfo } from '@enbox/dwn-clients';
 import type { ServerBlindTokenDescriptor } from '@/lib/blind-tokens';
 import { getDwnEndpointValidationError, normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
-import { evaluateCreditNeeds, formatEndpointHost, probeDwnEndpoint, type EndpointProbeResult } from '@/lib/dwn-gate';
+import {
+  evaluateCreditNeeds, formatEndpointHost, probeDwnEndpoint,
+  type EndpointProbeResult, type EndpointTariffCost,
+} from '@/lib/dwn-gate';
 
 export interface TermsRequirement { readonly endpoint: string; readonly text: string; readonly hash: string; }
 
@@ -23,6 +26,7 @@ function summarizeGates(endpoints: readonly string[], cache: Readonly<Record<str
   const termsEndpoints: TermsRequirement[] = [];
   const serverInfoByEndpoint: Record<string, ServerInfo> = {};
   const blindDescriptors: Record<string, ServerBlindTokenDescriptor> = {};
+  const blindTariffs: Record<string, EndpointTariffCost> = {};
   const confirmedEndpoints: string[] = [];
 
   for (const e of entries) {
@@ -33,6 +37,7 @@ function summarizeGates(endpoints: readonly string[], cache: Readonly<Record<str
     if (e.kind === 'blind-token') {
       creditEndpoints.push(e.normalized);
       if (e.blindDescriptor) blindDescriptors[e.normalized] = e.blindDescriptor;
+      if (e.blindTariff) blindTariffs[e.normalized] = e.blindTariff;
     }
     if (e.requiresTermsOfService && e.termsText && e.termsHash && e.kind !== 'unsupported') {
       termsEndpoints.push({ endpoint: e.normalized, text: e.termsText, hash: e.termsHash });
@@ -44,12 +49,14 @@ function summarizeGates(endpoints: readonly string[], cache: Readonly<Record<str
   const blockingMessage = (active ? getDwnEndpointValidationError(endpoints) : null)
     ?? (unsupported ? `${formatEndpointHost(unsupported.normalized ?? unsupported.raw)}: ${unsupported.unsupportedReason ?? 'Unsupported registration method.'}`
       : unreachable ? `Unable to reach ${formatEndpointHost(unreachable.normalized ?? unreachable.raw)}. Click Retry or remove the endpoint.` : null);
+  const emptyVaultNeeds = evaluateCreditNeeds(creditEndpoints, blindDescriptors, null, { tariffs: blindTariffs });
 
   return {
     stale, entries, isChecking: active && entries.some((e) => e.status === 'checking'),
     hasBlockingIssues: Boolean(blockingMessage), blockingMessage, creditEndpoints,
-    incompatibleMintMessage: active ? evaluateCreditNeeds(creditEndpoints, blindDescriptors, null).incompatibleMintMessage : null,
-    termsEndpoints, serverInfoByEndpoint, blindDescriptors, confirmedEndpoints,
+    requiredCredits: emptyVaultNeeds.totalNeeded,
+    incompatibleMintMessage: active ? emptyVaultNeeds.incompatibleMintMessage : null,
+    termsEndpoints, serverInfoByEndpoint, blindDescriptors, blindTariffs, confirmedEndpoints,
   };
 }
 

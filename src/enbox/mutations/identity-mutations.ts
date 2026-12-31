@@ -26,13 +26,15 @@ import { installModulesEffect } from '../modules';
 import { ensureIdentitySyncOptionsEffect } from '../identity-sync';
 import { ensureRegistrationEffect, type RegistrationExecutionOptions } from '../registration';
 import { getVaultSummary } from '../blind-token-vault';
-import { fetchEndpointBlindTokenInfo, type ServerBlindTokenDescriptor } from '@/lib/blind-tokens';
+import { fetchEndpointBlindTokenInfo, type MintConfigDocument, type ServerBlindTokenDescriptor } from '@/lib/blind-tokens';
 import {
   BLIND_TOKEN_WITH_TOS_UNSUPPORTED_REASON,
   createTimeoutSignal,
   DEFAULT_GATE_TIMEOUT_MS,
+  type EndpointTariffCost,
   evaluateCreditNeeds,
   parseDwnRegistrationCapabilities,
+  resolveEndpointTariff,
   selectPreferredRegistrationMethod,
   validateBlindTokenDescriptor,
 } from '@/lib/dwn-gate';
@@ -261,7 +263,7 @@ function preflightIdentityCreationGatesEffect(
         return yield* Effect.fail(new Error(`Terms of service acceptance is required before registering with ${ep}.`));
       }
       if (method === 'blind-token') {
-        let rawBlind = caps.blindToken;
+        let rawBlind: unknown = caps.blindToken;
         if (rawBlind === undefined) {
           const direct = yield* Effect.tryPromise({
             try: async () => {
@@ -289,10 +291,22 @@ function preflightIdentityCreationGatesEffect(
 
     if (blindEndpoints.length > 0) {
       const summary = yield* Effect.tryPromise({ try: () => getVaultSummary(agent), catch: sdkError('identity.preflightVault') });
-      const needs = evaluateCreditNeeds(blindEndpoints, blindDescriptors, summary);
+      const mintConfigs = new Map<string, MintConfigDocument | null>();
+      const blindTariffs: Record<string, EndpointTariffCost> = {};
+      for (const ep of blindEndpoints) {
+        const res = yield* Effect.tryPromise({
+          try: () => resolveEndpointTariff(blindDescriptors[ep]!, { preferredMintUrl: summary?.mintUrl, mintConfigs }),
+          catch: sdkError('identity.preflightTariff'),
+        });
+        if (res.status === 'unsupported') return yield* Effect.fail(new Error(res.reason));
+        if (res.status === 'ok') blindTariffs[ep] = res.tariff;
+      }
+      const needs = evaluateCreditNeeds(blindEndpoints, blindDescriptors, summary, { tariffs: blindTariffs });
       if (needs.incompatibleMintMessage) return yield* Effect.fail(new Error(needs.incompatibleMintMessage));
       if (needs.shortfall > 0) {
-        return yield* Effect.fail(new Error(`Storage credits are required to register with ${blindEndpoints.join(', ')}. Claim a storage invite or add credits first.`));
+        return yield* Effect.fail(new Error(
+          `Insufficient credits: need ${needs.totalNeeded}, have ${needs.coveredCredits} to register with ${blindEndpoints.join(', ')}. Claim a storage invite or add credits first.`,
+        ));
       }
     }
     return Object.keys(resolved).length > 0 ? resolved : undefined;

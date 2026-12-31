@@ -3,6 +3,7 @@ import type { SyncEvent } from '@enbox/agent';
 import { useEffect } from 'react';
 
 import { useAuthStore } from '@/stores/auth-store';
+import { useTermsRepairStore } from '@/stores/terms-repair-store';
 
 import {
   isRepairableRegistrationFailure,
@@ -15,6 +16,7 @@ export function useRegistrationRepair(): void {
 
   useEffect(() => {
     if (!agent) {
+      useTermsRepairStore.getState().reset();
       return;
     }
 

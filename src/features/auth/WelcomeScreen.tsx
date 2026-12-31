@@ -39,6 +39,7 @@ import { EnboxLogo } from './EnboxLogo';
 
 export interface WelcomeSetupRegistrationContext extends PendingRegistrationContext {
   blindEndpoints?: string[];
+  creditsPerBlockRound?: number;
 }
 
 export interface WelcomeScreenProps {
@@ -85,7 +86,7 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
       try {
         const validated = await validateStarterInviteCode({
           inviteCode,
-          blindEndpointsCount: snapshot.creditEndpoints.length,
+          blindEndpointsCount: snapshot.requiredCredits,
           cachedPreview: invitePreview,
         });
         setInvitePreview(validated.preview);
@@ -100,7 +101,9 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
     return {
       endpoints: snapshot.confirmedEndpoints,
       inviteCode: resolvedInvite,
-      context: hasContext ? { ...verified.registrationOptions, blindEndpoints: snapshot.creditEndpoints } : undefined,
+      context: hasContext
+        ? { ...verified.registrationOptions, blindEndpoints: snapshot.creditEndpoints, creditsPerBlockRound: snapshot.requiredCredits }
+        : undefined,
     };
   }, [gates, inviteCode, invitePreview]);
 
@@ -223,7 +226,7 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
 
             {!gates.incompatibleMintMessage && gates.creditEndpoints.length > 0 && (
               <StarterStorageInviteBox
-                blindEndpointCount={gates.creditEndpoints.length}
+                blindEndpointCount={gates.requiredCredits}
                 inviteCode={inviteCode}
                 onInviteCodeChange={(code) => {
                   setInviteCode(code);

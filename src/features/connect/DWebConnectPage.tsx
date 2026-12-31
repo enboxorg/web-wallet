@@ -432,6 +432,7 @@ export default function DWebConnectPage() {
   type OnboardingFundingBase = {
     endpoints: string[];
     blindEndpoints: string[];
+    creditsPerBlockRound: number;
     registrationOptions?: { serverInfoByEndpoint?: Record<string, any>; acceptedTermsHashesByEndpoint?: Record<string, string> };
   };
 
@@ -449,6 +450,7 @@ export default function DWebConnectPage() {
     const base: OnboardingFundingBase = {
       endpoints: snapshot.confirmedEndpoints,
       blindEndpoints: snapshot.creditEndpoints,
+      creditsPerBlockRound: snapshot.requiredCredits,
       registrationOptions,
     };
     const resolvedBlindEndpoints = snapshot.creditEndpoints;
@@ -464,7 +466,7 @@ export default function DWebConnectPage() {
     if (resolvedOpenerStarter && origin) return { ...base, source: 'opener', blindEndpointsCount: resolvedBlindEndpoints.length };
     if (snapshot.incompatibleMintMessage) throw new Error(snapshot.incompatibleMintMessage);
     try {
-      const validated = await validateStarterInviteCode({ inviteCode: starterInviteCode, blindEndpointsCount: resolvedBlindEndpoints.length, cachedPreview: starterInvitePreview });
+      const validated = await validateStarterInviteCode({ inviteCode: starterInviteCode, blindEndpointsCount: snapshot.requiredCredits, cachedPreview: starterInvitePreview });
       setStarterInvitePreview(validated.preview);
       return { ...base, source: 'manual', inviteCode: validated.inviteCode, blindEndpointsCount: resolvedBlindEndpoints.length };
     } catch (err) { setStarterInvitePreview(null); throw err; }
@@ -504,6 +506,7 @@ export default function DWebConnectPage() {
     const storageBlocksPerEndpoint = await applyOnboardingStorageFunding({
       agent: liveAgent, dwnEndpoints: targetEndpoints,
       blindEndpointsCount: funding.blindEndpointsCount, blindEndpoints: funding.blindEndpoints,
+      creditsPerBlockRound: funding.creditsPerBlockRound,
       funding: storageFunding, ...funding.registrationOptions, onStatus: setStatusMessage,
     });
 
@@ -856,6 +859,7 @@ export default function DWebConnectPage() {
                     {!manualIncompatibleMint && (
                       <StarterStorageOnboardingSection
                         blindEndpointCount={blindEndpoints.length}
+                        requiredCredits={onboardGates.requiredCredits}
                         starterStorageMbPerNode={openerStarter?.storageMbPerNode}
                         appLabel={displayAppName ?? requesterLabel}
                         inviteCode={starterInviteCode}

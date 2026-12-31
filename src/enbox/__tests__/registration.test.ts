@@ -16,7 +16,8 @@ import {
 } from '../effect/services';
 import type { RegistrationTokenData } from '../types';
 
-vi.mock('@enbox/dwn-clients', () => ({
+vi.mock('@enbox/dwn-clients', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@enbox/dwn-clients')>(),
   DwnRegistrar: {
     registerTenant: vi.fn(),
     registerTenantWithToken: vi.fn(),
@@ -750,7 +751,37 @@ describe('ensureRegistrationEffect', () => {
     const hangFetch = ((_i: RequestInfo | URL, init?: RequestInit) =>
       new Promise<Response>((_res, rej) => { init?.signal?.addEventListener('abort', () => rej(new Error('timeout')), { once: true }); })
     ) as unknown as typeof fetch;
-    expect((await checkBlindTokenTenantStatus({ agent, endpoint, did: 'did:dht:agent', descriptor, fetchFn: hangFetch, timeoutMs: 20 })).state).toBe('unknown');
+    expect((await checkBlindTokenTenantStatus({ agent, endpoint, did: 'did:dht:agent', descriptor, fetchFn: hangFetch, timeoutMs: 20, retryDelaysMs: [] })).state).toBe('unknown');
+
+    // Transient 503 on read-only quota check retries and succeeds; 401 clock skew does NOT retry and preserves reason.
+    let quotaTries = 0;
+    const retryStatus = await checkBlindTokenTenantStatus({
+      agent, endpoint, did: 'did:dht:agent', descriptor, retryDelaysMs: [1, 1],
+      fetchFn: (async () => {
+        quotaTries += 1;
+        if (quotaTries === 1) return new Response('transient', { status: 503 });
+        return new Response(JSON.stringify({ did: 'did:dht:agent', registered: false, suspended: false }), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    expect(quotaTries).toBe(2);
+    expect(retryStatus.state).toBe('unregistered');
+
+    let skewTries = 0;
+    const skewStatus = await checkBlindTokenTenantStatus({
+      agent, endpoint, did: 'did:dht:agent', descriptor, retryDelaysMs: [1, 1],
+      fetchFn: (async () => {
+        skewTries += 1;
+        return new Response(JSON.stringify({ detail: 'Timestamp outside allowed clock skew window' }), { status: 401 });
+      }) as unknown as typeof fetch,
+    });
+    expect(skewTries).toBe(1);
+    expect(skewStatus.state).toBe('unknown');
+    agent.rpc.getServerInfo.mockResolvedValueOnce({ registrationRequirements: ['blind-token-v1'], blindToken: descriptor });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ detail: 'Timestamp outside allowed clock skew window' }), { status: 401 })));
+    try {
+      await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent'], { quotaRetryDelaysMs: [] }))
+        .rejects.toThrow();
+    } finally { vi.unstubAllGlobals(); }
 
     // Full storage (remainingBytes: 0) on registered node -> registered + lowStorage: true, skips spend!
     const fullQuota = {
@@ -904,4 +935,169 @@ describe('ensureRegistrationEffect', () => {
     await expect(pow2).resolves.toEqual({ failed: 0, succeeded: 1 });
     expect(seenPow).toEqual([hashA, hashB]);
   });
+
+  it('persists pending registration tokens across reload, reconciles lost 502 to 0 remaining credits, retries 503 with same token, handles 409 reservation, and enforces bounded paid timeout', async () => {
+    const { RSABSSA } = await import('@cloudflare/blindrsa-ts');
+    const { clearEndpointBlindTokenCache, formatKeyId, fromBase64Url, toBase64Url } = await import('@/lib/blind-tokens');
+    const { BLIND_TOKENS_SECRET_KEY, getVaultSummary } = await import('../blind-token-vault');
+    clearEndpointBlindTokenCache();
+
+    const suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
+    const svcKp = await RSABSSA.SHA384.generateKey({ modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) });
+    const svcJwk = await crypto.subtle.exportKey('jwk', svcKp.publicKey);
+    const endpoint = 'https://cf-reconcile.example';
+    const descriptor = {
+      audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
+      units: [{ unit: 'storage-50mb-1yr', bytes: 52_428_800, durationSeconds: 31_536_000 }],
+      registrationUrl: `${endpoint}/registration`, quotaUrl: `${endpoint}/registration/quota`,
+    };
+    const config = {
+      version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+      mintDenominations: [{ unit: 'c1', credits: 1 }],
+      tariffs: [{ aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', credits: 1 }],
+      currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+      keys: [
+        { kty: 'RSA', n: svcJwk.n!, e: svcJwk.e!, alg: 'PS384', use: 'sig', kid: formatKeyId('mint', 'c1', '2026-Q4'), aud: 'mint', unit: 'c1', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true },
+        { kty: 'RSA', n: svcJwk.n!, e: svcJwk.e!, alg: 'PS384', use: 'sig', kid: formatKeyId('dwn-cf-east', 'storage-50mb-1yr', '2026-Q4'), aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true },
+      ],
+    };
+
+    const makeSecretStore = (count = 1) => {
+      const map = new Map<string, Uint8Array>();
+      map.set(BLIND_TOKENS_SECRET_KEY, new TextEncoder().encode(JSON.stringify({
+        version: 1, mintUrl: 'https://mint.enbox.id',
+        mintCredits: Array.from({ length: count }, (_, i) => ({
+          kid: 'mint:c1:2026-Q4', msg: `bT${i}`, sig: `cz${i}`, credits: 1, addedAt: '2026-11-23T00:00:00.000Z',
+        })),
+        serviceTokens: {},
+      })));
+      return map;
+    };
+    const attachSecrets = (map: Map<string, Uint8Array>) => {
+      const a = createAgent() as ReturnType<typeof createAgent> & {
+        secrets: { get: (k: string) => Promise<Uint8Array | undefined>; put: (k: string, v: Uint8Array) => Promise<void> };
+      };
+      a.secrets = { get: async (k) => map.get(k), put: async (k, v) => { map.set(k, v); } };
+      a.rpc.getServerInfo.mockResolvedValue({ registrationRequirements: ['blind-token-v1'], blindToken: descriptor });
+      return a;
+    };
+    const signExchange = async (init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { outputs: Array<{ kid: string; blindedMsg: string }> };
+      const signatures = await Promise.all(body.outputs.map(async (out) => ({ kid: out.kid, blindSig: toBase64Url(await suite.blindSign(svcKp.privateKey, fromBase64Url(out.blindedMsg))) })));
+      return new Response(JSON.stringify({ signatures }), { status: 200 });
+    };
+
+    // 1. Finding #1: Server applies registration and returns 502; reload agent over same stored vault -> quota confirms registered -> 0 remaining credits, 1 POST total.
+    {
+      const map = makeSecretStore(1);
+      const agent1 = attachSecrets(map);
+      let postCount = 0;
+      let registered = false;
+      let quotaUnavailableAfterPost = true;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/mint-config.json')) return new Response(JSON.stringify(config), { status: 200 });
+        if (url.endsWith('/v1/exchange')) return signExchange(init);
+        if (url === `${endpoint}/registration/quota`) {
+          if (registered && quotaUnavailableAfterPost) return new Response('gateway down', { status: 502 });
+          return new Response(JSON.stringify(registered
+            ? { did: 'did:dht:agent', registered: true, suspended: false, quotaEnforced: true, storage: { usedBytes: 0, limitBytes: 52_428_800, remainingBytes: 52_428_800, messageCount: 0, maxMessages: 0 }, leases: [] }
+            : { did: 'did:dht:agent', registered: false, suspended: false }), { status: 200 });
+        }
+        if (url === `${endpoint}/registration`) {
+          postCount += 1; registered = true;
+          return new Response('Bad Gateway', { status: 502 });
+        }
+        return new Response('missing', { status: 404 });
+      }));
+      try {
+        await expect(runWithAgentAndStore(agent1, createTokenStore(), [endpoint], ['did:dht:agent'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [] })).rejects.toThrow();
+        // While unresolved across reload, available credits MUST be 0.
+        const reloadedAgent = attachSecrets(map);
+        expect(await countAvailableCreditsForEndpoint(reloadedAgent, descriptor)).toBe(0);
+        expect((await getVaultSummary(reloadedAgent)).totalServiceTokenCount).toBe(0);
+
+        quotaUnavailableAfterPost = false;
+        await expect(runWithAgentAndStore(reloadedAgent, createTokenStore(), [endpoint], ['did:dht:agent'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [] }))
+          .resolves.toEqual({ failed: 0, succeeded: 1 });
+        expect(postCount).toBe(1);
+        expect(await countAvailableCreditsForEndpoint(reloadedAgent, descriptor)).toBe(0);
+      } finally { vi.unstubAllGlobals(); }
+    }
+
+    // 2. Review #3: Transient 503 on POST (not applied) reconciles quota and resends the EXACT SAME token; temporary 409 reservation preserves token.
+    {
+      const map = makeSecretStore(1);
+      const agent = attachSecrets(map);
+      const postedMsgs: string[] = [];
+      let registered = false;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/mint-config.json')) return new Response(JSON.stringify(config), { status: 200 });
+        if (url.endsWith('/v1/exchange')) return signExchange(init);
+        if (url === `${endpoint}/registration/quota`) {
+          return new Response(JSON.stringify(registered
+            ? { did: 'did:dht:agent', registered: true, suspended: false, quotaEnforced: true, storage: { usedBytes: 0, limitBytes: 52_428_800, remainingBytes: 52_428_800, messageCount: 0, maxMessages: 0 }, leases: [] }
+            : { did: 'did:dht:agent', registered: false, suspended: false }), { status: 200 });
+        }
+        if (url === `${endpoint}/registration`) {
+          const body = JSON.parse(String(init?.body)) as { blindTokens: Array<{ msg: string }> };
+          postedMsgs.push(body.blindTokens[0]!.msg);
+          if (postedMsgs.length === 1) return new Response('transient 503', { status: 503 });
+          if (postedMsgs.length === 2) return new Response(JSON.stringify({ code: 'TokenReserved', detail: 'Token temporarily reserved' }), { status: 409 });
+          registered = true;
+          return new Response(JSON.stringify({ success: true }), { status: 200 });
+        }
+        return new Response('missing', { status: 404 });
+      }));
+      try {
+        // Attempt 1 hits 503 -> same-token retry hits 409 TokenReserved (must NOT delete unspent token!)
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [1] })).rejects.toThrow();
+        expect(postedMsgs).toHaveLength(2);
+        expect(postedMsgs[0]).toBe(postedMsgs[1]);
+
+        // Later retry after reservation clears resends the EXACT SAME token and succeeds!
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [] }))
+          .resolves.toEqual({ failed: 0, succeeded: 1 });
+        expect(postedMsgs).toHaveLength(3);
+        expect(postedMsgs[2]).toBe(postedMsgs[0]);
+        expect(await countAvailableCreditsForEndpoint(agent, descriptor)).toBe(0);
+      } finally { vi.unstubAllGlobals(); }
+    }
+
+    // 3. Finding #4: Stalled POST (including hanging body read) aborts at bounded timeout without repeating payment and frees the queue.
+    {
+      const map = makeSecretStore(1);
+      const agent = attachSecrets(map);
+      let postCount = 0;
+      let sawAbortSignal = false;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/mint-config.json')) return new Response(JSON.stringify(config), { status: 200 });
+        if (url.endsWith('/v1/exchange')) return signExchange(init);
+        if (url === `${endpoint}/registration/quota`) {
+          return new Response(JSON.stringify({ did: 'did:dht:agent', registered: false, suspended: false }), { status: 200 });
+        }
+        if (url === `${endpoint}/registration`) {
+          postCount += 1;
+          sawAbortSignal = Boolean(init?.signal);
+          // Simulate headers arriving immediately, then response body hanging indefinitely.
+          return {
+            ok: true,
+            status: 200,
+            json: () => new Promise(() => {}),
+          } as unknown as Response;
+        }
+        return new Response('missing', { status: 404 });
+      }));
+      try {
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent'], {
+          quotaRetryDelaysMs: [], paidTimeoutMs: 40, registrationRetryDelaysMs: [1],
+        })).rejects.toThrow();
+        expect(sawAbortSignal).toBe(true);
+        expect(postCount).toBe(1);
+        expect(await countAvailableCreditsForEndpoint(agent, descriptor)).toBe(0);
+      } finally { vi.unstubAllGlobals(); }
+    }
+  }, 30_000);
 });

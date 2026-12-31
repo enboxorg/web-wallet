@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 
 import {
+  applyOnboardingStorageFunding,
   claimOpenerStarterCredits,
   claimRemoteStarterCredits,
   computeInitialStorageBlocks,
@@ -15,6 +16,18 @@ import { ensureRegistrationForDids } from '@/enbox/registration';
 
 vi.mock('@/enbox/registration', () => ({
   ensureRegistrationForDids: vi.fn(async () => {}),
+}));
+
+vi.mock('@/enbox/blind-token-vault', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/enbox/blind-token-vault')>(),
+  claimAndStoreInvite: vi.fn(async () => ({
+    addedCredits: 2,
+    tokens: [],
+    summary: {
+      mintUrl: 'https://mint.enbox.id', totalCredits: 2, mintTokenCount: 2,
+      expiredMintTokenCount: 0, denominations: [], serviceTokenCounts: {}, totalServiceTokenCount: 0,
+    },
+  })),
 }));
 
 describe('starter-storage-handoff', () => {
@@ -426,5 +439,28 @@ describe('starter-storage-handoff', () => {
     });
     expect(validated).toEqual({ inviteCode: 'ENBOX-GOOD', preview: cached });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses tariff-aware creditsPerBlockRound when splitting agent vs primary identity blocks', async () => {
+    vi.mocked(ensureRegistrationForDids).mockClear();
+    const agent = {
+      agentDid: { uri: 'did:dht:agent-tariff' },
+      rpc: { getServerInfo: vi.fn() },
+      sync: { refreshIdentityRouting: vi.fn(async () => {}) },
+    } as never;
+
+    // 2 credits claimed for a single 2-credit-tariff paid endpoint -> 1 block total -> reserves paid credit for primary identity!
+    const remainingBlocks = await applyOnboardingStorageFunding({
+      agent,
+      dwnEndpoints: ['https://expensive.example', 'https://free.example'],
+      blindEndpointsCount: 1,
+      blindEndpoints: ['https://expensive.example'],
+      creditsPerBlockRound: 2,
+      funding: { source: 'invite', inviteCode: 'ENBOX-2CR' },
+    });
+
+    expect(remainingBlocks).toBe(1);
+    expect(ensureRegistrationForDids).toHaveBeenCalledTimes(1);
+    expect(ensureRegistrationForDids).toHaveBeenCalledWith(agent, ['https://free.example'], ['did:dht:agent-tariff']);
   });
 });

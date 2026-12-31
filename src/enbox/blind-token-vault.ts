@@ -22,7 +22,17 @@ import {
   validateBlindTokenServiceUrl,
 } from '@/lib/blind-tokens';
 
+import { normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
+
 export const BLIND_TOKENS_SECRET_KEY = 'enbox:blind-tokens:v1';
+
+export interface PendingRegistrationAttempt {
+  did: string;
+  endpoint: string;
+  audience: string;
+  tokenIds: string[];
+  createdAt: string;
+}
 
 export interface StoredBlindToken extends BlindToken {
   credits: number;
@@ -36,6 +46,7 @@ export interface BlindTokenVaultData {
   mintUrl: string;
   mintCredits: StoredBlindToken[];
   serviceTokens: Record<string, StoredBlindToken[]>;
+  pendingRegistrations?: PendingRegistrationAttempt[];
 }
 
 export interface VaultDenominationSummary {
@@ -52,6 +63,7 @@ export interface BlindTokenVaultSummary {
   expiredMintTokenCount: number;
   denominations: VaultDenominationSummary[];
   serviceTokenCounts: Record<string, { count: number; totalCredits: number }>;
+  serviceTokensByUnit?: Record<string, Record<string, number>>;
   totalServiceTokenCount: number;
 }
 
@@ -134,6 +146,34 @@ function normalizeStoredToken(raw: unknown): StoredBlindToken | null {
   };
 }
 
+function getPendingTokenIds(vault: BlindTokenVaultData): Set<string> {
+  const ids = new Set<string>();
+  for (const attempt of vault.pendingRegistrations ?? []) {
+    for (const id of attempt.tokenIds) ids.add(id);
+  }
+  return ids;
+}
+
+function normalizePendingAttempt(raw: unknown): PendingRegistrationAttempt | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const c = raw as Partial<PendingRegistrationAttempt>;
+  if (
+    typeof c.did !== 'string' || !c.did
+    || typeof c.endpoint !== 'string' || !c.endpoint
+    || typeof c.audience !== 'string' || !c.audience
+    || !Array.isArray(c.tokenIds)
+  ) return null;
+  const tokenIds = c.tokenIds.filter((id): id is string => typeof id === 'string' && id.length > 0);
+  if (tokenIds.length === 0) return null;
+  return {
+    did: c.did,
+    endpoint: c.endpoint,
+    audience: c.audience,
+    tokenIds,
+    createdAt: typeof c.createdAt === 'string' ? c.createdAt : new Date().toISOString(),
+  };
+}
+
 function parseVaultBytes(bytes: Uint8Array | undefined): BlindTokenVaultData {
   if (!bytes || bytes.byteLength === 0) {
     return createEmptyVault();
@@ -158,6 +198,10 @@ function parseVaultBytes(bytes: Uint8Array | undefined): BlindTokenVaultData {
     }
   }
 
+  const pendingRegistrations = Array.isArray(parsed.pendingRegistrations)
+    ? parsed.pendingRegistrations.map(normalizePendingAttempt).filter((a): a is PendingRegistrationAttempt => a !== null)
+    : [];
+
   let mintUrl = DEFAULT_MINT_URL;
   if (typeof parsed.mintUrl === 'string' && parsed.mintUrl.trim().length > 0) {
     try {
@@ -172,6 +216,7 @@ function parseVaultBytes(bytes: Uint8Array | undefined): BlindTokenVaultData {
     mintUrl,
     mintCredits,
     serviceTokens,
+    ...(pendingRegistrations.length > 0 ? { pendingRegistrations } : {}),
   };
 }
 
@@ -266,16 +311,24 @@ export function summarizeBlindTokenVault(
   }
 
   const denominations = [...byUnit.values()].sort((a, b) => b.creditsPerToken - a.creditsPerToken);
+  const pendingIds = getPendingTokenIds(vault);
   const serviceTokenCounts: Record<string, { count: number; totalCredits: number }> = {};
+  const serviceTokensByUnit: Record<string, Record<string, number>> = {};
   let totalServiceTokenCount = 0;
 
   for (const [aud, list] of Object.entries(vault.serviceTokens)) {
-    const activeList = list.filter((t) => !isTokenExpired(t, nowMs));
+    const activeList = list.filter((t) => !isTokenExpired(t, nowMs) && !pendingIds.has(tokenIdentityKey(t)));
     if (activeList.length === 0) continue;
     serviceTokenCounts[aud] = {
       count: activeList.length,
       totalCredits: activeList.reduce((sum, t) => sum + t.credits, 0),
     };
+    const byUnitCounts: Record<string, number> = {};
+    for (const token of activeList) {
+      const unit = parseKeyId(token.kid)?.unit;
+      if (unit) byUnitCounts[unit] = (byUnitCounts[unit] ?? 0) + 1;
+    }
+    if (Object.keys(byUnitCounts).length > 0) serviceTokensByUnit[aud] = byUnitCounts;
     totalServiceTokenCount += activeList.length;
   }
 
@@ -286,6 +339,7 @@ export function summarizeBlindTokenVault(
     expiredMintTokenCount,
     denominations,
     serviceTokenCounts,
+    serviceTokensByUnit,
     totalServiceTokenCount,
   };
 }
@@ -310,12 +364,14 @@ export async function countAvailableCreditsForEndpoint(
   try {
     const vault = await loadBlindTokenVault(agent);
     const inFlight = getInFlightSet(agent);
+    const pendingIds = getPendingTokenIds(vault);
     const supportedUnits = new Set(descriptor.units.map((u) => u.unit));
     const heldService = vault.serviceTokens[descriptor.audience] ?? [];
     let total = 0;
 
     for (const token of heldService) {
-      if (isTokenExpired(token, nowMs) || inFlight.has(tokenIdentityKey(token))) {
+      const key = tokenIdentityKey(token);
+      if (isTokenExpired(token, nowMs) || inFlight.has(key) || pendingIds.has(key)) {
         continue;
       }
       const parsed = parseKeyId(token.kid);
@@ -477,6 +533,7 @@ export async function refreshMintCredits(
         mintUrl,
         mintCredits,
         serviceTokens: prunedExpiredService,
+        ...(vault.pendingRegistrations?.length ? { pendingRegistrations: vault.pendingRegistrations } : {}),
       };
       await saveBlindTokenVault(agent, snapshot);
       return snapshot;
@@ -508,6 +565,7 @@ export async function refreshMintCredits(
       mintUrl,
       mintCredits: validMint,
       serviceTokens: prunedExpiredService,
+      ...(vault.pendingRegistrations?.length ? { pendingRegistrations: vault.pendingRegistrations } : {}),
     };
 
     while (pending.length > 0) {
@@ -595,6 +653,7 @@ export async function acquireServiceTokens(
     mintUrl?: string;
     config?: MintConfigDocument;
     fetchFn?: typeof fetch;
+    signal?: AbortSignal;
     nowMs?: number;
   },
 ): Promise<{
@@ -615,13 +674,15 @@ export async function acquireServiceTokens(
   const tokens = await withVaultLock(agent, async () => {
     const nowMs = params.nowMs ?? Date.now();
     const vault = await loadBlindTokenVault(agent);
+    const pendingIds = getPendingTokenIds(vault);
     const existingBucket = vault.serviceTokens[params.audience] ?? [];
 
     const reused: StoredBlindToken[] = [];
     for (const token of existingBucket) {
       if (reused.length >= count) break;
       if (isTokenExpired(token, nowMs)) continue;
-      if (inFlight.has(tokenIdentityKey(token))) continue;
+      const key = tokenIdentityKey(token);
+      if (inFlight.has(key) || pendingIds.has(key)) continue;
       const parsed = parseKeyId(token.kid);
       if (parsed?.unit === params.unit) {
         reused.push(token);
@@ -634,7 +695,7 @@ export async function acquireServiceTokens(
     if (needed > 0) {
       const fetchFn = params.fetchFn ?? fetch;
       const mintUrl = resolveMintUrl(undefined, params.mintUrl || vault.mintUrl);
-      const config = params.config ?? (await fetchMintConfig(mintUrl, fetchFn));
+      const config = params.config ?? (await fetchMintConfig(mintUrl, fetchFn, params.signal));
       const tariff = config.tariffs.find((t) => t.aud === params.audience && t.unit === params.unit);
       if (!tariff) {
         throw new Error(`No mint tariff found for ${params.audience}:${params.unit}`);
@@ -663,6 +724,7 @@ export async function acquireServiceTokens(
         targetOutputs: [{ aud: params.audience, unit: params.unit, count: needed }],
         config,
         fetchFn,
+        signal: params.signal,
       });
 
       const consumedKeys = new Set(selectedInputs.map(tokenIdentityKey));
@@ -676,6 +738,7 @@ export async function acquireServiceTokens(
       ];
 
       await saveBlindTokenVault(agent, {
+        ...vault,
         version: 1,
         mintUrl,
         mintCredits: [...remainingMint, ...storedChange],
@@ -705,6 +768,161 @@ export async function acquireServiceTokens(
   };
 }
 
+/** Resolve and clear a persisted initial-registration pending record (spent or released). */
+export async function finalizePendingRegistration(
+  agent: BlindTokenVaultAgent,
+  did: string,
+  endpoint: string,
+  outcome: 'spent' | 'release',
+): Promise<boolean> {
+  if (!hasEncryptedSecrets(agent)) return false;
+  const normalized = normalizeDwnEndpoint(endpoint);
+  const inFlight = getInFlightSet(agent);
+  return withVaultLock(agent, async () => {
+    const vault = await loadBlindTokenVault(agent);
+    const matching = (vault.pendingRegistrations ?? []).filter((a) => a.did === did && a.endpoint === normalized);
+    if (matching.length === 0) return false;
+    const remainingPending = (vault.pendingRegistrations ?? []).filter((a) => !(a.did === did && a.endpoint === normalized));
+    const nextServiceTokens = { ...vault.serviceTokens };
+    for (const attempt of matching) {
+      const idSet = new Set(attempt.tokenIds);
+      for (const id of idSet) inFlight.delete(id);
+      if (outcome === 'spent') {
+        const bucket = nextServiceTokens[attempt.audience];
+        if (bucket) {
+          const kept = bucket.filter((t) => !idSet.has(tokenIdentityKey(t)));
+          if (kept.length > 0) nextServiceTokens[attempt.audience] = kept;
+          else delete nextServiceTokens[attempt.audience];
+        }
+      }
+    }
+    await saveBlindTokenVault(agent, {
+      ...vault,
+      serviceTokens: nextServiceTokens,
+      ...(remainingPending.length > 0 ? { pendingRegistrations: remainingPending } : { pendingRegistrations: undefined }),
+    });
+    return true;
+  });
+}
+
+/**
+ * Prepare service tokens for initial tenant registration and persist a minimal pending
+ * record BEFORE `POST /registration` so ambiguous responses reconcile across reloads.
+ * Reuses persisted tokens when retrying an unresolved unregistered attempt.
+ */
+export async function prepareRegistrationAttemptTokens(
+  agent: BlindTokenVaultAgent,
+  params: {
+    did: string;
+    endpoint: string;
+    descriptor: ServerBlindTokenDescriptor;
+    requestedBlocks: number;
+    fetchFn?: typeof fetch;
+    signal?: AbortSignal;
+    nowMs?: number;
+  },
+): Promise<{
+  tokens: StoredBlindToken[];
+  releaseInFlight: () => void;
+}> {
+  const normalized = normalizeDwnEndpoint(params.endpoint);
+  const fetchFn = params.fetchFn ?? fetch;
+  const nowMs = params.nowMs ?? Date.now();
+  const inFlight = getInFlightSet(agent);
+
+  // 1. Reuse persisted pending tokens for this exact (did, endpoint) if still valid.
+  const reused = await withVaultLock(agent, async () => {
+    const vault = await loadBlindTokenVault(agent);
+    const pending = (vault.pendingRegistrations ?? []).find((a) => a.did === params.did && a.endpoint === normalized);
+    if (!pending) return null;
+    const bucket = vault.serviceTokens[pending.audience] ?? [];
+    const byKey = new Map(bucket.filter((t) => !isTokenExpired(t, nowMs)).map((t) => [tokenIdentityKey(t), t]));
+    const matched = pending.tokenIds.map((id) => byKey.get(id)).filter((t): t is StoredBlindToken => Boolean(t));
+    if (matched.length === pending.tokenIds.length && matched.length > 0) {
+      for (const t of matched) inFlight.add(tokenIdentityKey(t));
+      return matched;
+    }
+    const remainingPending = (vault.pendingRegistrations ?? []).filter((a) => a !== pending);
+    await saveBlindTokenVault(agent, {
+      ...vault,
+      ...(remainingPending.length > 0 ? { pendingRegistrations: remainingPending } : { pendingRegistrations: undefined }),
+    });
+    return null;
+  });
+  if (reused) {
+    return {
+      tokens: reused,
+      releaseInFlight: () => { for (const t of reused) inFlight.delete(tokenIdentityKey(t)); },
+    };
+  }
+
+  // 2. Otherwise fail fast if vault holds 0 credits, then acquire at the endpoint's real mint tariff.
+  const vault = await loadBlindTokenVault(agent);
+  const pendingIds = getPendingTokenIds(vault);
+  const supportedUnits = new Set(params.descriptor.units.map((u) => u.unit));
+  const anyMatchingHeld = (vault.serviceTokens[params.descriptor.audience] ?? []).some((t) => {
+    const key = tokenIdentityKey(t);
+    const parsed = parseKeyId(t.kid);
+    return !isTokenExpired(t, nowMs) && !inFlight.has(key) && !pendingIds.has(key)
+      && parsed !== null && (supportedUnits.size === 0 || supportedUnits.has(parsed.unit));
+  });
+  const availableMintCredits = isMintAcceptedByDescriptor(vault.mintUrl, params.descriptor)
+    ? vault.mintCredits.filter((t) => !isTokenExpired(t, nowMs)).reduce((sum, t) => sum + t.credits, 0)
+    : 0;
+  if (!anyMatchingHeld && availableMintCredits <= 0) {
+    throw new InsufficientCreditsError(
+      1,
+      0,
+      `Storage credits are required to register with ${normalized}. Open Settings -> Credits & Storage to claim an invite code.`,
+    );
+  }
+
+  const mintUrl = resolveMintUrl(params.descriptor.issuerUrls, vault.mintUrl);
+  const config = await fetchMintConfig(mintUrl, fetchFn, params.signal);
+  const { tariff } = chooseStorageUnit(config, params.descriptor);
+  const matchingHeldBlocks = (vault.serviceTokens[params.descriptor.audience] ?? []).filter((t) => {
+    const key = tokenIdentityKey(t);
+    return !isTokenExpired(t, nowMs) && !inFlight.has(key) && !pendingIds.has(key) && parseKeyId(t.kid)?.unit === tariff.unit;
+  }).length;
+  const affordableBlocks = matchingHeldBlocks + Math.floor(availableMintCredits / tariff.credits);
+  if (affordableBlocks <= 0) {
+    throw new InsufficientCreditsError(
+      tariff.credits,
+      availableMintCredits,
+      `Storage credits are required to register with ${normalized}. Open Settings -> Credits & Storage to claim an invite code.`,
+    );
+  }
+
+  const count = Math.max(1, Math.min(params.requestedBlocks, affordableBlocks));
+  const acquired = await acquireServiceTokens(agent, {
+    audience: params.descriptor.audience,
+    unit: tariff.unit,
+    count,
+    mintUrl,
+    config,
+    fetchFn,
+    signal: params.signal,
+    nowMs,
+  });
+
+  const tokenIds = acquired.tokens.map(tokenIdentityKey);
+  try {
+    await withVaultLock(agent, async () => {
+      const latest = await loadBlindTokenVault(agent);
+      const nextPending = [
+        ...(latest.pendingRegistrations ?? []).filter((a) => !(a.did === params.did && a.endpoint === normalized)),
+        { did: params.did, endpoint: normalized, audience: params.descriptor.audience, tokenIds, createdAt: new Date(nowMs).toISOString() },
+      ];
+      await saveBlindTokenVault(agent, { ...latest, pendingRegistrations: nextPending });
+    });
+  } catch (err) {
+    acquired.releaseInFlight();
+    throw err;
+  }
+
+  return { tokens: acquired.tokens, releaseInFlight: acquired.releaseInFlight };
+}
+
 export async function redeemStorageBlockForDid(
   agent: BlindTokenVaultAgent,
   params: {
@@ -713,6 +931,7 @@ export async function redeemStorageBlockForDid(
     descriptor: ServerBlindTokenDescriptor;
     count?: number;
     fetchFn?: typeof fetch;
+    signal?: AbortSignal;
   },
 ): Promise<{
   registration: DwnRegistrationBlindTokenResult;
@@ -729,7 +948,7 @@ export async function redeemStorageBlockForDid(
   const fetchFn = params.fetchFn ?? fetch;
   const vault = await loadBlindTokenVault(agent);
   const mintUrl = resolveMintUrl(params.descriptor.issuerUrls, vault.mintUrl);
-  const config = await fetchMintConfig(mintUrl, fetchFn);
+  const config = await fetchMintConfig(mintUrl, fetchFn, params.signal);
   const { tariff, unitSpec } = chooseStorageUnit(config, params.descriptor);
   const count = params.count ?? 1;
 
@@ -740,6 +959,7 @@ export async function redeemStorageBlockForDid(
     mintUrl,
     config,
     fetchFn,
+    signal: params.signal,
   });
 
   try {
@@ -748,6 +968,7 @@ export async function redeemStorageBlockForDid(
       did: params.did,
       blindTokens: acquired.tokens.map(({ kid, msg, sig }) => ({ kid, msg, sig })),
       fetchFn,
+      signal: params.signal,
     });
 
     await acquired.markSpent();

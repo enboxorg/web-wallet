@@ -102,7 +102,10 @@ function EditIdentityForm({ did }: { did: string }) {
 
   const unregisteredCreditEndpoints = useMemo(() => gates.creditEndpoints.filter((ep) => quotaByEndpoint[ep]?.state === 'unregistered'), [gates.creditEndpoints, quotaByEndpoint]);
   const lowStorageEndpoints = useMemo(() => gates.creditEndpoints.filter((ep) => { const s = quotaByEndpoint[ep]; return s?.state === 'registered' && s.lowStorage; }), [gates.creditEndpoints, quotaByEndpoint]);
-  const creditNeeds = useMemo(() => evaluateCreditNeeds(unregisteredCreditEndpoints, gates.blindDescriptors, vaultSummary), [unregisteredCreditEndpoints, gates.blindDescriptors, vaultSummary]);
+  const creditNeeds = useMemo(
+    () => evaluateCreditNeeds(unregisteredCreditEndpoints, gates.blindDescriptors, vaultSummary, { tariffs: gates.blindTariffs }),
+    [unregisteredCreditEndpoints, gates.blindDescriptors, gates.blindTariffs, vaultSummary],
+  );
 
   // Avatar state
   const [avatarFile, setAvatarFile] = useState<File | null>(null);
@@ -237,7 +240,7 @@ function EditIdentityForm({ did }: { did: string }) {
             }
             const unregistered = statuses.filter(([, s]) => s.state === 'unregistered').map(([ep]) => ep);
             if (unregistered.length > 0) {
-              const funded = await claimInviteForShortfall({ agent, creditEndpoints: unregistered, blindDescriptors: snapshot.blindDescriptors, inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary });
+              const funded = await claimInviteForShortfall({ agent, creditEndpoints: unregistered, blindDescriptors: snapshot.blindDescriptors, blindTariffs: snapshot.blindTariffs, inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary });
               setVaultSummary(funded.summary);
               if (funded.claimed) { setInviteCode(''); setInvitePreview(null); }
             }

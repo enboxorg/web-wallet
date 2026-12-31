@@ -55,7 +55,10 @@ export default function CreateIdentityPage() {
     void getVaultSummary(agent).then((s) => { if (!cancelled) setVaultSummary(s); }).catch(() => { if (!cancelled) setVaultSummary(null); });
     return () => { cancelled = true; };
   }, [agent, gates.creditEndpoints.length]);
-  const creditNeeds = useMemo(() => evaluateCreditNeeds(gates.creditEndpoints, gates.blindDescriptors, vaultSummary), [gates.creditEndpoints, gates.blindDescriptors, vaultSummary]);
+  const creditNeeds = useMemo(
+    () => evaluateCreditNeeds(gates.creditEndpoints, gates.blindDescriptors, vaultSummary, { tariffs: gates.blindTariffs }),
+    [gates.creditEndpoints, gates.blindDescriptors, gates.blindTariffs, vaultSummary],
+  );
 
   // Image state: blobs for submission, URLs for preview
   const [avatarBlob, setAvatarBlob] = useState<Blob | null>(null);
@@ -130,7 +133,7 @@ export default function CreateIdentityPage() {
       if (snapshot.creditEndpoints.length > 0 && agent) {
         const funded = await claimInviteForShortfall({
           agent, creditEndpoints: snapshot.creditEndpoints, blindDescriptors: snapshot.blindDescriptors,
-          inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary,
+          blindTariffs: snapshot.blindTariffs, inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary,
         });
         setVaultSummary(funded.summary);
         if (funded.claimed) { setInviteCode(''); setInvitePreview(null); }

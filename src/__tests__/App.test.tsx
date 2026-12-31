@@ -187,7 +187,7 @@ vi.mock('@/features/auth/WelcomeScreen', () => ({
           },
           acceptedTermsHashesByEndpoint: { 'https://tos.example': 'hash-tos-v1' },
           blindEndpoints: [],
-        });
+        }).catch(() => {});
       }}
     >
       Complete ToS setup
@@ -395,5 +395,52 @@ describe('App auth restore flow', () => {
         }),
       );
     });
+  });
+
+  it('persists the recovery phrase right after connect() even if post-connect funding/registration fails', async () => {
+    const user = userEvent.setup();
+    const mockAgent = { agentDid: { uri: 'did:dht:agent' } } as never;
+    mocks.authState.firstTime = true;
+    mocks.authState.dwnEndpoints = ['https://tos.example'];
+    mocks.connect.mockImplementation(async () => {
+      mocks.authState.unlocked = true;
+      mocks.authState.firstTime = false;
+      mocks.authState.agent = mockAgent;
+      useAuthStore.setState({ agent: mockAgent });
+      return 'my-seed-phrase-words';
+    });
+    mocks.applyOnboardingStorageFunding.mockRejectedValueOnce(new Error('503 temporary failure'));
+
+    renderApp();
+    await user.click(screen.getByRole('button', { name: 'Complete ToS setup' }));
+
+    await waitFor(() => {
+      expect(mocks.setPhrase).toHaveBeenCalledWith('my-seed-phrase-words');
+    });
+  });
+
+  it('offers a Retry button on FirstIdentityGate when the configured DWN endpoint is unreachable', async () => {
+    let online = false;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      if (!online) throw new Error('offline');
+      return new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 });
+    });
+    try {
+      const user = userEvent.setup();
+      mocks.authState.unlocked = true;
+      mocks.authState.agent = { agentDid: { uri: 'did:dht:agent' } } as never;
+
+      renderApp();
+      expect(await screen.findByRole('alert')).toHaveTextContent(/unable to reach wallet-default\.example/i);
+      const retryBtn = screen.getByRole('button', { name: /^retry$/i });
+      online = true;
+      await user.click(retryBtn);
+
+      await waitFor(() => {
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

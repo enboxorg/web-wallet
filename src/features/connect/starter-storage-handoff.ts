@@ -9,6 +9,7 @@ import {
   type ServerBlindTokenDescriptor,
 } from '@/lib/blind-tokens';
 import {
+  type EndpointTariffCost,
   evaluateCreditNeeds,
   parseDwnRegistrationCapabilities,
   probeDwnEndpoint,
@@ -189,12 +190,13 @@ export async function claimInviteForShortfall(params: {
   agent: EnboxAgent;
   creditEndpoints: readonly string[];
   blindDescriptors: Readonly<Record<string, ServerBlindTokenDescriptor>>;
+  blindTariffs?: Readonly<Record<string, EndpointTariffCost>>;
   inviteCode: string;
   cachedPreview: InvitePreview | null;
   fallbackSummary?: BlindTokenVaultSummary | null;
 }): Promise<{ summary: BlindTokenVaultSummary | null; claimed: boolean }> {
   const summary = await getVaultSummary(params.agent).catch(() => params.fallbackSummary ?? null);
-  const needed = evaluateCreditNeeds(params.creditEndpoints, params.blindDescriptors, summary);
+  const needed = evaluateCreditNeeds(params.creditEndpoints, params.blindDescriptors, summary, { tariffs: params.blindTariffs });
   if (needed.incompatibleMintMessage) throw new Error(needed.incompatibleMintMessage);
   if (needed.shortfall <= 0) return { summary, claimed: false };
   const validated = await validateStarterInviteCode({ inviteCode: params.inviteCode, blindEndpointsCount: needed.shortfall, cachedPreview: params.cachedPreview });
@@ -259,12 +261,14 @@ export async function applyOnboardingStorageFunding(params: {
   dwnEndpoints: string[];
   blindEndpointsCount: number;
   blindEndpoints?: readonly string[];
+  creditsPerBlockRound?: number;
   funding: OnboardingStorageFundingInput;
   serverInfoByEndpoint?: Record<string, ServerInfo>;
   acceptedTermsHashesByEndpoint?: Record<string, string>;
   onStatus?: (message: string) => void;
 }): Promise<number | undefined> {
   const { agent, blindEndpointsCount, funding, onStatus } = params;
+  const creditsPerRound = Math.max(1, params.creditsPerBlockRound ?? Math.max(1, blindEndpointsCount));
   let totalBlocksPerEndpoint: number | undefined;
 
   if (funding.source === 'tokens') {
@@ -274,7 +278,7 @@ export async function applyOnboardingStorageFunding(params: {
   } else if (funding.source === 'invite' && blindEndpointsCount > 0) {
     onStatus?.('Redeeming storage invite...');
     const redeemed = await claimAndStoreInvite(agent, { mintUrl: DEFAULT_MINT_URL, inviteCode: funding.inviteCode });
-    totalBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, Math.max(1, blindEndpointsCount));
+    totalBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, creditsPerRound);
   }
 
   return registerAgentDidForOnboarding({ ...params, totalBlocksPerEndpoint });
