@@ -161,7 +161,7 @@ describe('dwn-gate', () => {
     expect(evaluateCreditNeeds(['https://east.example', 'https://west.example'], { 'https://east.example': east, 'https://west.example': west }, {
       mintUrl: 'https://mint.enbox.id', totalCredits: 1, serviceTokenCounts: {},
     })).toEqual({
-      totalNeeded: 2, coveredCredits: 1, shortfall: 1, incompatibleMintMessage: null,
+      totalNeeded: 2, coveredCredits: 1, shortfall: 1, incompatibleMintMessage: null, priceUnavailableMessage: null,
       creditsPerEndpoint: { 'https://east.example': 1, 'https://west.example': 1 },
     });
 
@@ -171,9 +171,24 @@ describe('dwn-gate', () => {
     }, {
       tariffs: { 'https://east.example': { unit: 'storage-50mb-1yr', creditsPerBlock: 2, mintUrl: 'https://mint.enbox.id' } },
     })).toEqual({
-      totalNeeded: 2, coveredCredits: 1, shortfall: 1, incompatibleMintMessage: null,
+      totalNeeded: 2, coveredCredits: 1, shortfall: 1, incompatibleMintMessage: null, priceUnavailableMessage: null,
       creditsPerEndpoint: { 'https://east.example': 2 },
     });
+
+    // High #2: Unavailable mint price blocks fresh mint exchange instead of guessing 1 credit, while matching service tokens stay covered.
+    const unpriced = evaluateCreditNeeds(['https://east.example'], { 'https://east.example': east }, {
+      mintUrl: 'https://mint.enbox.id', totalCredits: 1, serviceTokenCounts: {}, serviceTokensByUnit: {},
+    }, { unavailableTariffEndpoints: ['https://east.example'] });
+    expect(unpriced.shortfall).toBe(0);
+    expect(unpriced.priceUnavailableMessage).toMatch(/Unable to verify storage pricing/i);
+
+    const coveredDuringOutage = evaluateCreditNeeds(['https://east.example'], { 'https://east.example': east }, {
+      mintUrl: 'https://mint.enbox.id', totalCredits: 0,
+      serviceTokenCounts: { 'dwn-cf-east': { count: 1, totalCredits: 1 } },
+      serviceTokensByUnit: { 'dwn-cf-east': { 'storage-50mb-1yr': 1 } },
+    }, { unavailableTariffEndpoints: ['https://east.example'] });
+    expect(coveredDuringOutage.priceUnavailableMessage).toBeNull();
+    expect(coveredDuringOutage.shortfall).toBe(0);
 
     // Finding #3: Two endpoints sharing one audience with different supported units + shared universal mint credits.
     const sharedA = {
@@ -201,7 +216,7 @@ describe('dwn-gate', () => {
         },
       },
     )).toEqual({
-      totalNeeded: 5, coveredCredits: 3, shortfall: 2, incompatibleMintMessage: null,
+      totalNeeded: 5, coveredCredits: 3, shortfall: 2, incompatibleMintMessage: null, priceUnavailableMessage: null,
       creditsPerEndpoint: { 'https://a.example': 2, 'https://b.example': 3 },
     });
 

@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/Button';
 import { Dialog } from '@/components/ui/Dialog';
 import { formatEndpointHost } from '@/lib/dwn-gate';
 import { useAuthStore } from '@/stores/auth-store';
-import { useTermsRepairStore } from '@/stores/terms-repair-store';
+import { type TermsRepairEntry, useTermsRepairStore } from '@/stores/terms-repair-store';
 import { repairAcceptedTermsForEndpoint } from '@/enbox/registration-repair';
 
 export function TermsUpdatePromptDialog() {
@@ -18,6 +18,7 @@ export function TermsUpdatePromptDialog() {
   const reopenDeclined = useTermsRepairStore((s) => s.reopenDeclined);
   const [checked, setChecked] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [retryingEndpoint, setRetryingEndpoint] = useState<string | null>(null);
 
   useEffect(() => { setChecked(false); setSubmitting(false); }, [activePrompt?.endpoint, activePrompt?.termsHash]);
 
@@ -33,10 +34,22 @@ export function TermsUpdatePromptDialog() {
         await repairAcceptedTermsForEndpoint(agent, { ...current, tenantDids: unwaitedDids });
       }
     } catch (err) {
-      useTermsRepairStore.setState((s) => ({ declinedByEndpoint: { ...s.declinedByEndpoint, [current.endpoint]: current } }));
       toast.error(err instanceof Error ? err.message : 'Failed to resume sync after accepting terms.');
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleRetryFailed(entry: TermsRepairEntry) {
+    if (!agent || retryingEndpoint !== null) return;
+    setRetryingEndpoint(entry.endpoint);
+    try {
+      await repairAcceptedTermsForEndpoint(agent, entry);
+      toast.success(`Resumed sync for ${formatEndpointHost(entry.endpoint)}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to resume sync.');
+    } finally {
+      setRetryingEndpoint(null);
     }
   }
 
@@ -89,26 +102,36 @@ export function TermsUpdatePromptDialog() {
           <div className="flex items-start gap-2.5">
             <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
             <div className="min-w-0 flex-1 space-y-2 text-xs text-text-secondary">
-              <p>
-                Sync is paused for{' '}
-                <span className="font-mono text-text-primary">
-                  {declinedList.map((d) => formatEndpointHost(d.endpoint)).join(', ')}
-                </span>{' '}
-                until you accept the updated terms of service.
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {declinedList.map((entry) => (
-                  <Button
-                    key={entry.endpoint}
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => reopenDeclined(entry.endpoint)}
-                  >
-                    Review terms ({formatEndpointHost(entry.endpoint)})
-                  </Button>
-                ))}
-              </div>
+              {declinedList.map((entry) => (
+                <div key={entry.endpoint} className="space-y-1.5">
+                  <p>
+                    {entry.error
+                      ? <>Sync is paused for <span className="font-mono text-text-primary">{formatEndpointHost(entry.endpoint)}</span> after accepting updated terms ({entry.error}).</>
+                      : <>Sync is paused for <span className="font-mono text-text-primary">{formatEndpointHost(entry.endpoint)}</span> until you accept the updated terms of service.</>}
+                  </p>
+                  {entry.error ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      loading={retryingEndpoint === entry.endpoint}
+                      disabled={retryingEndpoint !== null}
+                      onClick={() => void handleRetryFailed(entry)}
+                    >
+                      Retry sync ({formatEndpointHost(entry.endpoint)})
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => reopenDeclined(entry.endpoint)}
+                    >
+                      Review terms ({formatEndpointHost(entry.endpoint)})
+                    </Button>
+                  )}
+                </div>
+              ))}
             </div>
           </div>
         </div>

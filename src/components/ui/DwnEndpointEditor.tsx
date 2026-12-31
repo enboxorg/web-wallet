@@ -80,7 +80,7 @@ export function DwnEndpointEditor({
               {badges.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5 pl-0.5">
                   {badges.map((b) => <Badge key={b.label} tone={b.tone} size="sm" title={b.title}>{b.label}</Badge>)}
-                  {entry?.status === 'unreachable' && onRetryEndpoint && (
+                  {(entry?.status === 'unreachable' || entry?.blindTariffStatus === 'unavailable') && onRetryEndpoint && (
                     <button type="button" disabled={disabled} onClick={() => onRetryEndpoint(endpoint)} className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium text-accent hover:bg-surface-2 disabled:opacity-50">
                       <RotateCw className="size-3" aria-hidden="true" />Retry
                     </button>

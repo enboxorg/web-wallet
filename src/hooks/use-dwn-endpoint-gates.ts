@@ -27,6 +27,7 @@ function summarizeGates(endpoints: readonly string[], cache: Readonly<Record<str
   const serverInfoByEndpoint: Record<string, ServerInfo> = {};
   const blindDescriptors: Record<string, ServerBlindTokenDescriptor> = {};
   const blindTariffs: Record<string, EndpointTariffCost> = {};
+  const unavailableTariffEndpoints: string[] = [];
   const confirmedEndpoints: string[] = [];
 
   for (const e of entries) {
@@ -38,6 +39,7 @@ function summarizeGates(endpoints: readonly string[], cache: Readonly<Record<str
       creditEndpoints.push(e.normalized);
       if (e.blindDescriptor) blindDescriptors[e.normalized] = e.blindDescriptor;
       if (e.blindTariff) blindTariffs[e.normalized] = e.blindTariff;
+      else if (e.blindTariffStatus === 'unavailable') unavailableTariffEndpoints.push(e.normalized);
     }
     if (e.requiresTermsOfService && e.termsText && e.termsHash && e.kind !== 'unsupported') {
       termsEndpoints.push({ endpoint: e.normalized, text: e.termsText, hash: e.termsHash });
@@ -49,13 +51,18 @@ function summarizeGates(endpoints: readonly string[], cache: Readonly<Record<str
   const blockingMessage = (active ? getDwnEndpointValidationError(endpoints) : null)
     ?? (unsupported ? `${formatEndpointHost(unsupported.normalized ?? unsupported.raw)}: ${unsupported.unsupportedReason ?? 'Unsupported registration method.'}`
       : unreachable ? `Unable to reach ${formatEndpointHost(unreachable.normalized ?? unreachable.raw)}. Click Retry or remove the endpoint.` : null);
-  const emptyVaultNeeds = evaluateCreditNeeds(creditEndpoints, blindDescriptors, null, { tariffs: blindTariffs });
+  const emptyVaultNeeds = evaluateCreditNeeds(creditEndpoints, blindDescriptors, null, {
+    tariffs: blindTariffs,
+    unavailableTariffEndpoints,
+  });
 
   return {
     stale, entries, isChecking: active && entries.some((e) => e.status === 'checking'),
     hasBlockingIssues: Boolean(blockingMessage), blockingMessage, creditEndpoints,
     requiredCredits: emptyVaultNeeds.totalNeeded,
     incompatibleMintMessage: active ? emptyVaultNeeds.incompatibleMintMessage : null,
+    priceUnavailableMessage: active ? emptyVaultNeeds.priceUnavailableMessage : null,
+    unavailableTariffEndpoints,
     termsEndpoints, serverInfoByEndpoint, blindDescriptors, blindTariffs, confirmedEndpoints,
   };
 }

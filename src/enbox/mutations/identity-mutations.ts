@@ -291,8 +291,9 @@ function preflightIdentityCreationGatesEffect(
 
     if (blindEndpoints.length > 0) {
       const summary = yield* Effect.tryPromise({ try: () => getVaultSummary(agent), catch: sdkError('identity.preflightVault') });
-      const mintConfigs = new Map<string, MintConfigDocument | null>();
+      const mintConfigs = new Map<string, { config: MintConfigDocument | null; error?: string }>();
       const blindTariffs: Record<string, EndpointTariffCost> = {};
+      const unavailableTariffEndpoints: string[] = [];
       for (const ep of blindEndpoints) {
         const res = yield* Effect.tryPromise({
           try: () => resolveEndpointTariff(blindDescriptors[ep]!, { preferredMintUrl: summary?.mintUrl, mintConfigs }),
@@ -300,9 +301,14 @@ function preflightIdentityCreationGatesEffect(
         });
         if (res.status === 'unsupported') return yield* Effect.fail(new Error(res.reason));
         if (res.status === 'ok') blindTariffs[ep] = res.tariff;
+        else unavailableTariffEndpoints.push(ep);
       }
-      const needs = evaluateCreditNeeds(blindEndpoints, blindDescriptors, summary, { tariffs: blindTariffs });
+      const needs = evaluateCreditNeeds(blindEndpoints, blindDescriptors, summary, {
+        tariffs: blindTariffs,
+        unavailableTariffEndpoints,
+      });
       if (needs.incompatibleMintMessage) return yield* Effect.fail(new Error(needs.incompatibleMintMessage));
+      if (needs.priceUnavailableMessage) return yield* Effect.fail(new Error(needs.priceUnavailableMessage));
       if (needs.shortfall > 0) {
         return yield* Effect.fail(new Error(
           `Insufficient credits: need ${needs.totalNeeded}, have ${needs.coveredCredits} to register with ${blindEndpoints.join(', ')}. Claim a storage invite or add credits first.`,

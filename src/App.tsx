@@ -104,8 +104,11 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
   }, [autoMode, agent, gates.creditEndpoints.length]);
 
   const creditNeeds = useMemo(
-    () => evaluateCreditNeeds(gates.creditEndpoints, gates.blindDescriptors, vaultSummary, { tariffs: gates.blindTariffs }),
-    [gates.creditEndpoints, gates.blindDescriptors, gates.blindTariffs, vaultSummary],
+    () => evaluateCreditNeeds(gates.creditEndpoints, gates.blindDescriptors, vaultSummary, {
+      tariffs: gates.blindTariffs,
+      unavailableTariffEndpoints: gates.unavailableTariffEndpoints,
+    }),
+    [gates.creditEndpoints, gates.blindDescriptors, gates.blindTariffs, gates.unavailableTariffEndpoints, vaultSummary],
   );
 
   // Zero-click path: craft the identity silently right after onboarding.
@@ -142,7 +145,8 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
         if (snapshot.creditEndpoints.length > 0 && agent) {
           const funded = await claimInviteForShortfall({
             agent, creditEndpoints: snapshot.creditEndpoints, blindDescriptors: snapshot.blindDescriptors,
-            blindTariffs: snapshot.blindTariffs, inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary,
+            blindTariffs: snapshot.blindTariffs, unavailableTariffEndpoints: snapshot.unavailableTariffEndpoints,
+            inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary,
           });
           setVaultSummary(funded.summary);
           if (funded.claimed) { setInviteCode(''); setInvitePreview(null); }
@@ -162,8 +166,9 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
   );
 
   if (autoMode) return <Loader message="Setting up your profile..." fullScreen />;
-  const gateAlert = gates.blockingMessage ?? creditNeeds.incompatibleMintMessage;
-  const unreachableEntries = gates.entries.filter((e) => e.status === 'unreachable');
+  const creditBlock = creditNeeds.incompatibleMintMessage ?? creditNeeds.priceUnavailableMessage;
+  const gateAlert = gates.blockingMessage ?? creditBlock;
+  const retryableEntries = gates.entries.filter((e) => e.status === 'unreachable' || e.blindTariffStatus === 'unavailable');
 
   return (
     <AuthLayout width="md">
@@ -171,13 +176,13 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
         {gateAlert && (
           <div className="flex w-full max-w-sm flex-col items-center gap-2 text-center">
             <p className="text-sm text-error" role="alert">{gateAlert}</p>
-            {unreachableEntries.length > 0 && (
+            {retryableEntries.length > 0 && (
               <Button
                 type="button"
                 variant="secondary"
                 size="sm"
                 disabled={isCreating}
-                onClick={() => unreachableEntries.forEach((e) => gates.retryEndpoint(e.raw))}
+                onClick={() => retryableEntries.forEach((e) => gates.retryEndpoint(e.raw))}
               >
                 Retry
               </Button>
@@ -192,7 +197,7 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
             onToggle={gates.toggleTerms}
           />
         </div>
-        {!creditNeeds.incompatibleMintMessage && creditNeeds.shortfall > 0 && (
+        {!creditBlock && creditNeeds.shortfall > 0 && (
           <div className="w-full max-w-sm">
             <StarterStorageInviteBox
               blindEndpointCount={creditNeeds.shortfall}

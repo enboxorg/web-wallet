@@ -36,10 +36,12 @@ import {
 import {
   type BlindTokenVaultSummary,
   claimAndStoreInvite,
+  getReusablePendingRegistrationEndpoints,
   getVaultSummary,
   redeemStorageBlockForDid,
   refreshMintCredits,
 } from '@/enbox/blind-token-vault';
+import { ensureRegistrationForDids } from '@/enbox/registration';
 
 interface EndpointStorageStatus {
   endpoint: string;
@@ -147,7 +149,9 @@ export default function CreditsPage() {
   const activeEndpointsKey = activeEndpoints.join('|');
 
   const [endpointStates, setEndpointStates] = useState<Record<string, EndpointStorageStatus>>({});
+  const [pendingRegEndpoints, setPendingRegEndpoints] = useState<Set<string>>(() => new Set());
   const [topUpEndpoint, setTopUpEndpoint] = useState<string | null>(null);
+  const [resumingEndpoint, setResumingEndpoint] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const endpointGenRef = useRef(0);
   const prevDidRef = useRef(selectedDid);
@@ -266,13 +270,16 @@ export default function CreditsPage() {
 
     const endpoints = activeEndpointsKey.split('|').filter(Boolean);
     if (!selectedDid || endpoints.length === 0) return;
+    void getReusablePendingRegistrationEndpoints(agent, selectedDid).then((pending) => {
+      if (mountedRef.current && gen === endpointGenRef.current) setPendingRegEndpoints(pending);
+    });
     if (forceInfoRefresh) {
       clearEndpointBlindTokenCache();
     }
     for (const endpoint of endpoints) {
       void refreshEndpointStatus(endpoint, selectedDid, forceInfoRefresh, gen);
     }
-  }, [selectedDid, activeEndpointsKey, refreshEndpointStatus]);
+  }, [agent, selectedDid, activeEndpointsKey, refreshEndpointStatus]);
 
   useEffect(() => {
     refreshAllEndpoints(false);
@@ -344,6 +351,32 @@ export default function CreditsPage() {
       toast.error(msg);
     } finally {
       setInviteBusy(null);
+    }
+  }
+
+  async function handleResumeRegistration(endpoint: string, descriptor: ServerBlindTokenDescriptor) {
+    if (!selectedDid) return;
+    setResumingEndpoint(endpoint);
+    try {
+      await ensureRegistrationForDids(agent, [endpoint], [selectedDid], {
+        serverInfoByEndpoint: {
+          [endpoint]: { registrationRequirements: ['blind-token-v1'], blindToken: descriptor } as never,
+        },
+      });
+      toast.success(`Resumed registration on ${formatEndpointLabel(endpoint)}`);
+      await agent.sync?.refreshIdentityRouting?.(selectedDid).catch(() => undefined);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to resume registration';
+      toast.error(msg);
+    } finally {
+      await Promise.all([
+        loadVaultAndMint(),
+        getReusablePendingRegistrationEndpoints(agent, selectedDid).then((pending) => {
+          if (mountedRef.current) setPendingRegEndpoints(pending);
+        }),
+        refreshEndpointStatus(endpoint, selectedDid, false, endpointGenRef.current),
+      ]);
+      setResumingEndpoint(null);
     }
   }
 
@@ -613,8 +646,10 @@ export default function CreditsPage() {
               const heldForAudience = descriptor
                 ? (vaultSummary?.serviceTokenCounts[descriptor.audience]?.count ?? 0)
                 : 0;
+              const hasPendingRegistration = pendingRegEndpoints.has(endpoint);
               const canTopUp =
                 Boolean(descriptor) &&
+                !hasPendingRegistration &&
                 (heldForAudience > 0 || (tariffAvailable && mintAccepted && totalCredits >= unitCost));
 
               const limitBytes = quota?.storage.limitBytes ?? 0;
@@ -709,18 +744,33 @@ export default function CreditsPage() {
                   {descriptor && (
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-3">
                       <span className="text-xs text-text-tertiary">
-                        {tariffAvailable && !mintAccepted && heldForAudience === 0
-                          ? `Credits from ${formatEndpointLabel(activeMintUrl)} are not accepted by this endpoint`
-                          : tariffSummary}
+                        {hasPendingRegistration
+                          ? 'Initial registration is pending. Resume registration to reconcile your reserved credit before topping up.'
+                          : tariffAvailable && !mintAccepted && heldForAudience === 0
+                            ? `Credits from ${formatEndpointLabel(activeMintUrl)} are not accepted by this endpoint`
+                            : tariffSummary}
                       </span>
-                      <Button
-                        size="sm"
-                        onClick={() => void handleAddStorage(endpoint, descriptor)}
-                        loading={topUpEndpoint === endpoint}
-                        disabled={!canTopUp || topUpEndpoint !== null}
-                      >
-                        Add storage block
-                      </Button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {hasPendingRegistration && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => void handleResumeRegistration(endpoint, descriptor)}
+                            loading={resumingEndpoint === endpoint}
+                            disabled={resumingEndpoint !== null || topUpEndpoint !== null}
+                          >
+                            Resume registration
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          onClick={() => void handleAddStorage(endpoint, descriptor)}
+                          loading={topUpEndpoint === endpoint}
+                          disabled={!canTopUp || topUpEndpoint !== null || resumingEndpoint !== null}
+                        >
+                          Add storage block
+                        </Button>
+                      </div>
                     </div>
                   )}
                 </div>

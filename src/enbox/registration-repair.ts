@@ -42,23 +42,40 @@ export async function repairAcceptedTermsForEndpoint(
   agent: EnboxAgent,
   entry: TermsRepairEntry,
 ): Promise<void> {
+  const store = useTermsRepairStore.getState();
+  let firstError: unknown;
   for (const tenantDid of entry.tenantDids) {
     const repairKey = JSON.stringify([tenantDid, entry.endpoint]);
-    await registrationRepairFlights.run(agent, repairKey, async (): Promise<void> => {
-      await ensureRegistrationForDids(agent, [entry.endpoint], [tenantDid], {
-        serverInfoByEndpoint: { [entry.endpoint]: entry.serverInfo },
-        acceptedTermsHashesByEndpoint: { [entry.endpoint]: entry.termsHash },
+    try {
+      await registrationRepairFlights.run(agent, repairKey, async (): Promise<void> => {
+        await ensureRegistrationForDids(agent, [entry.endpoint], [tenantDid], {
+          serverInfoByEndpoint: { [entry.endpoint]: entry.serverInfo },
+          acceptedTermsHashesByEndpoint: { [entry.endpoint]: entry.termsHash },
+        });
+        await agent.sync.refreshIdentityRouting(tenantDid);
       });
-      await agent.sync.refreshIdentityRouting(tenantDid);
-    });
+      store.recordRepairSuccess(entry.endpoint, tenantDid);
+    } catch (err) {
+      firstError ??= err;
+      store.recordRepairFailure({
+        endpoint: entry.endpoint,
+        termsText: entry.termsText,
+        termsHash: entry.termsHash,
+        serverInfo: entry.serverInfo,
+        tenantDid,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
+  if (firstError !== undefined) throw firstError;
 }
 
 /**
  * Repair a remote tenant registration only after sync receives a definitive
- * server rejection. For outdated terms-of-service rejections, fetches fresh
- * terms, prompts once per `(endpoint, termsHash)`, and retries with the
- * accepted hash on approval (covering both PoW and provider-auth).
+ * server rejection. For outdated terms-of-service rejections, groups overlapping
+ * repairs per endpoint for the lifetime of the active batch, prompts once per
+ * `(endpoint, termsHash)`, retains failed DIDs on post-acceptance failure for
+ * visible recovery, and refreshes routing on success (covering PoW and provider-auth).
  */
 export async function repairRegistrationFromSyncEvent(
   agent: EnboxAgent,
@@ -72,29 +89,48 @@ export async function repairRegistrationFromSyncEvent(
   const repairKey = JSON.stringify([event.tenantDid, endpoint]);
   return registrationRepairFlights.run(agent, repairKey, async (): Promise<boolean> => {
     if (isOutdatedTermsFailure(event.error)) {
-      const probed = await probeDwnEndpoint(endpoint);
-      if (probed.status !== 'ready' || !probed.serverInfo || probed.kind === 'unsupported') {
-        throw new Error(probed.unsupportedReason ?? probed.error ?? `Unable to fetch updated terms of service for ${endpoint}.`);
+      const store = useTermsRepairStore.getState();
+      store.beginRepairBatch(endpoint);
+      try {
+        const probed = await probeDwnEndpoint(endpoint);
+        if (probed.status !== 'ready' || !probed.serverInfo || probed.kind === 'unsupported') {
+          throw new Error(probed.unsupportedReason ?? probed.error ?? `Unable to fetch updated terms of service for ${endpoint}.`);
+        }
+        if (!probed.termsText || !probed.termsHash) {
+          throw new Error(`Endpoint ${endpoint} reported outdated terms of service but did not advertise terms text.`);
+        }
+        const acceptedHash = await store.requestAcceptance({
+          endpoint,
+          termsText: probed.termsText,
+          termsHash: probed.termsHash,
+          serverInfo: probed.serverInfo,
+          tenantDid: event.tenantDid,
+        });
+        if (!acceptedHash) {
+          return false;
+        }
+        try {
+          await ensureRegistrationForDids(agent, [endpoint], [event.tenantDid], {
+            serverInfoByEndpoint: { [endpoint]: probed.serverInfo },
+            acceptedTermsHashesByEndpoint: { [endpoint]: acceptedHash },
+          });
+          await agent.sync.refreshIdentityRouting(event.tenantDid);
+          store.recordRepairSuccess(endpoint, event.tenantDid);
+          return true;
+        } catch (err) {
+          store.recordRepairFailure({
+            endpoint,
+            termsText: probed.termsText,
+            termsHash: acceptedHash,
+            serverInfo: probed.serverInfo,
+            tenantDid: event.tenantDid,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          throw err;
+        }
+      } finally {
+        store.endRepairBatch(endpoint);
       }
-      if (!probed.termsText || !probed.termsHash) {
-        throw new Error(`Endpoint ${endpoint} reported outdated terms of service but did not advertise terms text.`);
-      }
-      const acceptedHash = await useTermsRepairStore.getState().requestAcceptance({
-        endpoint,
-        termsText: probed.termsText,
-        termsHash: probed.termsHash,
-        serverInfo: probed.serverInfo,
-        tenantDid: event.tenantDid,
-      });
-      if (!acceptedHash) {
-        return false;
-      }
-      await ensureRegistrationForDids(agent, [endpoint], [event.tenantDid], {
-        serverInfoByEndpoint: { [endpoint]: probed.serverInfo },
-        acceptedTermsHashesByEndpoint: { [endpoint]: acceptedHash },
-      });
-      await agent.sync.refreshIdentityRouting(event.tenantDid);
-      return true;
     }
 
     await ensureRegistrationForDids(agent, [endpoint], [event.tenantDid]);

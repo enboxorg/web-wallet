@@ -77,11 +77,25 @@ describe('WelcomeScreen', () => {
     expect(passkeyMocks.markPinAuthMethod).toHaveBeenCalled();
   });
 
-  it('requires an invite code for valid blind-token endpoints and rejects missing metadata or incompatible mints up front', async () => {
+  it('requires an invite code for valid blind-token endpoints and rejects missing metadata, mint outage, or incompatible mints up front', async () => {
     vi.restoreAllMocks();
+    const mintConfig = {
+      version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+      mintDenominations: [{ unit: 'c1', credits: 1 }],
+      tariffs: [
+        { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', credits: 1 },
+        { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr', credits: 1 },
+      ],
+      currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+      keys: [
+        { kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true },
+        { kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-cf-west:storage-50mb-1yr:2026-Q4', aud: 'dwn-cf-west', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true },
+      ],
+    };
     mockFetchByRoute({
       'https://cf-east.dwn.enbox.id/info': () => new Response(JSON.stringify(validBlind('dwn-cf-east')), { status: 200 }),
       'https://cf-west.dwn.enbox.id/info': () => new Response(JSON.stringify(validBlind('dwn-cf-west')), { status: 200 }),
+      'https://mint.enbox.id/.well-known/mint-config.json': () => new Response(JSON.stringify(mintConfig), { status: 200 }),
     });
     passkeyMocks.isPasskeyVaultUnsupportedError.mockReturnValue(false);
     const { unmount } = render(<WelcomeScreen {...defaults} />);
@@ -89,6 +103,20 @@ describe('WelcomeScreen', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(/invite code/i);
     expect(defaults.onSetup).not.toHaveBeenCalled();
     unmount();
+
+    // High #2: Mint 503 outage blocks submit with pricing-unavailable alert + Retry button, hiding invite box.
+    vi.restoreAllMocks();
+    mockFetchByRoute({
+      'https://cf-east.dwn.enbox.id/info': () => new Response(JSON.stringify(validBlind('dwn-cf-east')), { status: 200 }),
+      'https://cf-west.dwn.enbox.id/info': () => new Response(JSON.stringify(validBlind('dwn-cf-west')), { status: 200 }),
+      'https://mint.enbox.id/.well-known/mint-config.json': () => new Response('outage', { status: 503 }),
+    });
+    const utils = render(<WelcomeScreen {...defaults} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Unable to verify storage pricing/i);
+    expect(screen.getByRole('button', { name: /^retry$/i })).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /create my wallet/i })).toBeDisabled();
+    utils.unmount();
 
     // Missing blindToken metadata -> visible alert outside collapsed Network options, no invite box, button disabled.
     vi.restoreAllMocks();

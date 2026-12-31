@@ -463,6 +463,7 @@ export default function DWebConnectPage() {
       setOpenerStarter(resolvedOpenerStarter);
       setOpenerProbeCheckedKey(probeKey);
     }
+    if (snapshot.priceUnavailableMessage) throw new Error(snapshot.priceUnavailableMessage);
     if (resolvedOpenerStarter && origin) return { ...base, source: 'opener', blindEndpointsCount: resolvedBlindEndpoints.length };
     if (snapshot.incompatibleMintMessage) throw new Error(snapshot.incompatibleMintMessage);
     try {
@@ -625,9 +626,10 @@ export default function DWebConnectPage() {
   const onboardGates = useDwnEndpointGates(onboardDwnEndpoints, { enabled: onboardingSupported });
   const blindEndpoints = onboardGates.creditEndpoints;
   const manualIncompatibleMint = !openerStarter ? onboardGates.incompatibleMintMessage : null;
-  const onboardGateAlert = onboardGates.blockingMessage ?? manualIncompatibleMint;
+  const creditBlock = manualIncompatibleMint ?? onboardGates.priceUnavailableMessage;
+  const onboardGateAlert = onboardGates.blockingMessage ?? creditBlock;
   const onboardSubmitDisabled =
-    onboardGates.hasBlockingIssues || Boolean(manualIncompatibleMint) || onboardGates.unacceptedTerms;
+    onboardGates.hasBlockingIssues || Boolean(creditBlock) || onboardGates.unacceptedTerms;
 
   useEffect(() => {
     if (!onboardingSupported || !origin || blindEndpoints.length === 0) {
@@ -856,7 +858,7 @@ export default function DWebConnectPage() {
                       disabled={onboardBusy}
                       onToggle={(ep, hash, acc) => { setOnboardError(null); onboardGates.toggleTerms(ep, hash, acc); }}
                     />
-                    {!manualIncompatibleMint && (
+                    {!creditBlock && (
                       <StarterStorageOnboardingSection
                         blindEndpointCount={blindEndpoints.length}
                         requiredCredits={onboardGates.requiredCredits}

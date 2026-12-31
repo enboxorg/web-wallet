@@ -403,8 +403,19 @@ describe('EditIdentityPage', () => {
         secrets,
       } as never,
     });
+    let mintOnline = false;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
+      if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
+        if (!mintOnline) return new Response('outage', { status: 503 });
+        return new Response(JSON.stringify({
+          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+          mintDenominations: [{ unit: 'c1', credits: 1 }],
+          tariffs: [{ aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', credits: 1 }],
+          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
+        }), { status: 200 });
+      }
       if (url === `${paidEp}/info`) {
         return new Response(JSON.stringify({
           registrationRequirements: ['blind-token-v1'],
@@ -420,7 +431,7 @@ describe('EditIdentityPage', () => {
       return new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 });
     });
 
-    // 1. Same DID retrying the failed paid endpoint: NO invite box, save proceeds directly to updateEndpoints.
+    // 1. Same DID retrying the failed paid endpoint EVEN DURING MINT 503: NO invite box, save proceeds directly to updateEndpoints.
     const { unmount } = renderWithProviders(<EditIdentityPage />, { initialRoute: `/identity/${encodeURIComponent(testDid)}/edit` });
     fireEvent.click(screen.getByRole('button', { name: /add endpoint/i }));
     fireEvent.change(screen.getByLabelText('DWN endpoint 2'), { target: { value: paidEp } });
@@ -433,7 +444,8 @@ describe('EditIdentityPage', () => {
     expect(mocks.claimAndStoreInvite).not.toHaveBeenCalled();
     unmount();
 
-    // 2. Different DID cannot reuse testDid's pending token: still sees 0 credits and invite box is shown.
+    // 2. Different DID cannot reuse testDid's pending token: once mint is online, sees 0 credits and invite box is shown.
+    mintOnline = true;
     mocks.updateEndpoints.mockClear();
     mocks.activeDid = 'did:dht:other-did';
     mocks.identities = [createMockIdentity({ did: 'did:dht:other-did', name: 'Other' })];

@@ -1386,6 +1386,15 @@ describe('AppConnectPage', () => {
             { status: 200 },
           );
         }
+        if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
+          return new Response(JSON.stringify({
+            version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+            mintDenominations: [{ unit: 'c1', credits: 1 }],
+            tariffs: [{ aud: 'dwn-example', unit: 'storage-50mb-1yr', credits: 1 }],
+            currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+            keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-example:storage-50mb-1yr:2026-Q4', aud: 'dwn-example', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
+          }), { status: 200 });
+        }
         if (url === 'https://api.briand.app/api/onboarding/storage-handoff/handoffToken123456' && (!init?.method || init.method === 'GET')) {
           return new Response(
             JSON.stringify({

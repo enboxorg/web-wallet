@@ -26,6 +26,13 @@ import { normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
 
 export const BLIND_TOKENS_SECRET_KEY = 'enbox:blind-tokens:v1';
 
+export class PendingRegistrationAttemptError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PendingRegistrationAttemptError';
+  }
+}
+
 export interface PendingRegistrationAttempt {
   did: string;
   endpoint: string;
@@ -964,6 +971,14 @@ export async function redeemStorageBlockForDid(
   grantedBytes: number;
   durationSeconds: number;
 }> {
+  const normalized = normalizeDwnEndpoint(params.endpoint);
+  const reusablePending = await getReusablePendingRegistrationEndpoints(agent, params.did);
+  if (reusablePending.has(normalized)) {
+    throw new PendingRegistrationAttemptError(
+      `Initial registration for ${normalized} is still pending. Resume registration to reconcile or resend your reserved credit before adding another storage block.`,
+    );
+  }
+
   const registrationUrl = resolveSameOriginEndpointUrl(
     params.endpoint,
     params.descriptor.registrationUrl,

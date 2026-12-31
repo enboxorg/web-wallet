@@ -124,9 +124,13 @@ function EditIdentityForm({ did }: { did: string }) {
   );
   const lowStorageEndpoints = useMemo(() => gates.creditEndpoints.filter((ep) => { const s = quotaByEndpoint[ep]; return s?.state === 'registered' && s.lowStorage; }), [gates.creditEndpoints, quotaByEndpoint]);
   const creditNeeds = useMemo(
-    () => evaluateCreditNeeds(unregisteredCreditEndpoints, gates.blindDescriptors, vaultSummary, { tariffs: gates.blindTariffs }),
-    [unregisteredCreditEndpoints, gates.blindDescriptors, gates.blindTariffs, vaultSummary],
+    () => evaluateCreditNeeds(unregisteredCreditEndpoints, gates.blindDescriptors, vaultSummary, {
+      tariffs: gates.blindTariffs,
+      unavailableTariffEndpoints: gates.unavailableTariffEndpoints,
+    }),
+    [unregisteredCreditEndpoints, gates.blindDescriptors, gates.blindTariffs, gates.unavailableTariffEndpoints, vaultSummary],
   );
+  const creditBlock = creditNeeds.incompatibleMintMessage ?? creditNeeds.priceUnavailableMessage;
 
   // Avatar state
   const [avatarFile, setAvatarFile] = useState<File | null>(null);
@@ -267,7 +271,11 @@ function EditIdentityForm({ did }: { did: string }) {
               .filter(([ep, s]) => s.state === 'unregistered' && !reusable.has(ep))
               .map(([ep]) => ep);
             if (unregistered.length > 0) {
-              const funded = await claimInviteForShortfall({ agent, creditEndpoints: unregistered, blindDescriptors: snapshot.blindDescriptors, blindTariffs: snapshot.blindTariffs, inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary });
+              const funded = await claimInviteForShortfall({
+                agent, creditEndpoints: unregistered, blindDescriptors: snapshot.blindDescriptors,
+                blindTariffs: snapshot.blindTariffs, unavailableTariffEndpoints: snapshot.unavailableTariffEndpoints,
+                inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary,
+              });
               setVaultSummary(funded.summary);
               if (funded.claimed) { setInviteCode(''); setInvitePreview(null); }
             }
@@ -414,13 +422,13 @@ function EditIdentityForm({ did }: { did: string }) {
                 <p>Storage is full on <span className="font-mono text-text-primary">{lowStorageEndpoints.map(formatEndpointHost).join(', ')}</span>. Saving keeps this registered node without re-charging; manage storage in Settings -&gt; Credits &amp; Storage.</p>
               </div>
             )}
-            {endpointsChanged && (gates.blockingMessage ?? creditNeeds.incompatibleMintMessage) && (
-              <p className="text-sm text-error" role="alert">{gates.blockingMessage ?? creditNeeds.incompatibleMintMessage}</p>
+            {endpointsChanged && (gates.blockingMessage ?? creditBlock) && (
+              <p className="text-sm text-error" role="alert">{gates.blockingMessage ?? creditBlock}</p>
             )}
             {endpointsChanged && (
               <TermsOfServiceBox termsEndpoints={gates.termsEndpoints} acceptedHashes={gates.acceptedTerms} disabled={updateProfile.isPending || updateEndpoints.isPending || savingEndpoints} onToggle={(ep, hash, acc) => { setEndpointError(null); gates.toggleTerms(ep, hash, acc); }} />
             )}
-            {endpointsChanged && !creditNeeds.incompatibleMintMessage && creditNeeds.shortfall > 0 && (
+            {endpointsChanged && !creditBlock && creditNeeds.shortfall > 0 && (
               <StarterStorageInviteBox blindEndpointCount={creditNeeds.shortfall} hint={`Adding these cloud nodes needs ${creditNeeds.totalNeeded} credit${creditNeeds.totalNeeded === 1 ? '' : 's'} (${creditNeeds.coveredCredits} in vault; ${creditNeeds.shortfall} more needed).`} inviteCode={inviteCode} onInviteCodeChange={(code) => { setInviteCode(code); setEndpointError(null); }} preview={invitePreview} onPreviewChange={setInvitePreview} />
             )}
             {endpointError && <p className="text-sm text-error" role="alert">{endpointError}</p>}
@@ -434,7 +442,7 @@ function EditIdentityForm({ did }: { did: string }) {
           <Button
             type="submit"
             loading={updateProfile.isPending || updateEndpoints.isPending || savingEndpoints}
-            disabled={endpointsChanged && (gates.hasBlockingIssues || Boolean(creditNeeds.incompatibleMintMessage) || gates.unacceptedTerms)}
+            disabled={endpointsChanged && (gates.hasBlockingIssues || Boolean(creditBlock) || gates.unacceptedTerms)}
             className="w-full sm:w-auto"
           >
             Save Changes

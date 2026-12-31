@@ -7,10 +7,13 @@ export interface TermsRepairEntry {
   readonly termsHash: string;
   readonly serverInfo: ServerInfo;
   readonly tenantDids: readonly string[];
+  readonly error?: string;
 }
 
 type Waiter = { tenantDid: string; resolve: (acceptedHash: string | null) => void };
 const waitersByKey = new Map<string, Waiter[]>();
+const activeBatchCountByEndpoint = new Map<string, number>();
+const batchAcceptedHashByEndpoint = new Map<string, string>();
 const keyFor = (endpoint: string, hash: string) => `${endpoint}\0${hash}`;
 
 function resolveWaiters(endpoint: string, hash: string, value: string | null): Set<string> {
@@ -30,9 +33,13 @@ interface TermsRepairState {
   activePrompt: TermsRepairEntry | null;
   queue: TermsRepairEntry[];
   declinedByEndpoint: Record<string, TermsRepairEntry>;
-  requestAcceptance: (params: Omit<TermsRepairEntry, 'tenantDids'> & { tenantDid: string }) => Promise<string | null>;
+  beginRepairBatch: (endpoint: string) => void;
+  endRepairBatch: (endpoint: string) => void;
+  requestAcceptance: (params: Omit<TermsRepairEntry, 'tenantDids' | 'error'> & { tenantDid: string }) => Promise<string | null>;
   acceptActive: () => string[];
   declineActive: () => void;
+  recordRepairFailure: (params: Omit<TermsRepairEntry, 'tenantDids'> & { tenantDid: string; error: string }) => void;
+  recordRepairSuccess: (endpoint: string, tenantDid: string) => void;
   reopenDeclined: (endpoint: string) => TermsRepairEntry | null;
   clearDeclined: (endpoint: string) => void;
   reset: () => void;
@@ -45,7 +52,26 @@ export const useTermsRepairStore = create<TermsRepairState>((set, get) => ({
   queue: [],
   declinedByEndpoint: {},
 
+  beginRepairBatch(endpoint) {
+    activeBatchCountByEndpoint.set(endpoint, (activeBatchCountByEndpoint.get(endpoint) ?? 0) + 1);
+  },
+
+  endRepairBatch(endpoint) {
+    const next = (activeBatchCountByEndpoint.get(endpoint) ?? 0) - 1;
+    if (next <= 0) {
+      activeBatchCountByEndpoint.delete(endpoint);
+      batchAcceptedHashByEndpoint.delete(endpoint);
+    } else {
+      activeBatchCountByEndpoint.set(endpoint, next);
+    }
+  },
+
   requestAcceptance({ endpoint, termsText, termsHash, serverInfo, tenantDid }) {
+    // Reuse acceptance for identical terms within the same overlapping repair batch.
+    if ((activeBatchCountByEndpoint.get(endpoint) ?? 0) > 0 && batchAcceptedHashByEndpoint.get(endpoint) === termsHash) {
+      return Promise.resolve(termsHash);
+    }
+
     const state = get();
     const declined = state.declinedByEndpoint[endpoint];
     if (declined?.termsHash === termsHash) {
@@ -91,6 +117,9 @@ export const useTermsRepairStore = create<TermsRepairState>((set, get) => ({
   acceptActive() {
     const { activePrompt, queue } = get();
     if (!activePrompt) return [];
+    if ((activeBatchCountByEndpoint.get(activePrompt.endpoint) ?? 0) > 0) {
+      batchAcceptedHashByEndpoint.set(activePrompt.endpoint, activePrompt.termsHash);
+    }
     const [next, ...rest] = queue;
     set({ activePrompt: next ?? null, queue: rest });
     const waitedDids = resolveWaiters(activePrompt.endpoint, activePrompt.termsHash, activePrompt.termsHash);
@@ -109,15 +138,47 @@ export const useTermsRepairStore = create<TermsRepairState>((set, get) => ({
     resolveWaiters(activePrompt.endpoint, activePrompt.termsHash, null);
   },
 
+  recordRepairFailure({ endpoint, termsText, termsHash, serverInfo, tenantDid, error }) {
+    const { declinedByEndpoint } = get();
+    const existing = declinedByEndpoint[endpoint];
+    const tenantDids = existing?.termsHash === termsHash
+      ? mergeDid(existing.tenantDids, tenantDid)
+      : [tenantDid];
+    set({
+      declinedByEndpoint: {
+        ...declinedByEndpoint,
+        [endpoint]: { endpoint, termsText, termsHash, serverInfo, tenantDids, error },
+      },
+    });
+  },
+
+  recordRepairSuccess(endpoint, tenantDid) {
+    const { declinedByEndpoint } = get();
+    const existing = declinedByEndpoint[endpoint];
+    if (!existing) return;
+    const remaining = existing.tenantDids.filter((d) => d !== tenantDid);
+    const next = { ...declinedByEndpoint };
+    if (remaining.length > 0) next[endpoint] = { ...existing, tenantDids: remaining };
+    else delete next[endpoint];
+    set({ declinedByEndpoint: next });
+  },
+
   reopenDeclined(endpoint) {
     const { activePrompt, queue, declinedByEndpoint } = get();
     const declined = declinedByEndpoint[endpoint];
     if (!declined) return null;
     const nextDeclined = { ...declinedByEndpoint };
     delete nextDeclined[endpoint];
-    if (!activePrompt) set({ activePrompt: declined, declinedByEndpoint: nextDeclined });
-    else set({ queue: [...queue, declined], declinedByEndpoint: nextDeclined });
-    return declined;
+    const entry: TermsRepairEntry = {
+      endpoint: declined.endpoint,
+      termsText: declined.termsText,
+      termsHash: declined.termsHash,
+      serverInfo: declined.serverInfo,
+      tenantDids: declined.tenantDids,
+    };
+    if (!activePrompt) set({ activePrompt: entry, declinedByEndpoint: nextDeclined });
+    else set({ queue: [...queue, entry], declinedByEndpoint: nextDeclined });
+    return entry;
   },
 
   clearDeclined(endpoint) {
@@ -133,6 +194,8 @@ export const useTermsRepairStore = create<TermsRepairState>((set, get) => ({
       for (const waiter of waiters) waiter.resolve(null);
     }
     waitersByKey.clear();
+    activeBatchCountByEndpoint.clear();
+    batchAcceptedHashByEndpoint.clear();
     set({ activePrompt: null, queue: [], declinedByEndpoint: {} });
   },
 }));

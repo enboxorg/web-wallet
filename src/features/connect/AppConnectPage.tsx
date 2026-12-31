@@ -325,9 +325,10 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   const onboardGates = useDwnEndpointGates(onboardDwnEndpoints, { enabled: onboardingSupported });
   const blindEndpoints = onboardGates.creditEndpoints;
   const manualIncompatibleMint = !remoteStarter ? onboardGates.incompatibleMintMessage : null;
-  const onboardGateAlert = onboardGates.blockingMessage ?? manualIncompatibleMint;
+  const creditBlock = manualIncompatibleMint ?? onboardGates.priceUnavailableMessage;
+  const onboardGateAlert = onboardGates.blockingMessage ?? creditBlock;
   const onboardSubmitDisabled =
-    onboardGates.hasBlockingIssues || Boolean(manualIncompatibleMint) || onboardGates.unacceptedTerms;
+    onboardGates.hasBlockingIssues || Boolean(creditBlock) || onboardGates.unacceptedTerms;
 
   useEffect(() => {
     if (!onboardingSupported || !starterHandoffToken || blindEndpoints.length === 0) {
@@ -1001,6 +1002,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       setRemoteStarter(resolvedRemoteStarter);
       setRemoteProbeCheckedToken(starterHandoffToken);
     }
+    if (snapshot.priceUnavailableMessage) throw new Error(snapshot.priceUnavailableMessage);
     if (resolvedRemoteStarter && starterHandoffToken) return { ...base, source: 'remote', token: starterHandoffToken, blindEndpointsCount: resolvedBlindEndpoints.length };
     if (snapshot.incompatibleMintMessage) throw new Error(snapshot.incompatibleMintMessage);
     try {
@@ -1535,7 +1537,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                       disabled={onboardBusy}
                       onToggle={(ep, hash, acc) => { setOnboardError(null); onboardGates.toggleTerms(ep, hash, acc); }}
                     />
-                    {!manualIncompatibleMint && (
+                    {!creditBlock && (
                       <StarterStorageOnboardingSection
                         blindEndpointCount={blindEndpoints.length}
                         requiredCredits={onboardGates.requiredCredits}

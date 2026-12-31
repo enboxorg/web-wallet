@@ -80,6 +80,7 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
     if (!verified.ok) throw new Error(verified.message);
     const { snapshot } = verified;
     if (snapshot.incompatibleMintMessage) throw new Error(snapshot.incompatibleMintMessage);
+    if (snapshot.priceUnavailableMessage) throw new Error(snapshot.priceUnavailableMessage);
 
     let resolvedInvite: string | undefined;
     if (snapshot.creditEndpoints.length > 0) {
@@ -180,9 +181,11 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
   );
 
   const displayedError = localError ?? error;
-  const gateAlert = gates.blockingMessage ?? gates.incompatibleMintMessage;
+  const creditBlock = gates.incompatibleMintMessage ?? gates.priceUnavailableMessage;
+  const gateAlert = gates.blockingMessage ?? creditBlock;
   const working = busy || isLoading;
-  const submitDisabled = gates.hasBlockingIssues || Boolean(gates.incompatibleMintMessage) || gates.unacceptedTerms;
+  const submitDisabled = gates.hasBlockingIssues || Boolean(creditBlock) || gates.unacceptedTerms;
+  const retryableEntries = gates.entries.filter((e) => e.status === 'unreachable' || e.blindTariffStatus === 'unavailable');
 
   return (
     <AuthLayout>
@@ -212,9 +215,22 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
             )}
 
             {gateAlert && (
-              <p className="w-full text-center text-sm text-error" role="alert">
-                {gateAlert}
-              </p>
+              <div className="flex w-full flex-col items-center gap-2 text-center">
+                <p className="text-sm text-error" role="alert">
+                  {gateAlert}
+                </p>
+                {gates.priceUnavailableMessage && retryableEntries.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={working}
+                    onClick={() => retryableEntries.forEach((e) => gates.retryEndpoint(e.raw))}
+                  >
+                    Retry
+                  </Button>
+                )}
+              </div>
             )}
 
             <TermsOfServiceBox
@@ -224,7 +240,7 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
               onToggle={(ep, hash, acc) => { setLocalError(null); gates.toggleTerms(ep, hash, acc); }}
             />
 
-            {!gates.incompatibleMintMessage && gates.creditEndpoints.length > 0 && (
+            {!creditBlock && gates.creditEndpoints.length > 0 && (
               <StarterStorageInviteBox
                 blindEndpointCount={gates.requiredCredits}
                 inviteCode={inviteCode}

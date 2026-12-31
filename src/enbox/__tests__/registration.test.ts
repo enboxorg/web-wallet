@@ -1099,5 +1099,49 @@ describe('ensureRegistrationEffect', () => {
         expect(await countAvailableCreditsForEndpoint(agent, descriptor)).toBe(0);
       } finally { vi.unstubAllGlobals(); }
     }
+
+    // 4. High #1: Independent top-up is blocked while initial registration is pending; resuming spends 1 credit total (1 remains).
+    {
+      const { PendingRegistrationAttemptError, redeemStorageBlockForDid } = await import('../blind-token-vault');
+      const map = makeSecretStore(2);
+      const agent = attachSecrets(map);
+      let postCount = 0;
+      let registered = false;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/mint-config.json')) return new Response(JSON.stringify(config), { status: 200 });
+        if (url.endsWith('/v1/exchange')) return signExchange(init);
+        if (url === `${endpoint}/registration/quota`) {
+          return new Response(JSON.stringify(registered
+            ? { did: 'did:dht:agent', registered: true, suspended: false, quotaEnforced: true, storage: { usedBytes: 0, limitBytes: 52_428_800, remainingBytes: 52_428_800, messageCount: 0, maxMessages: 0 }, leases: [] }
+            : { did: 'did:dht:agent', registered: false, suspended: false }), { status: 200 });
+        }
+        if (url === `${endpoint}/registration`) {
+          postCount += 1;
+          if (postCount <= 2) return new Response('Gateway error', { status: 502 });
+          registered = true;
+          return new Response(JSON.stringify({ success: true, grantedBytes: 52_428_800 }), { status: 200 });
+        }
+        return new Response('missing', { status: 404 });
+      }));
+      try {
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent'], {
+          quotaRetryDelaysMs: [], registrationRetryDelaysMs: [1],
+        })).rejects.toThrow();
+        expect(postCount).toBe(2);
+
+        // Independent top-up MUST fail closed without spending token B.
+        await expect(redeemStorageBlockForDid(agent, { did: 'did:dht:agent', endpoint, descriptor }))
+          .rejects.toBeInstanceOf(PendingRegistrationAttemptError);
+        expect(postCount).toBe(2);
+
+        // Resuming registration resends token A and preserves the 2nd credit intact.
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent'], {
+          quotaRetryDelaysMs: [], registrationRetryDelaysMs: [],
+        })).resolves.toEqual({ failed: 0, succeeded: 1 });
+        expect(postCount).toBe(3);
+        expect(await countAvailableCreditsForEndpoint(agent, descriptor)).toBe(1);
+      } finally { vi.unstubAllGlobals(); }
+    }
   }, 30_000);
 });

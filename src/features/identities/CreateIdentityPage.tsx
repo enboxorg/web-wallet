@@ -56,8 +56,11 @@ export default function CreateIdentityPage() {
     return () => { cancelled = true; };
   }, [agent, gates.creditEndpoints.length]);
   const creditNeeds = useMemo(
-    () => evaluateCreditNeeds(gates.creditEndpoints, gates.blindDescriptors, vaultSummary, { tariffs: gates.blindTariffs }),
-    [gates.creditEndpoints, gates.blindDescriptors, gates.blindTariffs, vaultSummary],
+    () => evaluateCreditNeeds(gates.creditEndpoints, gates.blindDescriptors, vaultSummary, {
+      tariffs: gates.blindTariffs,
+      unavailableTariffEndpoints: gates.unavailableTariffEndpoints,
+    }),
+    [gates.creditEndpoints, gates.blindDescriptors, gates.blindTariffs, gates.unavailableTariffEndpoints, vaultSummary],
   );
 
   // Image state: blobs for submission, URLs for preview
@@ -133,7 +136,8 @@ export default function CreateIdentityPage() {
       if (snapshot.creditEndpoints.length > 0 && agent) {
         const funded = await claimInviteForShortfall({
           agent, creditEndpoints: snapshot.creditEndpoints, blindDescriptors: snapshot.blindDescriptors,
-          blindTariffs: snapshot.blindTariffs, inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary,
+          blindTariffs: snapshot.blindTariffs, unavailableTariffEndpoints: snapshot.unavailableTariffEndpoints,
+          inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary,
         });
         setVaultSummary(funded.summary);
         if (funded.claimed) { setInviteCode(''); setInvitePreview(null); }
@@ -155,8 +159,9 @@ export default function CreateIdentityPage() {
   }
 
   const submitBusy = isPending || submitting;
-  const gateAlert = gates.blockingMessage ?? creditNeeds.incompatibleMintMessage;
-  const submitDisabled = gates.hasBlockingIssues || Boolean(creditNeeds.incompatibleMintMessage) || gates.unacceptedTerms;
+  const creditBlock = creditNeeds.incompatibleMintMessage ?? creditNeeds.priceUnavailableMessage;
+  const gateAlert = gates.blockingMessage ?? creditBlock;
+  const submitDisabled = gates.hasBlockingIssues || Boolean(creditBlock) || gates.unacceptedTerms;
   const displayedError = submitError ?? (error ? (error as Error).message : null);
 
   return (
@@ -246,7 +251,7 @@ export default function CreateIdentityPage() {
             <DwnEndpointEditor endpoints={dwnEndpoints} gateEntries={gates.entries} onRetryEndpoint={gates.retryEndpoint} disabled={submitBusy} onChange={(next) => { setDwnEndpoints(next); setSubmitError(null); }} />
             {gateAlert && <p className="text-sm text-error" role="alert">{gateAlert}</p>}
             <TermsOfServiceBox termsEndpoints={gates.termsEndpoints} acceptedHashes={gates.acceptedTerms} disabled={submitBusy} onToggle={(ep, hash, acc) => { setSubmitError(null); gates.toggleTerms(ep, hash, acc); }} />
-            {!creditNeeds.incompatibleMintMessage && creditNeeds.shortfall > 0 && (
+            {!creditBlock && creditNeeds.shortfall > 0 && (
               <StarterStorageInviteBox blindEndpointCount={creditNeeds.shortfall} hint={`Creating a profile on these cloud nodes needs ${creditNeeds.totalNeeded} credit${creditNeeds.totalNeeded === 1 ? '' : 's'} (${creditNeeds.coveredCredits} in vault; ${creditNeeds.shortfall} more needed).`} inviteCode={inviteCode} onInviteCodeChange={(code) => { setInviteCode(code); setSubmitError(null); }} preview={invitePreview} onPreviewChange={setInvitePreview} />
             )}
           </Card>

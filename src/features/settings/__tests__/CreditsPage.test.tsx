@@ -8,9 +8,11 @@ const mocks = vi.hoisted(() => {
     toastSuccess: vi.fn(),
     toastError: vi.fn(),
     getVaultSummary: vi.fn(),
+    getReusablePendingRegistrationEndpoints: vi.fn(),
     claimAndStoreInvite: vi.fn(),
     refreshMintCredits: vi.fn(),
     redeemStorageBlockForDid: vi.fn(),
+    ensureRegistrationForDids: vi.fn(),
     fetchMintConfig: vi.fn(),
     previewInvite: vi.fn(),
     fetchEndpointBlindTokenInfo: vi.fn(),
@@ -58,9 +60,14 @@ vi.mock('@/enbox/hooks/use-dwn-endpoints', () => ({
 
 vi.mock('@/enbox/blind-token-vault', () => ({
   getVaultSummary: mocks.getVaultSummary,
+  getReusablePendingRegistrationEndpoints: mocks.getReusablePendingRegistrationEndpoints,
   claimAndStoreInvite: mocks.claimAndStoreInvite,
   refreshMintCredits: mocks.refreshMintCredits,
   redeemStorageBlockForDid: mocks.redeemStorageBlockForDid,
+}));
+
+vi.mock('@/enbox/registration', () => ({
+  ensureRegistrationForDids: mocks.ensureRegistrationForDids,
 }));
 
 vi.mock('@/lib/blind-tokens', async () => {
@@ -94,6 +101,8 @@ describe('CreditsPage', () => {
       },
     ];
     mocks.refreshIdentityRouting.mockResolvedValue(undefined);
+    mocks.getReusablePendingRegistrationEndpoints.mockResolvedValue(new Set());
+    mocks.ensureRegistrationForDids.mockResolvedValue(undefined);
     mocks.getVaultSummary.mockResolvedValue({
       mintUrl: 'https://mint.enbox.id',
       totalCredits: 5,
@@ -368,5 +377,35 @@ describe('CreditsPage', () => {
     expect(await screen.findByText('No active storage tariff')).toBeInTheDocument();
     const addBtn = screen.getByRole('button', { name: /add storage block/i });
     expect(addBtn).toBeDisabled();
+  });
+
+  it('disables Add storage block and surfaces Resume registration while initial registration is pending', async () => {
+    mocks.getReusablePendingRegistrationEndpoints
+      .mockResolvedValueOnce(new Set(['https://cf-east.dwn.enbox.id']))
+      .mockResolvedValue(new Set());
+
+    const { user } = renderWithProviders(<CreditsPage />);
+
+    const resumeBtn = await screen.findByRole('button', { name: /resume registration/i });
+    expect(screen.getByRole('button', { name: /add storage block/i })).toBeDisabled();
+
+    await user.click(resumeBtn);
+
+    await waitFor(() => {
+      expect(mocks.ensureRegistrationForDids).toHaveBeenCalledWith(
+        mocks.mockAgent,
+        ['https://cf-east.dwn.enbox.id'],
+        ['did:dht:alice00000000000000000000000000'],
+        expect.objectContaining({
+          serverInfoByEndpoint: expect.objectContaining({
+            'https://cf-east.dwn.enbox.id': expect.objectContaining({
+              registrationRequirements: ['blind-token-v1'],
+            }),
+          }),
+        }),
+      );
+    });
+    expect(mocks.redeemStorageBlockForDid).not.toHaveBeenCalled();
+    expect(mocks.refreshIdentityRouting).toHaveBeenCalledWith('did:dht:alice00000000000000000000000000');
   });
 });

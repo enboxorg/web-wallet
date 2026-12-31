@@ -191,13 +191,18 @@ export async function claimInviteForShortfall(params: {
   creditEndpoints: readonly string[];
   blindDescriptors: Readonly<Record<string, ServerBlindTokenDescriptor>>;
   blindTariffs?: Readonly<Record<string, EndpointTariffCost>>;
+  unavailableTariffEndpoints?: readonly string[];
   inviteCode: string;
   cachedPreview: InvitePreview | null;
   fallbackSummary?: BlindTokenVaultSummary | null;
 }): Promise<{ summary: BlindTokenVaultSummary | null; claimed: boolean }> {
   const summary = await getVaultSummary(params.agent).catch(() => params.fallbackSummary ?? null);
-  const needed = evaluateCreditNeeds(params.creditEndpoints, params.blindDescriptors, summary, { tariffs: params.blindTariffs });
+  const needed = evaluateCreditNeeds(params.creditEndpoints, params.blindDescriptors, summary, {
+    tariffs: params.blindTariffs,
+    unavailableTariffEndpoints: params.unavailableTariffEndpoints,
+  });
   if (needed.incompatibleMintMessage) throw new Error(needed.incompatibleMintMessage);
+  if (needed.priceUnavailableMessage) throw new Error(needed.priceUnavailableMessage);
   if (needed.shortfall <= 0) return { summary, claimed: false };
   const validated = await validateStarterInviteCode({ inviteCode: params.inviteCode, blindEndpointsCount: needed.shortfall, cachedPreview: params.cachedPreview });
   const claimed = await claimAndStoreInvite(params.agent, { mintUrl: DEFAULT_MINT_URL, inviteCode: validated.inviteCode });

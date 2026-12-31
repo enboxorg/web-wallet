@@ -53,6 +53,8 @@ export interface EndpointProbeResult {
   readonly capabilities?: DwnRegistrationCapabilities;
   readonly blindDescriptor?: ServerBlindTokenDescriptor;
   readonly blindTariff?: EndpointTariffCost;
+  readonly blindTariffStatus?: 'verified' | 'unavailable';
+  readonly blindTariffError?: string;
   readonly requiresTermsOfService: boolean;
   readonly termsText?: string;
   readonly termsHash?: string;
@@ -130,32 +132,39 @@ export async function resolveEndpointTariff(
     fetchFn?: typeof fetch;
     timeoutMs?: number;
     signal?: AbortSignal;
-    mintConfigs?: Map<string, MintConfigDocument | null>;
+    mintConfigs?: Map<string, { config: MintConfigDocument | null; error?: string }>;
   },
-): Promise<{ status: 'ok'; tariff: EndpointTariffCost } | { status: 'unsupported'; reason: string } | { status: 'unavailable' }> {
+): Promise<{ status: 'ok'; tariff: EndpointTariffCost } | { status: 'unsupported'; reason: string } | { status: 'unavailable'; reason: string }> {
   let mintUrl: string;
   try { mintUrl = resolveMintUrl(descriptor.issuerUrls, options?.preferredMintUrl); }
-  catch { return { status: 'unavailable' }; }
+  catch (err) { return { status: 'unavailable', reason: err instanceof Error ? err.message : 'Unable to determine mint URL.' }; }
 
-  let config: MintConfigDocument | null | undefined = options?.mintConfigs?.get(mintUrl);
-  if (config === undefined) {
+  let entry = options?.mintConfigs?.get(mintUrl);
+  if (entry === undefined) {
     const fetchFn = options?.fetchFn ?? fetch;
     const timeout = createTimeoutSignal(options?.timeoutMs ?? DEFAULT_GATE_TIMEOUT_MS, options?.signal);
     try {
       const res = await fetchFn(`${mintUrl}/.well-known/mint-config.json`, { method: 'GET', headers: { accept: 'application/json' }, signal: timeout.signal });
-      const parsed = res.ok ? await res.json().catch(() => null) : null;
-      config = isValidMintConfig(parsed) ? parsed : null;
-    } catch { config = null; }
-    finally { timeout.cleanup(); }
-    options?.mintConfigs?.set(mintUrl, config);
+      if (!res.ok) {
+        entry = { config: null, error: `HTTP ${res.status} loading mint pricing from ${formatEndpointHost(mintUrl)}.` };
+      } else {
+        const parsed = await res.json().catch(() => null);
+        entry = isValidMintConfig(parsed)
+          ? { config: parsed }
+          : { config: null, error: `Invalid mint pricing response from ${formatEndpointHost(mintUrl)}.` };
+      }
+    } catch (err) {
+      entry = { config: null, error: err instanceof Error ? err.message : `Unable to reach ${formatEndpointHost(mintUrl)}.` };
+    } finally { timeout.cleanup(); }
+    options?.mintConfigs?.set(mintUrl, entry);
   }
-  if (!config) return { status: 'unavailable' };
+  if (!entry.config) return { status: 'unavailable', reason: entry.error ?? `Unable to verify storage pricing from ${formatEndpointHost(mintUrl)}.` };
   try {
-    const { tariff } = chooseStorageUnit(config, descriptor);
+    const { tariff } = chooseStorageUnit(entry.config, descriptor);
     return { status: 'ok', tariff: { unit: tariff.unit, creditsPerBlock: tariff.credits, mintUrl } };
   } catch (err) {
     if (err instanceof UnsupportedStorageTariffError) return { status: 'unsupported', reason: err.message };
-    return { status: 'unavailable' };
+    return { status: 'unavailable', reason: err instanceof Error ? err.message : 'Unable to resolve storage tariff.' };
   }
 }
 
@@ -201,7 +210,9 @@ export async function probeDwnEndpoint(
       raw, normalized: endpoint, status: 'ready', kind: 'blind-token',
       serverInfo: { ...serverInfo, blindToken: v.descriptor } as ServerInfo,
       capabilities, blindDescriptor: v.descriptor,
-      ...(tariffRes.status === 'ok' ? { blindTariff: tariffRes.tariff } : {}),
+      ...(tariffRes.status === 'ok'
+        ? { blindTariff: tariffRes.tariff, blindTariffStatus: 'verified' as const }
+        : { blindTariffStatus: 'unavailable' as const, blindTariffError: tariffRes.reason }),
       requiresTermsOfService: false,
     };
   }
@@ -225,12 +236,24 @@ export function evaluateCreditNeeds(
   creditEndpoints: readonly string[],
   descriptors: Readonly<Record<string, ServerBlindTokenDescriptor>>,
   vault: CreditVaultLike | null,
-  options?: string | { inviteMintUrl?: string; tariffs?: Readonly<Record<string, EndpointTariffCost>> },
+  options?: string | {
+    inviteMintUrl?: string;
+    tariffs?: Readonly<Record<string, EndpointTariffCost>>;
+    unavailableTariffEndpoints?: ReadonlySet<string> | readonly string[];
+  },
 ) {
   const inviteMintUrl = typeof options === 'string' ? options : (options?.inviteMintUrl ?? DEFAULT_MINT_URL);
   const tariffs = typeof options === 'string' ? undefined : options?.tariffs;
+  const unavailableSet = typeof options === 'string' || !options?.unavailableTariffEndpoints
+    ? new Set<string>()
+    : new Set(options.unavailableTariffEndpoints);
   if (creditEndpoints.length === 0) {
-    return { totalNeeded: 0, coveredCredits: 0, shortfall: 0, incompatibleMintMessage: null as string | null, creditsPerEndpoint: {} as Record<string, number> };
+    return {
+      totalNeeded: 0, coveredCredits: 0, shortfall: 0,
+      incompatibleMintMessage: null as string | null,
+      priceUnavailableMessage: null as string | null,
+      creditsPerEndpoint: {} as Record<string, number>,
+    };
   }
 
   const byUnit = new Map<string, Map<string, number>>();
@@ -245,13 +268,13 @@ export function evaluateCreditNeeds(
   let mintEligibleCredits = 0;
   const creditsPerEndpoint: Record<string, number> = {};
   const badHosts: string[] = [];
+  const unpricedHosts: string[] = [];
 
   for (const ep of creditEndpoints) {
     const desc = descriptors[ep];
     const tariff = tariffs?.[ep];
+    const priceUnavailable = !tariff && unavailableSet.has(ep);
     const cost = Math.max(1, tariff?.creditsPerBlock ?? 1);
-    creditsPerEndpoint[ep] = cost;
-    totalNeeded += cost;
 
     const aud = desc?.audience;
     const selectedUnit = tariff?.unit ?? (desc?.units.length === 1 ? desc.units[0]!.unit : undefined);
@@ -276,22 +299,40 @@ export function evaluateCreditNeeds(
     }
 
     if (coveredByService) {
+      creditsPerEndpoint[ep] = cost;
+      totalNeeded += cost;
       fromServiceCredits += cost;
       continue;
     }
-    if (!desc || !vault?.mintUrl || isMintAcceptedByDescriptor(vault.mintUrl, desc)) mintEligibleCredits += cost;
     if (desc && !isMintAcceptedByDescriptor(inviteMintUrl, desc)) badHosts.push(formatEndpointHost(ep));
+    if (priceUnavailable) {
+      unpricedHosts.push(formatEndpointHost(ep));
+      continue;
+    }
+    creditsPerEndpoint[ep] = cost;
+    totalNeeded += cost;
+    if (!desc || !vault?.mintUrl || isMintAcceptedByDescriptor(vault.mintUrl, desc)) mintEligibleCredits += cost;
   }
 
   const coveredCredits = fromServiceCredits + Math.min(mintEligibleCredits, Math.max(0, vault?.totalCredits ?? 0));
   const shortfall = Math.max(0, totalNeeded - coveredCredits);
   const vMint = vault?.mintUrl?.trim().replace(/\/+$/, '');
-  const incompatibleMintMessage = shortfall > 0 && badHosts.length > 0
+  const incompatibleMintMessage = (shortfall > 0 || unpricedHosts.length > 0) && badHosts.length > 0
     ? `${badHosts.join(', ')} does not accept storage credits from ${formatEndpointHost(inviteMintUrl)}. Remove it or switch to a compatible node.`
     : shortfall > 0 && vault && vault.totalCredits > 0 && vMint && vMint !== inviteMintUrl.trim().replace(/\/+$/, '')
       ? `Your vault holds credits from ${formatEndpointHost(vault.mintUrl)}, which cannot be combined with ${formatEndpointHost(inviteMintUrl)} invites.`
       : null;
-  return { totalNeeded, coveredCredits, shortfall: incompatibleMintMessage ? 0 : shortfall, incompatibleMintMessage, creditsPerEndpoint };
+  const priceUnavailableMessage = !incompatibleMintMessage && unpricedHosts.length > 0
+    ? `Unable to verify storage pricing for ${unpricedHosts.join(', ')}. Click Retry once the mint is reachable.`
+    : null;
+  return {
+    totalNeeded,
+    coveredCredits,
+    shortfall: incompatibleMintMessage || priceUnavailableMessage ? 0 : shortfall,
+    incompatibleMintMessage,
+    priceUnavailableMessage,
+    creditsPerEndpoint,
+  };
 }
 
 export function getEndpointBadges(entry: EndpointProbeResult): Array<{ label: string; tone: BadgeTone; title?: string }> {
@@ -306,6 +347,9 @@ export function getEndpointBadges(entry: EndpointProbeResult): Array<{ label: st
   const unknown = entry.capabilities?.unknownRequirements ?? [];
   return [
     ...(primary ? [primary] : []),
+    ...(entry.kind === 'blind-token' && entry.blindTariffStatus === 'unavailable'
+      ? [{ label: 'Pricing unavailable', tone: 'warning' as const, title: entry.blindTariffError }]
+      : []),
     ...(entry.requiresTermsOfService ? [{ label: '+ Terms', tone: 'warning' as const }] : []),
     ...(unknown.length > 0 ? [{ label: 'Extra requirements', tone: 'warning' as const, title: `Unrecognized requirements: ${unknown.join(', ')}` }] : []),
   ];
