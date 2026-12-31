@@ -111,6 +111,19 @@ export function StarterStorageInviteBox({
         </Button>
       </div>
 
+      <p className="mt-2.5 text-xs leading-relaxed text-text-tertiary">
+        Managed Enbox Cloud storage is invite-only during preview — an invite portal is coming soon. For free, no-invite development, use{' '}
+        <a
+          href="https://dev-wallet.enbox.id"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="font-medium text-accent underline underline-offset-2 hover:text-accent/80"
+        >
+          dev-wallet.enbox.id
+        </a>{' '}
+        or point your DWN endpoints at your own DWN.
+      </p>
+
       {error && (
         <p className="mt-2 text-xs text-error" role="alert">
           {error}

@@ -1426,4 +1426,66 @@ describe('DWebConnectPage', () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it('hides "Nothing else to fill in." when an invite code or ToS acceptance is required and shows it when neither is needed', async () => {
+    mocks.firstTime = true;
+    useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+
+    let mode: 'free' | 'invite' | 'tos' = 'free';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
+        return new Response(JSON.stringify({
+          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+          mintDenominations: [{ unit: 'c1', credits: 1 }],
+          tariffs: [{ aud: 'dwn-example', unit: 'storage-50mb-1yr', credits: 1 }],
+          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-example:storage-50mb-1yr:2026-Q4', aud: 'dwn-example', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
+        }), { status: 200 });
+      }
+      if (url.endsWith('/registration/terms-of-service')) {
+        return new Response('Popup node Terms v1', { status: 200 });
+      }
+      if (mode === 'invite') {
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: 'dwn-example', issuerUrls: ['https://mint.enbox.id'],
+            units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+          },
+        }), { status: 200 });
+      }
+      if (mode === 'tos') {
+        return new Response(JSON.stringify({
+          registrationRequirements: ['proof-of-work-sha256-v0', 'terms-of-service'],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 });
+    });
+
+    try {
+      // 1. Free / no requirements -> shows "Nothing else to fill in."
+      const view = render(<DWebConnectPage />);
+      expect(await screen.findByText(/Nothing else to fill in\./i)).toBeInTheDocument();
+      view.unmount();
+
+      // 2. Blind-token invite required -> hides "Nothing else to fill in.", shows invite guidance + coming-soon note.
+      mode = 'invite';
+      const utils = render(<DWebConnectPage />);
+      expect(await screen.findByPlaceholderText(/ENBOX-/i)).toBeInTheDocument();
+      expect(screen.queryByText(/Nothing else to fill in/i)).not.toBeInTheDocument();
+      expect(screen.getByText(/Enter your invite code above to activate Enbox Cloud storage/i)).toBeInTheDocument();
+      expect(screen.getByText(/invite portal is coming soon/i)).toBeInTheDocument();
+      utils.unmount();
+
+      // 3. ToS required -> hides "Nothing else to fill in.", shows node terms guidance.
+      mode = 'tos';
+      render(<DWebConnectPage />);
+      expect(await screen.findByText('Popup node Terms v1')).toBeInTheDocument();
+      expect(screen.queryByText(/Nothing else to fill in/i)).not.toBeInTheDocument();
+      expect(screen.getByText(/Review and accept the node terms above, then create your wallet\./i)).toBeInTheDocument();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

@@ -408,4 +408,17 @@ describe('CreditsPage', () => {
     expect(mocks.redeemStorageBlockForDid).not.toHaveBeenCalled();
     expect(mocks.refreshIdentityRouting).toHaveBeenCalledWith('did:dht:alice00000000000000000000000000');
   });
+
+  it('shows invite-only coming-soon guidance and a safe dev-wallet.enbox.id link in Claim invite', async () => {
+    renderWithProviders(<CreditsPage />);
+
+    expect(
+      await screen.findByText(/invite-only during preview — an invite portal is coming soon/i),
+    ).toBeInTheDocument();
+
+    const devLink = screen.getByRole('link', { name: 'dev-wallet.enbox.id' });
+    expect(devLink).toHaveAttribute('href', 'https://dev-wallet.enbox.id');
+    expect(devLink).toHaveAttribute('target', '_blank');
+    expect(devLink).toHaveAttribute('rel', 'noopener noreferrer');
+  });
 });

@@ -511,6 +511,18 @@ export default function CreditsPage() {
             <p className="mt-0.5 text-sm text-text-tertiary">
               Mint blind credits without revealing which identity or DWN will later spend them.
             </p>
+            <p className="mt-1.5 text-xs leading-relaxed text-text-tertiary">
+              Managed Enbox Cloud storage is invite-only during preview — an invite portal is coming soon. For free, no-invite development, use{' '}
+              <a
+                href="https://dev-wallet.enbox.id"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-accent underline underline-offset-2 hover:text-accent/80"
+              >
+                dev-wallet.enbox.id
+              </a>{' '}
+              or point your profile&apos;s DWN endpoints at your own DWN.
+            </p>
           </div>
         </div>
 

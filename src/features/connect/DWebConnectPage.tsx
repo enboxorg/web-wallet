@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/Button';
 import { Loader } from '@/components/ui/Loader';
 import { NetworkOptionsDisclosure } from '@/components/ui/DwnEndpointEditor';
 import { TermsOfServiceBox } from '@/components/ui/TermsOfServiceBox';
+import { getOnboardingDecisionHint } from '@/components/connect/onboarding-hint';
 import { StarterStorageOnboardingSection } from '@/components/connect/StarterStorageInviteBox';
 import {
   ConsentBrandBar,
@@ -979,12 +980,13 @@ export default function DWebConnectPage() {
                     : authenticationOnly ? 'Sign in' : 'Approve'}
                 </Button>
               )}
-              hint={onboardingSupported && (
-                <>
-                  New to Enbox? This sets up a wallet and profile on this device,
-                  then connects it to {displayAppName ?? requesterLabel}. Nothing else to fill in.
-                </>
-              )}
+              hint={onboardingSupported && getOnboardingDecisionHint({
+                intro: `New to Enbox? This sets up a wallet and profile on this device, then connects it to ${displayAppName ?? requesterLabel}.`,
+                needsInvite: blindEndpoints.length > 0 && !openerStarter,
+                needsTerms: onboardGates.termsEndpoints.length > 0,
+                isChecking: onboardGates.isChecking,
+                hasGateError: Boolean(onboardGateAlert),
+              })}
             />
           )}
         </div>

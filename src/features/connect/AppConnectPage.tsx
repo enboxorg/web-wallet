@@ -32,6 +32,7 @@ import { Loader } from '@/components/ui/Loader';
 import { ErrorAlert } from '@/components/ui/ErrorAlert';
 import { NetworkOptionsDisclosure } from '@/components/ui/DwnEndpointEditor';
 import { TermsOfServiceBox } from '@/components/ui/TermsOfServiceBox';
+import { getOnboardingDecisionHint } from '@/components/connect/onboarding-hint';
 import { StarterStorageOnboardingSection } from '@/components/connect/StarterStorageInviteBox';
 import {
   PermissionDisplay,
@@ -1658,12 +1659,13 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                     : authenticationOnly ? 'Sign in' : 'Approve'}
                 </Button>
               )}
-              hint={onboardingSupported && (
-                <>
-                  New here? This sets up a wallet and profile on this phone, then
-                  connects it to {displayAppName ?? 'the app'}. Nothing else to fill in.
-                </>
-              )}
+              hint={onboardingSupported && getOnboardingDecisionHint({
+                intro: `New here? This sets up a wallet and profile on this phone, then connects it to ${displayAppName ?? 'the app'}.`,
+                needsInvite: blindEndpoints.length > 0 && !remoteStarter,
+                needsTerms: onboardGates.termsEndpoints.length > 0,
+                isChecking: onboardGates.isChecking,
+                hasGateError: Boolean(onboardGateAlert),
+              })}
             />
           )}
         </div>
