@@ -19,12 +19,21 @@ import {
   clearJustOnboarded,
   consumeJustOnboarded,
   consumePendingInitialStorageBlocks,
+  consumePendingRegistrationContext,
   setPendingInitialStorageBlocks,
+  setPendingRegistrationContext,
 } from '@/lib/auto-identity';
 import {
   applyOnboardingStorageFunding,
+  claimInviteForShortfall,
   detectBlindTokenEndpoints,
 } from '@/features/connect/starter-storage-handoff';
+import { getVaultSummary, type BlindTokenVaultSummary } from '@/enbox/blind-token-vault';
+import type { InvitePreview } from '@/lib/blind-tokens';
+import { evaluateCreditNeeds } from '@/lib/dwn-gate';
+import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
+import { TermsOfServiceBox } from '@/components/ui/TermsOfServiceBox';
+import { StarterStorageInviteBox } from '@/components/connect/StarterStorageInviteBox';
 import {
   canUsePasskeyUnlock,
   hasStoredPasskeyCredential,
@@ -40,7 +49,7 @@ import { AppShell } from '@/components/layout/AppShell';
 import { AuthLayout } from '@/components/layout/AuthLayout';
 import { DragDropOverlay } from '@/components/layout/DragDropOverlay';
 import { UnlockScreen } from '@/features/auth/UnlockScreen';
-import { WelcomeScreen } from '@/features/auth/WelcomeScreen';
+import { WelcomeScreen, type WelcomeSetupRegistrationContext } from '@/features/auth/WelcomeScreen';
 import { SetupIdentityStep } from '@/features/auth/SetupIdentityStep';
 import { RestoreWalletPage } from '@/features/auth/RestoreWalletPage';
 import { sidebarItems, bottomTabItems } from '@/nav-items';
@@ -78,45 +87,69 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
   const createIdentity = useCreateIdentity();
   const [isCreating, setIsCreating] = useState(false);
   const [autoMode, setAutoMode] = useState(() => consumeJustOnboarded());
+  const [vaultSummary, setVaultSummary] = useState<BlindTokenVaultSummary | null>(null);
+  const [inviteCode, setInviteCode] = useState('');
+  const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
   const autoStartedRef = useRef(false);
 
   const seed = agent?.agentDid?.uri ?? 'default-seed';
+  const gates = useDwnEndpointGates(dwnEndpoints, { enabled: !autoMode && dwnEndpoints.length > 0 });
+
+  useEffect(() => {
+    if (autoMode || !agent || gates.creditEndpoints.length === 0) return;
+    let cancelled = false;
+    void getVaultSummary(agent).then((s) => { if (!cancelled) setVaultSummary(s); }).catch(() => { if (!cancelled) setVaultSummary(null); });
+    return () => { cancelled = true; };
+  }, [autoMode, agent, gates.creditEndpoints.length]);
+
+  const creditNeeds = useMemo(
+    () => evaluateCreditNeeds(gates.creditEndpoints, gates.blindDescriptors, vaultSummary),
+    [gates.creditEndpoints, gates.blindDescriptors, vaultSummary],
+  );
 
   // Zero-click path: craft the identity silently right after onboarding.
   useEffect(() => {
     if (!autoMode || !agent || autoStartedRef.current) return;
     autoStartedRef.current = true;
-
     const storageBlocksPerEndpoint = consumePendingInitialStorageBlocks();
-    const creation = storageBlocksPerEndpoint
-      ? autoCreateIdentity(agent, dwnEndpoints, { storageBlocksPerEndpoint })
+    const pendingCtx = consumePendingRegistrationContext();
+    const opts = {
+      ...(storageBlocksPerEndpoint ? { storageBlocksPerEndpoint } : {}),
+      ...(pendingCtx?.serverInfoByEndpoint ? { serverInfoByEndpoint: pendingCtx.serverInfoByEndpoint } : {}),
+      ...(pendingCtx?.acceptedTermsHashesByEndpoint ? { acceptedTermsHashesByEndpoint: pendingCtx.acceptedTermsHashesByEndpoint } : {}),
+    };
+    const creation = Object.keys(opts).length > 0
+      ? autoCreateIdentity(agent, dwnEndpoints, opts)
       : autoCreateIdentity(agent, dwnEndpoints);
-
     creation
-      .then(() => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.identities.all });
-        onDone();
-      })
+      .then(() => { queryClient.invalidateQueries({ queryKey: queryKeys.identities.all }); onDone(); })
       .catch((err) => {
         console.warn('Auto identity creation failed:', err);
         toast.error('We could not set up your profile automatically — create it below.');
         setAutoMode(false);
       })
-      .finally(() => {
-        clearJustOnboarded();
-      });
+      .finally(() => { clearJustOnboarded(); });
   }, [autoMode, agent, dwnEndpoints, onDone]);
 
   const handleCreate = useCallback(
     async (params: { displayName: string; avatar: Blob; hero: Blob }) => {
       setIsCreating(true);
       try {
+        const verified = await gates.verifyForSubmit();
+        if (!verified.ok) throw new Error(verified.message);
+        const { snapshot } = verified;
+        if (snapshot.creditEndpoints.length > 0 && agent) {
+          const funded = await claimInviteForShortfall({
+            agent, creditEndpoints: snapshot.creditEndpoints, blindDescriptors: snapshot.blindDescriptors,
+            inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary,
+          });
+          setVaultSummary(funded.summary);
+          if (funded.claimed) { setInviteCode(''); setInvitePreview(null); }
+        }
         await createIdentity.mutateAsync({
-          persona: params.displayName,
-          displayName: params.displayName,
-          avatar: params.avatar,
-          hero: params.hero,
-          dwnEndpoints,
+          persona: params.displayName, displayName: params.displayName,
+          avatar: params.avatar, hero: params.hero,
+          dwnEndpoints: snapshot.confirmedEndpoints, ...verified.registrationOptions,
         });
         onDone();
       } catch (err) {
@@ -124,21 +157,37 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
         setIsCreating(false);
       }
     },
-    [createIdentity, dwnEndpoints, onDone],
+    [agent, createIdentity, gates, inviteCode, invitePreview, onDone, vaultSummary],
   );
 
-  if (autoMode) {
-    return <Loader message="Setting up your profile..." fullScreen />;
-  }
+  if (autoMode) return <Loader message="Setting up your profile..." fullScreen />;
+  const gateAlert = gates.blockingMessage ?? creditNeeds.incompatibleMintMessage;
 
   return (
     <AuthLayout width="md">
-      <SetupIdentityStep
-        seed={seed}
-        onCreateIdentity={handleCreate}
-        onSkip={onDone}
-        isLoading={isCreating}
-      />
+      <div className="flex w-full flex-col items-center gap-4">
+        {gateAlert && <p className="w-full max-w-sm text-center text-sm text-error" role="alert">{gateAlert}</p>}
+        <div className="w-full max-w-sm">
+          <TermsOfServiceBox
+            termsEndpoints={gates.termsEndpoints}
+            acceptedHashes={gates.acceptedTerms}
+            disabled={isCreating}
+            onToggle={gates.toggleTerms}
+          />
+        </div>
+        {!creditNeeds.incompatibleMintMessage && creditNeeds.shortfall > 0 && (
+          <div className="w-full max-w-sm">
+            <StarterStorageInviteBox
+              blindEndpointCount={creditNeeds.shortfall}
+              inviteCode={inviteCode}
+              onInviteCodeChange={setInviteCode}
+              preview={invitePreview}
+              onPreviewChange={setInvitePreview}
+            />
+          </div>
+        )}
+        <SetupIdentityStep seed={seed} onCreateIdentity={handleCreate} onSkip={onDone} isLoading={isCreating} />
+      </div>
     </AuthLayout>
   );
 }
@@ -240,11 +289,9 @@ function AuthGate() {
     ), [needsBackup]);
 
   const handleSetup = useCallback(
-    async (pin: string, dwnEndpoints: string[], inviteCode?: string) => {
+    async (pin: string, dwnEndpoints: string[], inviteCode?: string, registrationContext?: WelcomeSetupRegistrationContext) => {
       setAuthUiError(null);
-      if (inviteCode) {
-        setApplyingSetupInvite(true);
-      }
+      if (inviteCode) setApplyingSetupInvite(true);
       try {
         const recoveryPhrase = await connect(pin, dwnEndpoints);
         const liveAgent = useAuthStore.getState().agent;
@@ -252,30 +299,26 @@ function AuthGate() {
           throw new Error('Wallet was created, but applying your storage invite requires an unlocked agent.');
         }
         if (liveAgent) {
-          const blindEndpoints = await detectBlindTokenEndpoints(dwnEndpoints);
+          const blindEndpoints = registrationContext?.blindEndpoints ?? await detectBlindTokenEndpoints(dwnEndpoints);
           const identityBlocks = await applyOnboardingStorageFunding({
-            agent: liveAgent,
-            dwnEndpoints,
-            blindEndpointsCount: blindEndpoints.length,
+            agent: liveAgent, dwnEndpoints, blindEndpointsCount: blindEndpoints.length, blindEndpoints,
             funding: inviteCode ? { source: 'invite', inviteCode } : { source: 'none' },
+            ...(registrationContext?.serverInfoByEndpoint ? { serverInfoByEndpoint: registrationContext.serverInfoByEndpoint } : {}),
+            ...(registrationContext?.acceptedTermsHashesByEndpoint ? { acceptedTermsHashesByEndpoint: registrationContext.acceptedTermsHashesByEndpoint } : {}),
           });
           setPendingInitialStorageBlocks(inviteCode ? (identityBlocks ?? 0) : 0);
+          setPendingRegistrationContext(registrationContext ?? null);
         } else {
           setPendingInitialStorageBlocks(0);
+          setPendingRegistrationContext(null);
         }
-        if (recoveryPhrase) {
-          setPhrase(recoveryPhrase);
-        }
+        if (recoveryPhrase) setPhrase(recoveryPhrase);
         return recoveryPhrase;
       } catch (err) {
-        if (inviteCode) {
-          toast.error(err instanceof Error ? err.message : 'Failed to apply storage invite.');
-        }
+        if (inviteCode) toast.error(err instanceof Error ? err.message : 'Failed to apply storage invite.');
         throw err;
       } finally {
-        if (inviteCode) {
-          setApplyingSetupInvite(false);
-        }
+        if (inviteCode) setApplyingSetupInvite(false);
       }
     },
     [connect, setPhrase],

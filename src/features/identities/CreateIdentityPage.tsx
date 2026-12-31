@@ -1,11 +1,17 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useNavigate, Link } from 'react-router';
 import { RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 
 import { useCreateIdentity } from '@/enbox/hooks/use-identity-mutations';
 import { useAuth } from '@/enbox/hooks/use-auth';
+import { useAuthStore } from '@/stores/auth-store';
 import { useBlobUrl } from '@/enbox/hooks/use-blob-url';
+import { getVaultSummary, type BlindTokenVaultSummary } from '@/enbox/blind-token-vault';
+import type { InvitePreview } from '@/lib/blind-tokens';
+import { evaluateCreditNeeds } from '@/lib/dwn-gate';
+import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
+import { claimInviteForShortfall } from '@/features/connect/starter-storage-handoff';
 import { generateName, generateAvatar, generateBanner } from '@/lib/identity-generators';
 import { runEnboxSync } from '@/enbox/effect/runtime';
 import { randomUuidEffect } from '@/lib/browser-effects';
@@ -16,14 +22,16 @@ import { Input } from '@/components/ui/Input';
 import { Textarea } from '@/components/ui/Textarea';
 import { AvatarUpload } from '@/components/ui/AvatarUpload';
 import { BannerUpload } from '@/components/ui/BannerUpload';
-import { ChipInput } from '@/components/ui/ChipInput';
-import { EndpointHealth } from '@/components/ui/EndpointHealth';
+import { DwnEndpointEditor } from '@/components/ui/DwnEndpointEditor';
+import { TermsOfServiceBox } from '@/components/ui/TermsOfServiceBox';
+import { StarterStorageInviteBox } from '@/components/connect/StarterStorageInviteBox';
 import { PageHeader } from '@/components/ui/PageHeader';
 
 export default function CreateIdentityPage() {
   const navigate = useNavigate();
-  const { mutate, isPending, error } = useCreateIdentity();
+  const { mutateAsync, isPending, error } = useCreateIdentity();
   const { dwnEndpoints: walletDwnEndpoints } = useAuth();
+  const agent = useAuthStore((s) => s.agent);
 
   // Random seed for generating defaults — changes on "regenerate"
   const [seed, setSeed] = useState(() => runEnboxSync(randomUuidEffect()));
@@ -34,6 +42,20 @@ export default function CreateIdentityPage() {
   const [tagline, setTagline] = useState('');
   const [bio, setBio] = useState('');
   const [dwnEndpoints, setDwnEndpoints] = useState<string[]>(() => [...walletDwnEndpoints]);
+  const [vaultSummary, setVaultSummary] = useState<BlindTokenVaultSummary | null>(null);
+  const [inviteCode, setInviteCode] = useState('');
+  const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const gates = useDwnEndpointGates(dwnEndpoints, { enabled: dwnEndpoints.length > 0 });
+  useEffect(() => {
+    if (!agent || gates.creditEndpoints.length === 0) return;
+    let cancelled = false;
+    void getVaultSummary(agent).then((s) => { if (!cancelled) setVaultSummary(s); }).catch(() => { if (!cancelled) setVaultSummary(null); });
+    return () => { cancelled = true; };
+  }, [agent, gates.creditEndpoints.length]);
+  const creditNeeds = useMemo(() => evaluateCreditNeeds(gates.creditEndpoints, gates.blindDescriptors, vaultSummary), [gates.creditEndpoints, gates.blindDescriptors, vaultSummary]);
 
   // Image state: blobs for submission, URLs for preview
   const [avatarBlob, setAvatarBlob] = useState<Blob | null>(null);
@@ -95,28 +117,44 @@ export default function CreateIdentityPage() {
     });
   }
 
-  function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting || isPending) return;
+    setSubmitError(null);
+    setSubmitting(true);
+    try {
+      const verified = await gates.verifyForSubmit();
+      if (!verified.ok) { setSubmitError(verified.message); return; }
+      const { snapshot } = verified;
 
-    mutate(
-      {
-        persona: persona || displayName,
-        displayName: displayName || persona,
-        tagline: tagline || undefined,
-        bio: bio || undefined,
-        avatar: avatarBlob ?? undefined,
-        hero: heroBlob ?? undefined,
-        dwnEndpoints,
-      },
-      {
-        onSuccess: (identity) => {
-          toast.success('Profile created');
-          const did = identity.did.uri;
-          navigate(`/identity/${encodeURIComponent(did)}`);
-        },
-      },
-    );
+      if (snapshot.creditEndpoints.length > 0 && agent) {
+        const funded = await claimInviteForShortfall({
+          agent, creditEndpoints: snapshot.creditEndpoints, blindDescriptors: snapshot.blindDescriptors,
+          inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary,
+        });
+        setVaultSummary(funded.summary);
+        if (funded.claimed) { setInviteCode(''); setInvitePreview(null); }
+      }
+
+      const identity = await mutateAsync({
+        persona: persona || displayName, displayName: displayName || persona,
+        tagline: tagline || undefined, bio: bio || undefined,
+        avatar: avatarBlob ?? undefined, hero: heroBlob ?? undefined,
+        dwnEndpoints: snapshot.confirmedEndpoints, ...verified.registrationOptions,
+      });
+      toast.success('Profile created');
+      navigate(`/identity/${encodeURIComponent(identity.did.uri)}`);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : 'Failed to create profile');
+    } finally {
+      setSubmitting(false);
+    }
   }
+
+  const submitBusy = isPending || submitting;
+  const gateAlert = gates.blockingMessage ?? creditNeeds.incompatibleMintMessage;
+  const submitDisabled = gates.hasBlockingIssues || Boolean(creditNeeds.incompatibleMintMessage) || gates.unacceptedTerms;
+  const displayedError = submitError ?? (error ? (error as Error).message : null);
 
   return (
     <div className="mx-auto w-full max-w-3xl space-y-7">
@@ -132,7 +170,7 @@ export default function CreateIdentityPage() {
             onClick={handleRegenerate}
             title="Pick a new random name, avatar and banner"
           >
-            <RefreshCw size={14} className={cn(isPending && 'animate-spin')} />
+            <RefreshCw size={14} className={cn(submitBusy && 'animate-spin')} />
             Shuffle
           </Button>
         }
@@ -201,28 +239,21 @@ export default function CreateIdentityPage() {
           <h2 className="eyebrow px-1">
             Advanced
           </h2>
-          <Card padding="lg" className="space-y-3">
-            <ChipInput
-              label="DWN Endpoints"
-              values={dwnEndpoints}
-              onChange={setDwnEndpoints}
-              placeholder="Add a DWN endpoint URL..."
-            />
-            {dwnEndpoints.length > 0 && (
-              <div className="flex flex-wrap gap-x-4 gap-y-2">
-                {dwnEndpoints.map((ep) => (
-                  <EndpointHealth key={ep} url={ep} />
-                ))}
-              </div>
+          <Card padding="lg" className="space-y-4">
+            <DwnEndpointEditor endpoints={dwnEndpoints} gateEntries={gates.entries} onRetryEndpoint={gates.retryEndpoint} disabled={submitBusy} onChange={(next) => { setDwnEndpoints(next); setSubmitError(null); }} />
+            {gateAlert && <p className="text-sm text-error" role="alert">{gateAlert}</p>}
+            <TermsOfServiceBox termsEndpoints={gates.termsEndpoints} acceptedHashes={gates.acceptedTerms} disabled={submitBusy} onToggle={(ep, hash, acc) => { setSubmitError(null); gates.toggleTerms(ep, hash, acc); }} />
+            {!creditNeeds.incompatibleMintMessage && creditNeeds.shortfall > 0 && (
+              <StarterStorageInviteBox blindEndpointCount={creditNeeds.shortfall} hint={`Creating a profile on these cloud nodes needs ${creditNeeds.totalNeeded} credit${creditNeeds.totalNeeded === 1 ? '' : 's'} (${creditNeeds.coveredCredits} in vault; ${creditNeeds.shortfall} more needed).`} inviteCode={inviteCode} onInviteCodeChange={(code) => { setInviteCode(code); setSubmitError(null); }} preview={invitePreview} onPreviewChange={setInvitePreview} />
             )}
           </Card>
         </section>
 
         {/* Error display */}
-        {error && (
-          <div className="rounded-2xl border border-error/30 bg-error/[0.07] p-4">
+        {displayedError && (
+          <div className="rounded-2xl border border-error/30 bg-error/[0.07] p-4" role="alert">
             <p className="text-sm text-error">
-              {(error as Error).message}
+              {displayedError}
             </p>
           </div>
         )}
@@ -234,7 +265,7 @@ export default function CreateIdentityPage() {
               Cancel
             </Button>
           </Link>
-          <Button type="submit" loading={isPending} className="w-full sm:w-auto">
+          <Button type="submit" loading={submitBusy} disabled={submitDisabled} className="w-full sm:w-auto">
             Create profile
           </Button>
         </div>

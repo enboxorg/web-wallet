@@ -48,7 +48,7 @@ describe('starter-storage-handoff', () => {
             blindToken: {
               audience: 'dwn-cf-east',
               issuerUrls: ['https://mint.enbox.id'],
-              units: [{ name: 'storage-50mb-1yr', credits: 1 }],
+              units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31536000 }],
             },
           }),
           { status: 200 },
@@ -240,6 +240,45 @@ describe('starter-storage-handoff', () => {
     );
     expect(refreshIdentityRouting).toHaveBeenCalledWith('did:dht:agent456');
     expect(legacyResult).toBeUndefined();
+  });
+
+  it('registers agentDid on free endpoints during mixed paid+free 1-block onboarding (including stripped serverInfo)', async () => {
+    vi.mocked(ensureRegistrationForDids).mockClear();
+    const refreshIdentityRouting = vi.fn(async () => {});
+    const agent = {
+      agentDid: { uri: 'did:dht:agent789' },
+      rpc: { getServerInfo: vi.fn() },
+      sync: { refreshIdentityRouting },
+    } as any;
+
+    const remaining = await registerAgentDidForOnboarding({
+      agent,
+      dwnEndpoints: ['https://cf-east.dwn.enbox.id', 'https://dev.dwn.enbox.id'],
+      blindEndpointsCount: 1,
+      blindEndpoints: ['https://cf-east.dwn.enbox.id'],
+      totalBlocksPerEndpoint: 1,
+    });
+    expect(ensureRegistrationForDids).toHaveBeenCalledWith(agent, ['https://dev.dwn.enbox.id'], ['did:dht:agent789']);
+    expect(remaining).toBe(1);
+
+    vi.mocked(ensureRegistrationForDids).mockClear();
+    await registerAgentDidForOnboarding({
+      agent,
+      dwnEndpoints: ['https://cf-east.dwn.enbox.id', 'https://dev.dwn.enbox.id'],
+      blindEndpointsCount: 1,
+      totalBlocksPerEndpoint: 1,
+      serverInfoByEndpoint: {
+        'https://cf-east.dwn.enbox.id': { registrationRequirements: ['blind-token-v1'] } as any,
+        'https://dev.dwn.enbox.id': { registrationRequirements: ['proof-of-work-sha256-v0'] } as any,
+      },
+    });
+    expect(ensureRegistrationForDids).toHaveBeenCalledTimes(1);
+    expect(ensureRegistrationForDids).toHaveBeenCalledWith(
+      agent,
+      ['https://dev.dwn.enbox.id'],
+      ['did:dht:agent789'],
+      expect.objectContaining({ serverInfoByEndpoint: expect.anything() }),
+    );
   });
 
   it('parses, probes, and claims remote starter storage credit handoff tokens safely', async () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { makeKeyedSingleFlight } from '../keyed-single-flight';
+import { makeKeyedSingleFlight, runRegistrationSingleFlight } from '../keyed-single-flight';
 
 describe('KeyedSingleFlight', () => {
   it('shares one in-flight operation with callers using the same scope and key', async () => {
@@ -53,5 +53,30 @@ describe('KeyedSingleFlight', () => {
 
     await expect(singleFlight.run(scope, 'identity', operation)).resolves.toBe('ready');
     expect(operation).toHaveBeenCalledTimes(2);
+  });
+
+  it('coalesces matching registration decisions and serializes distinct decisions with error isolation', async () => {
+    const agent = {};
+    const order: string[] = [];
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((r) => { releaseFirst = r; });
+
+    const opA = vi.fn(async () => { order.push('A-start'); await gate; order.push('A-fail'); throw new Error('A failed'); });
+    const opB = vi.fn(async () => { order.push('B-start'); return 'B-ok'; });
+
+    const p1 = runRegistrationSingleFlight(agent, 'did:dht:alice', 'https://dwn.example/', opA, 'pow:hashA');
+    const p2 = runRegistrationSingleFlight(agent, 'did:dht:alice', 'https://dwn.example', opA, 'pow:hashA');
+    const p3 = runRegistrationSingleFlight(agent, 'did:dht:alice', 'https://dwn.example', opB, 'pow:hashB');
+
+    await Promise.resolve();
+    expect(order).toEqual(['A-start']);
+    releaseFirst();
+
+    await expect(p1).rejects.toThrow('A failed');
+    await expect(p2).rejects.toThrow('A failed');
+    await expect(p3).resolves.toBe('B-ok');
+    expect(opA).toHaveBeenCalledTimes(1);
+    expect(opB).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['A-start', 'A-fail', 'B-start']);
   });
 });

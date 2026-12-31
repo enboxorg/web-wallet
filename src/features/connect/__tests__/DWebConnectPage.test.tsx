@@ -1357,6 +1357,9 @@ describe('DWebConnectPage', () => {
     mocks.ensureRegistrationForDids.mockResolvedValue(undefined);
     mocks.autoCreateIdentity.mockResolvedValue({ did: { uri: 'did:dht:fresh' } });
 
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 }),
+    );
     vi.stubEnv('VITE_WALLET_ENV', 'dev');
     try {
       render(<DWebConnectPage />);
@@ -1379,7 +1382,7 @@ describe('DWebConnectPage', () => {
 
       // Edited valid endpoint re-enables and flows end to end.
       fireEvent.change(input, { target: { value: 'https://dev.dwn.enbox.id/' } });
-      expect(createBtn).toBeEnabled();
+      await waitFor(() => expect(createBtn).toBeEnabled());
       fireEvent.click(createBtn);
 
       await waitFor(() => {
@@ -1393,12 +1396,18 @@ describe('DWebConnectPage', () => {
           mocks.agent,
           ['https://dev.dwn.enbox.id'],
           ['did:dht:agent'],
+          expect.objectContaining({
+            serverInfoByEndpoint: { 'https://dev.dwn.enbox.id': { registrationRequirements: [] } },
+          }),
         );
       });
       await waitFor(() => {
         expect(mocks.autoCreateIdentity).toHaveBeenCalledWith(
           mocks.agent,
           ['https://dev.dwn.enbox.id'],
+          expect.objectContaining({
+            serverInfoByEndpoint: { 'https://dev.dwn.enbox.id': { registrationRequirements: [] } },
+          }),
         );
       });
       await waitFor(() => {
@@ -1413,6 +1422,7 @@ describe('DWebConnectPage', () => {
         );
       });
     } finally {
+      fetchSpy.mockRestore();
       vi.unstubAllEnvs();
     }
   });

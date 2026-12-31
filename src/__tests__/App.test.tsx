@@ -302,15 +302,24 @@ describe('App auth restore flow', () => {
   });
 
   it('seeds the first identity with the wallet endpoint selection', async () => {
-    const user = userEvent.setup();
-    mocks.authState.unlocked = true;
-    mocks.authState.agent = { agentDid: { uri: 'did:dht:agent' } } as never;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 }),
+    );
+    try {
+      const user = userEvent.setup();
+      mocks.authState.unlocked = true;
+      mocks.authState.agent = { agentDid: { uri: 'did:dht:agent' } } as never;
 
-    renderApp();
-    await user.click(screen.getByRole('button', { name: 'Create first identity' }));
+      renderApp();
+      await user.click(screen.getByRole('button', { name: 'Create first identity' }));
 
-    expect(mocks.createIdentity).toHaveBeenCalledWith(expect.objectContaining({
-      dwnEndpoints: ['https://wallet-default.example/dwn'],
-    }));
+      await waitFor(() => {
+        expect(mocks.createIdentity).toHaveBeenCalledWith(expect.objectContaining({
+          dwnEndpoints: ['https://wallet-default.example/dwn'],
+        }));
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

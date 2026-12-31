@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 
 import { createMockIdentity, createMockProfile } from '@/__mocks__/enbox-mocks';
+import { useAuthStore } from '@/stores/auth-store';
 import { renderWithProviders } from '@/test-utils';
 
 const testDid = 'did:dht:editable123';
@@ -15,6 +16,8 @@ const mocks = vi.hoisted(() => ({
   identities      : [] as any[],
   profile         : undefined as any,
   endpoints       : ['https://dwn.example'] as string[],
+  getVaultSummary : vi.fn(),
+  claimAndStoreInvite: vi.fn(),
 }));
 
 vi.mock('react-router', async () => {
@@ -58,8 +61,10 @@ vi.mock('@/enbox/hooks/use-identity-mutations', () => ({
   }),
 }));
 
-vi.mock('@/components/ui/EndpointHealth', () => ({
-  EndpointHealth: ({ url }: { url: string }) => <span>{url}</span>,
+vi.mock('@/enbox/blind-token-vault', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/enbox/blind-token-vault')>(),
+  getVaultSummary: (...args: unknown[]) => mocks.getVaultSummary(...args),
+  claimAndStoreInvite: (...args: unknown[]) => mocks.claimAndStoreInvite(...args),
 }));
 
 import EditIdentityPage from '../EditIdentityPage';
@@ -78,7 +83,23 @@ describe('EditIdentityPage', () => {
       bio: 'Original bio',
     });
     mocks.endpoints = ['https://dwn.example'];
+    mocks.getVaultSummary.mockResolvedValue({
+      mintUrl: 'https://mint.enbox.id', totalCredits: 0, mintTokenCount: 0,
+      expiredMintTokenCount: 0, denominations: [], serviceTokenCounts: {}, totalServiceTokenCount: 0,
+    });
+    const mockSigner = { algorithm: 'EdDSA', keyId: '#sig-0', sign: vi.fn(async () => new Uint8Array([1, 2, 3, 4])) };
+    useAuthStore.setState({
+      agent: {
+        agentDid: { uri: 'did:dht:agent', getSigner: vi.fn(async () => mockSigner) },
+        identity: { get: vi.fn(async () => ({ did: { getSigner: vi.fn(async () => mockSigner) } })) },
+      } as never,
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 }),
+    );
   });
+
+  afterEach(() => { vi.restoreAllMocks(); });
 
   it('renders inside the app MemoryRouter without a data-router blocker', () => {
     renderWithProviders(<EditIdentityPage />, {
@@ -251,9 +272,8 @@ describe('EditIdentityPage', () => {
     fireEvent.change(screen.getByLabelText(/display name/i), {
       target: { value: 'Updated Name' },
     });
-    const endpointInput = screen.getByLabelText(/dwn endpoints/i);
-    fireEvent.change(endpointInput, { target: { value: 'https://dwn2.example' } });
-    fireEvent.keyDown(endpointInput, { key: 'Enter' });
+    fireEvent.click(screen.getByRole('button', { name: /add endpoint/i }));
+    fireEvent.change(screen.getByLabelText('DWN endpoint 2'), { target: { value: 'https://dwn2.example' } });
 
     // First submit: profile succeeds (updating cached profile before resolving), endpoints fail.
     fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
@@ -266,5 +286,89 @@ describe('EditIdentityPage', () => {
     fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
     await waitFor(() => expect(mocks.updateEndpoints).toHaveBeenCalledTimes(2));
     expect(mocks.updateProfile).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks authenticated quota before shortfall: re-adding registered/full node needs 0 invite, unknown quota aborts cleanly', async () => {
+    vi.restoreAllMocks();
+    let quotaMode: 'registered-full' | 'unknown' = 'registered-full';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === 'https://cf-east.dwn.enbox.id/info') {
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
+            units: [{ unit: 'storage-50mb-1yr', bytes: 52_428_800, durationSeconds: 31_536_000 }],
+          },
+        }), { status: 200 });
+      }
+      if (url === 'https://cf-east.dwn.enbox.id/registration/quota') {
+        if (quotaMode === 'unknown') return new Response('{}', { status: 200 });
+        return new Response(JSON.stringify({
+          did: testDid, registered: true, suspended: false, quotaEnforced: true,
+          storage: { usedBytes: 52_428_800, limitBytes: 52_428_800, remainingBytes: 0, messageCount: 5, maxMessages: 1000 },
+          leases: [{ leaseId: 'l1', bytes: 52_428_800, expiresAt: '2027-01-01T00:00:00Z', active: true }],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 });
+    });
+
+    const { unmount } = renderWithProviders(<EditIdentityPage />, { initialRoute: `/identity/${encodeURIComponent(testDid)}/edit` });
+    fireEvent.click(screen.getByRole('button', { name: /add endpoint/i }));
+    fireEvent.change(screen.getByLabelText('DWN endpoint 2'), { target: { value: 'https://cf-east.dwn.enbox.id' } });
+
+    expect(await screen.findByText(/Storage is full on/i)).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
+    await waitFor(() => expect(mocks.updateEndpoints).toHaveBeenCalledWith(expect.objectContaining({
+      did: testDid, endpoints: ['https://dwn.example', 'https://cf-east.dwn.enbox.id'],
+    })));
+    expect(mocks.claimAndStoreInvite).not.toHaveBeenCalled();
+    unmount();
+
+    // Unknown quota fails closed on save with 0 invites claimed.
+    mocks.updateEndpoints.mockClear();
+    quotaMode = 'unknown';
+    renderWithProviders(<EditIdentityPage />, { initialRoute: `/identity/${encodeURIComponent(testDid)}/edit` });
+    fireEvent.click(screen.getByRole('button', { name: /add endpoint/i }));
+    fireEvent.change(screen.getByLabelText('DWN endpoint 2'), { target: { value: 'https://cf-east.dwn.enbox.id' } });
+    expect(await screen.findByText('Invite / credits')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Could not verify existing registration status/i);
+    expect(mocks.claimAndStoreInvite).not.toHaveBeenCalled();
+    expect(mocks.updateEndpoints).not.toHaveBeenCalled();
+  });
+
+  it('rejects missing blindToken metadata and incompatible mints up front on EditIdentityPage', async () => {
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === 'https://nometa.example/info') {
+        return new Response(JSON.stringify({ registrationRequirements: ['blind-token-v1'] }), { status: 200 });
+      }
+      if (url === 'https://other-mint-node.example/info') {
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: 'dwn-other', issuerUrls: ['https://other-mint.example'],
+            units: [{ unit: 'storage-50mb-1yr', bytes: 52_428_800, durationSeconds: 31_536_000 }],
+          },
+        }), { status: 200 });
+      }
+      if (url === 'https://other-mint-node.example/registration/quota') {
+        return new Response(JSON.stringify({ did: testDid, registered: false, suspended: false }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 });
+    });
+
+    renderWithProviders(<EditIdentityPage />, { initialRoute: `/identity/${encodeURIComponent(testDid)}/edit` });
+    fireEvent.change(screen.getByLabelText('DWN endpoint 1'), { target: { value: 'https://nometa.example' } });
+    expect(await screen.findByRole('alert')).toHaveTextContent(/blindToken metadata/i);
+    expect(screen.getByRole('button', { name: /save changes/i })).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText('DWN endpoint 1'), { target: { value: 'https://other-mint-node.example' } });
+    expect(await screen.findByRole('alert')).toHaveTextContent(/does not accept storage credits from mint\.enbox\.id/i);
+    expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /save changes/i })).toBeDisabled();
   });
 });

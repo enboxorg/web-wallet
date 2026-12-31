@@ -18,17 +18,17 @@ import { Button } from '@/components/ui/Button';
 import { PinInput } from '@/components/ui/PinInput';
 import { Loader } from '@/components/ui/Loader';
 import { NetworkOptionsDisclosure } from '@/components/ui/DwnEndpointEditor';
+import { TermsOfServiceBox } from '@/components/ui/TermsOfServiceBox';
 import { StarterStorageInviteBox } from '@/components/connect/StarterStorageInviteBox';
 import { PIN_LENGTH } from '@/lib/constants';
 import {
   getConfiguredDwnEndpoints,
-  getDwnEndpointValidationError,
   isDevWallet,
 } from '@/lib/dwn-endpoints';
-import { markJustOnboarded } from '@/lib/auto-identity';
+import { markJustOnboarded, type PendingRegistrationContext } from '@/lib/auto-identity';
 import type { InvitePreview } from '@/lib/blind-tokens';
 import { validateStarterInviteCode } from '@/features/connect/starter-storage-handoff';
-import { useBlindTokenEndpoints } from '@/features/connect/use-blind-token-endpoints';
+import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 import {
   createPasskeyVault,
   isPasskeyVaultUnsupportedError,
@@ -37,14 +37,29 @@ import {
 import { AuthLayout } from '@/components/layout/AuthLayout';
 import { EnboxLogo } from './EnboxLogo';
 
+export interface WelcomeSetupRegistrationContext extends PendingRegistrationContext {
+  blindEndpoints?: string[];
+}
+
 export interface WelcomeScreenProps {
-  onSetup: (password: string, dwnEndpoints: string[], inviteCode?: string) => Promise<string | undefined>;
+  onSetup: (
+    password: string,
+    dwnEndpoints: string[],
+    inviteCode?: string,
+    registrationContext?: WelcomeSetupRegistrationContext,
+  ) => Promise<string | undefined>;
   isLoading: boolean;
   error: string | null;
   onSwitchToRestore?: () => void;
 }
 
 type Step = 'welcome' | 'pin-create' | 'pin-confirm';
+
+interface VerifiedWelcomeSetup {
+  endpoints: string[];
+  inviteCode?: string;
+  context?: WelcomeSetupRegistrationContext;
+}
 
 export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: WelcomeScreenProps) {
   const [step, setStep] = useState<Step>('welcome');
@@ -54,41 +69,59 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [dwnEndpoints, setDwnEndpoints] = useState<string[]>(getConfiguredDwnEndpoints);
-  const { blindEndpoints, resolveBlindEndpoints } = useBlindTokenEndpoints(dwnEndpoints);
   const [inviteCode, setInviteCode] = useState('');
   const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
 
-  const endpointsInvalid = getDwnEndpointValidationError(dwnEndpoints) !== null;
+  const gates = useDwnEndpointGates(dwnEndpoints);
 
-  const ensureInviteReady = useCallback(async (): Promise<string | undefined> => {
-    const resolvedBlindEndpoints = await resolveBlindEndpoints();
-    if (resolvedBlindEndpoints.length === 0) return undefined;
-    try {
-      const validated = await validateStarterInviteCode({
-        inviteCode,
-        blindEndpointsCount: resolvedBlindEndpoints.length,
-        cachedPreview: invitePreview,
-      });
-      setInvitePreview(validated.preview);
-      return validated.inviteCode;
-    } catch (err) {
-      setInvitePreview(null);
-      throw err;
+  const prepareSetup = useCallback(async (): Promise<VerifiedWelcomeSetup> => {
+    const verified = await gates.verifyForSubmit();
+    if (!verified.ok) throw new Error(verified.message);
+    const { snapshot } = verified;
+    if (snapshot.incompatibleMintMessage) throw new Error(snapshot.incompatibleMintMessage);
+
+    let resolvedInvite: string | undefined;
+    if (snapshot.creditEndpoints.length > 0) {
+      try {
+        const validated = await validateStarterInviteCode({
+          inviteCode,
+          blindEndpointsCount: snapshot.creditEndpoints.length,
+          cachedPreview: invitePreview,
+        });
+        setInvitePreview(validated.preview);
+        resolvedInvite = validated.inviteCode;
+      } catch (err) {
+        setInvitePreview(null);
+        throw err;
+      }
     }
-  }, [inviteCode, invitePreview, resolveBlindEndpoints]);
+
+    const hasContext = Boolean(verified.registrationOptions) || snapshot.creditEndpoints.length > 0;
+    return {
+      endpoints: snapshot.confirmedEndpoints,
+      inviteCode: resolvedInvite,
+      context: hasContext ? { ...verified.registrationOptions, blindEndpoints: snapshot.creditEndpoints } : undefined,
+    };
+  }, [gates, inviteCode, invitePreview]);
 
   const finishSetup = useCallback(
-    async (password: string, viaPasskey: boolean, resolvedInvite?: string) => {
+    async (password: string, viaPasskey: boolean, verified: VerifiedWelcomeSetup) => {
       setStatusMessage(
-        resolvedInvite ? 'Creating your wallet and applying invite...' : 'Creating your wallet...',
+        verified.inviteCode ? 'Creating your wallet and applying invite...' : 'Creating your wallet...',
       );
       markJustOnboarded();
-      await (resolvedInvite ? onSetup(password, dwnEndpoints, resolvedInvite) : onSetup(password, dwnEndpoints));
+      if (verified.context) {
+        await onSetup(password, verified.endpoints, verified.inviteCode, verified.context);
+      } else if (verified.inviteCode) {
+        await onSetup(password, verified.endpoints, verified.inviteCode);
+      } else {
+        await onSetup(password, verified.endpoints);
+      }
       if (!viaPasskey) {
         markPinAuthMethod();
       }
     },
-    [onSetup, dwnEndpoints],
+    [onSetup],
   );
 
   /** Happy path: one tap → passkey → vault. */
@@ -97,8 +130,8 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
     setLocalError(null);
     setBusy(true);
     try {
-      const resolvedInvite = await ensureInviteReady();
-      await createPasskeyVault((password) => finishSetup(password, true, resolvedInvite));
+      const verified = await prepareSetup();
+      await createPasskeyVault((password) => finishSetup(password, true, verified));
     } catch (err) {
       setStatusMessage(null);
       if (isPasskeyVaultUnsupportedError(err)) {
@@ -112,7 +145,7 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
     } finally {
       setBusy(false);
     }
-  }, [busy, isLoading, ensureInviteReady, finishSetup]);
+  }, [busy, isLoading, prepareSetup, finishSetup]);
 
   const handlePinCreated = useCallback((value: string) => {
     setPin(value);
@@ -129,22 +162,24 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
       setConfirmError(null);
       setBusy(true);
       try {
-        const resolvedInvite = await ensureInviteReady();
-        await finishSetup(pin, false, resolvedInvite);
+        const verified = await prepareSetup();
+        await finishSetup(pin, false, verified);
       } catch (err) {
         setStatusMessage(null);
         setLocalError(err instanceof Error ? err.message : 'Failed to create wallet');
-        setStep('pin-create');
+        setStep('welcome');
         setPin('');
       } finally {
         setBusy(false);
       }
     },
-    [pin, ensureInviteReady, finishSetup],
+    [pin, prepareSetup, finishSetup],
   );
 
   const displayedError = localError ?? error;
+  const gateAlert = gates.blockingMessage ?? gates.incompatibleMintMessage;
   const working = busy || isLoading;
+  const submitDisabled = gates.hasBlockingIssues || Boolean(gates.incompatibleMintMessage) || gates.unacceptedTerms;
 
   return (
     <AuthLayout>
@@ -173,9 +208,22 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
               </p>
             )}
 
-            {blindEndpoints.length > 0 && (
+            {gateAlert && (
+              <p className="w-full text-center text-sm text-error" role="alert">
+                {gateAlert}
+              </p>
+            )}
+
+            <TermsOfServiceBox
+              termsEndpoints={gates.termsEndpoints}
+              acceptedHashes={gates.acceptedTerms}
+              disabled={working}
+              onToggle={(ep, hash, acc) => { setLocalError(null); gates.toggleTerms(ep, hash, acc); }}
+            />
+
+            {!gates.incompatibleMintMessage && gates.creditEndpoints.length > 0 && (
               <StarterStorageInviteBox
-                blindEndpointCount={blindEndpoints.length}
+                blindEndpointCount={gates.creditEndpoints.length}
                 inviteCode={inviteCode}
                 onInviteCodeChange={(code) => {
                   setInviteCode(code);
@@ -190,7 +238,7 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
               <Button
                 onClick={handleCreate}
                 loading={working}
-                disabled={endpointsInvalid}
+                disabled={submitDisabled}
                 size="lg"
                 className="w-full"
                 autoFocus
@@ -214,7 +262,10 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
             {/* Advanced: DWN endpoint selection, collapsed by default */}
             <NetworkOptionsDisclosure
               endpoints={dwnEndpoints}
-              onChange={setDwnEndpoints}
+              gateEntries={gates.entries}
+              onRetryEndpoint={gates.retryEndpoint}
+              disabled={working}
+              onChange={(next) => { setDwnEndpoints(next); setLocalError(null); }}
             />
           </div>
         ) : (

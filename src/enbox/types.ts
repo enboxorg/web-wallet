@@ -5,6 +5,7 @@
  */
 
 import type { EnboxPlatformAgent } from '@enbox/agent';
+import type { ServerInfo } from '@enbox/dwn-clients';
 
 export type { RegistrationTokenData } from '@enbox/browser';
 
@@ -12,6 +13,8 @@ export type EnboxAgent = EnboxPlatformAgent;
 
 export interface WalletRestoreOptions {
   dwnEndpoints?: string[];
+  serverInfoByEndpoint?: Record<string, ServerInfo>;
+  acceptedTermsHashesByEndpoint?: Record<string, string>;
   onVaultPasswordCommitted?: () => void;
 }
 

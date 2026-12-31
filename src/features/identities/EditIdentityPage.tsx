@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, type FormEvent } from 'react';
 import { useParams, useNavigate, Link } from 'react-router';
-import { UserX } from 'lucide-react';
+import { AlertTriangle, UserX } from 'lucide-react';
 import { toast } from 'sonner';
 
 import { useIdentities } from '@/enbox/hooks/use-identities';
@@ -8,13 +8,21 @@ import { useProfile } from '@/enbox/hooks/use-profile';
 import { useDwnEndpoints } from '@/enbox/hooks/use-dwn-endpoints';
 import { useBlobUrl } from '@/enbox/hooks/use-blob-url';
 import { useUpdateIdentityProfile, useUpdateDwnEndpoints } from '@/enbox/hooks/use-identity-mutations';
+import { useAuthStore } from '@/stores/auth-store';
+import { getVaultSummary, type BlindTokenVaultSummary } from '@/enbox/blind-token-vault';
+import { checkBlindTokenTenantStatus, type BlindTokenTenantQuotaStatus } from '@/enbox/registration';
+import type { InvitePreview } from '@/lib/blind-tokens';
+import { evaluateCreditNeeds, formatEndpointHost } from '@/lib/dwn-gate';
+import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
+import { claimInviteForShortfall } from '@/features/connect/starter-storage-handoff';
 
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
 import { Textarea } from '@/components/ui/Textarea';
-import { ChipInput } from '@/components/ui/ChipInput';
-import { EndpointHealth } from '@/components/ui/EndpointHealth';
+import { DwnEndpointEditor } from '@/components/ui/DwnEndpointEditor';
+import { TermsOfServiceBox } from '@/components/ui/TermsOfServiceBox';
+import { StarterStorageInviteBox } from '@/components/connect/StarterStorageInviteBox';
 import { AvatarUpload } from '@/components/ui/AvatarUpload';
 import { BannerUpload } from '@/components/ui/BannerUpload';
 import { Loader } from '@/components/ui/Loader';
@@ -29,6 +37,7 @@ export default function EditIdentityPage() {
 
 function EditIdentityForm({ did }: { did: string }) {
   const navigate = useNavigate();
+  const agent = useAuthStore((s) => s.agent);
 
   const { data: identities, isLoading: identitiesLoading } = useIdentities();
   const { data: profile, isLoading: profileLoading } = useProfile(did);
@@ -51,6 +60,12 @@ function EditIdentityForm({ did }: { did: string }) {
   const [taglineDraft, setTaglineDraft] = useState<string | null>(null);
   const [bioDraft, setBioDraft] = useState<string | null>(null);
   const [dwnEndpointsDraft, setDwnEndpointsDraft] = useState<string[] | null>(null);
+  const [vaultSummary, setVaultSummary] = useState<BlindTokenVaultSummary | null>(null);
+  const [quotaByEndpoint, setQuotaByEndpoint] = useState<Record<string, BlindTokenTenantQuotaStatus>>({});
+  const [inviteCode, setInviteCode] = useState('');
+  const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
+  const [savingEndpoints, setSavingEndpoints] = useState(false);
+  const [endpointError, setEndpointError] = useState<string | null>(null);
 
   const serverPersona = identity?.metadata?.name ?? '';
   const serverDisplayName = profile?.displayName ?? '';
@@ -63,6 +78,31 @@ function EditIdentityForm({ did }: { did: string }) {
   const tagline = taglineDraft ?? serverTagline;
   const bio = bioDraft ?? serverBio;
   const dwnEndpoints = dwnEndpointsDraft ?? serverEndpoints;
+  const endpointsChanged = JSON.stringify(dwnEndpoints) !== JSON.stringify(serverEndpoints);
+
+  const gates = useDwnEndpointGates(dwnEndpoints, { enabled: dwnEndpoints.length > 0, active: endpointsChanged });
+  const creditEndpointsKey = gates.creditEndpoints.join('|');
+
+  const checkQuotas = (eps: readonly string[], descriptors: typeof gates.blindDescriptors) =>
+    Promise.all(eps.map(async (ep) => [
+      ep,
+      descriptors[ep] && agent
+        ? await checkBlindTokenTenantStatus({ agent, endpoint: ep, did, descriptor: descriptors[ep]! })
+        : ({ state: 'unknown', error: new Error('Missing blindToken metadata.') } as BlindTokenTenantQuotaStatus),
+    ] as const));
+
+  useEffect(() => {
+    if (!agent || gates.creditEndpoints.length === 0) { setQuotaByEndpoint({}); return; }
+    let cancelled = false;
+    void Promise.all([getVaultSummary(agent).catch(() => null), checkQuotas(gates.creditEndpoints, gates.blindDescriptors)])
+      .then(([summary, statuses]) => { if (!cancelled) { setVaultSummary(summary); setQuotaByEndpoint(Object.fromEntries(statuses)); } });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agent, did, creditEndpointsKey]);
+
+  const unregisteredCreditEndpoints = useMemo(() => gates.creditEndpoints.filter((ep) => quotaByEndpoint[ep]?.state === 'unregistered'), [gates.creditEndpoints, quotaByEndpoint]);
+  const lowStorageEndpoints = useMemo(() => gates.creditEndpoints.filter((ep) => { const s = quotaByEndpoint[ep]; return s?.state === 'registered' && s.lowStorage; }), [gates.creditEndpoints, quotaByEndpoint]);
+  const creditNeeds = useMemo(() => evaluateCreditNeeds(unregisteredCreditEndpoints, gates.blindDescriptors, vaultSummary), [unregisteredCreditEndpoints, gates.blindDescriptors, vaultSummary]);
 
   // Avatar state
   const [avatarFile, setAvatarFile] = useState<File | null>(null);
@@ -177,17 +217,40 @@ function EditIdentityForm({ did }: { did: string }) {
         setHeroChanged(false);
       }
 
-      // Update DWN endpoints if they changed
       if (endpointsChanged) {
-        await updateEndpoints.mutateAsync({ did, endpoints: dwnEndpoints });
+        setSavingEndpoints(true);
+        setEndpointError(null);
+        try {
+          const verified = await gates.verifyForSubmit();
+          if (!verified.ok) { setEndpointError(verified.message); toast.error(verified.message); return; }
+          const { snapshot } = verified;
+          if (snapshot.creditEndpoints.length > 0 && agent) {
+            const statuses = await checkQuotas(snapshot.creditEndpoints, snapshot.blindDescriptors);
+            setQuotaByEndpoint(Object.fromEntries(statuses));
+            const blocked = statuses.find(([, s]) => s.state === 'suspended' || s.state === 'unknown');
+            if (blocked) {
+              const msg = blocked[1].state === 'suspended'
+                ? `Account is suspended on ${blocked[0]}. No storage credit or invite was spent.`
+                : `Could not verify existing registration status on ${blocked[0]}. No invite was claimed and no credit was spent.`;
+              setEndpointError(msg); toast.error(msg); return;
+            }
+            const unregistered = statuses.filter(([, s]) => s.state === 'unregistered').map(([ep]) => ep);
+            if (unregistered.length > 0) {
+              const funded = await claimInviteForShortfall({ agent, creditEndpoints: unregistered, blindDescriptors: snapshot.blindDescriptors, inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary });
+              setVaultSummary(funded.summary);
+              if (funded.claimed) { setInviteCode(''); setInvitePreview(null); }
+            }
+          }
+          await updateEndpoints.mutateAsync({ did, endpoints: snapshot.confirmedEndpoints, ...verified.registrationOptions });
+        } finally { setSavingEndpoints(false); }
       }
 
       toast.success('Profile updated');
       navigate(detailsPath);
     } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : 'Failed to update profile',
-      );
+      const msg = err instanceof Error ? err.message : 'Failed to update profile';
+      setEndpointError(msg);
+      toast.error(msg);
     }
   }
 
@@ -298,33 +361,40 @@ function EditIdentityForm({ did }: { did: string }) {
         {/* DWN Endpoints */}
         <section className="space-y-3">
           <h2 className="eyebrow px-1">Advanced</h2>
-          <Card padding="lg" className="space-y-3">
-            <ChipInput
-              label="DWN Endpoints"
-              values={dwnEndpoints}
-              onChange={setDwnEndpointsDraft}
-              placeholder="Add a DWN endpoint URL…"
-            />
-            {dwnEndpoints.length > 0 && (
-              <div className="flex flex-wrap gap-x-4 gap-y-2">
-                {dwnEndpoints.map((ep) => (
-                  <EndpointHealth key={ep} url={ep} />
-                ))}
+          <Card padding="lg" className="space-y-4">
+            <p className="text-xs leading-relaxed text-text-tertiary">
+              Updating endpoints registers this profile on the new nodes and updates its DID document. Existing records are not automatically migrated.
+            </p>
+            <DwnEndpointEditor endpoints={dwnEndpoints} gateEntries={gates.entries} onRetryEndpoint={gates.retryEndpoint} disabled={updateProfile.isPending || updateEndpoints.isPending || savingEndpoints} onChange={(next) => { setDwnEndpointsDraft(next); setEndpointError(null); }} />
+            {lowStorageEndpoints.length > 0 && (
+              <div role="status" className="flex items-start gap-2.5 rounded-xl border border-warning/30 bg-warning/[0.06] px-3.5 py-2.5 text-xs text-text-secondary">
+                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
+                <p>Storage is full on <span className="font-mono text-text-primary">{lowStorageEndpoints.map(formatEndpointHost).join(', ')}</span>. Saving keeps this registered node without re-charging; manage storage in Settings -&gt; Credits &amp; Storage.</p>
               </div>
             )}
+            {endpointsChanged && (gates.blockingMessage ?? creditNeeds.incompatibleMintMessage) && (
+              <p className="text-sm text-error" role="alert">{gates.blockingMessage ?? creditNeeds.incompatibleMintMessage}</p>
+            )}
+            {endpointsChanged && (
+              <TermsOfServiceBox termsEndpoints={gates.termsEndpoints} acceptedHashes={gates.acceptedTerms} disabled={updateProfile.isPending || updateEndpoints.isPending || savingEndpoints} onToggle={(ep, hash, acc) => { setEndpointError(null); gates.toggleTerms(ep, hash, acc); }} />
+            )}
+            {endpointsChanged && !creditNeeds.incompatibleMintMessage && creditNeeds.shortfall > 0 && (
+              <StarterStorageInviteBox blindEndpointCount={creditNeeds.shortfall} hint={`Adding these cloud nodes needs ${creditNeeds.totalNeeded} credit${creditNeeds.totalNeeded === 1 ? '' : 's'} (${creditNeeds.coveredCredits} in vault; ${creditNeeds.shortfall} more needed).`} inviteCode={inviteCode} onInviteCodeChange={(code) => { setInviteCode(code); setEndpointError(null); }} preview={invitePreview} onPreviewChange={setInvitePreview} />
+            )}
+            {endpointError && <p className="text-sm text-error" role="alert">{endpointError}</p>}
           </Card>
         </section>
 
         <div className="flex flex-col-reverse gap-3 sm:flex-row sm:items-center sm:justify-end">
-          <Button
-            type="button"
-            variant="ghost"
-            className="w-full sm:w-auto"
-            onClick={handleCancel}
-          >
+          <Button type="button" variant="ghost" className="w-full sm:w-auto" onClick={handleCancel}>
             Cancel
           </Button>
-          <Button type="submit" loading={updateProfile.isPending || updateEndpoints.isPending} className="w-full sm:w-auto">
+          <Button
+            type="submit"
+            loading={updateProfile.isPending || updateEndpoints.isPending || savingEndpoints}
+            disabled={endpointsChanged && (gates.hasBlockingIssues || Boolean(creditNeeds.incompatibleMintMessage) || gates.unacceptedTerms)}
+            className="w-full sm:w-auto"
+          >
             Save Changes
           </Button>
         </div>

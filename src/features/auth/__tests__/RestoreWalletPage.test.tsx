@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const RECOVERY_PHRASE =
   'abandon ability able about above absent absorb abstract absurd abuse access accident';
@@ -38,6 +38,13 @@ describe('RestoreWalletPage', () => {
     vi.clearAllMocks();
     localStorage.clear();
     passkeyMocks.canCreatePasskeyVault.mockReturnValue(false);
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 }),
+    );
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   function enterPin(pin: string): void {
@@ -88,7 +95,10 @@ describe('RestoreWalletPage', () => {
       expect(onRestore).toHaveBeenCalledWith(
         RECOVERY_PHRASE,
         '2468',
-        { dwnEndpoints: ['https://recovery.example/dwn/'] },
+        expect.objectContaining({
+          dwnEndpoints: ['https://recovery.example/dwn'],
+          serverInfoByEndpoint: { 'https://recovery.example/dwn': { registrationRequirements: [] } },
+        }),
       );
     });
     expect(passkeyMocks.markPinAuthMethod).toHaveBeenCalledOnce();
@@ -105,6 +115,30 @@ describe('RestoreWalletPage', () => {
 
     expect(screen.getByRole('alert')).toHaveTextContent('Add at least one DWN endpoint');
     expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
+  });
+
+  it('disables the DID-document toggle and inputs while verifying replacement endpoints', async () => {
+    vi.restoreAllMocks();
+    let resolveSlow!: (res: Response) => void;
+    let slow = false;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      if (!slow) return Promise.resolve(new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 }));
+      return new Promise<Response>((r) => { resolveSlow = r; });
+    });
+
+    const user = userEvent.setup();
+    render(<RestoreWalletPage onRestore={vi.fn()} isLoading={false} error={null} />);
+    await user.click(screen.getByRole('button', { name: 'Submit phrase' }));
+    await user.click(screen.getByRole('button', { name: 'Enter replacement endpoints' }));
+    expect(await screen.findAllByText('Open')).toHaveLength(2);
+
+    slow = true;
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Use endpoints from DID document' })).toBeDisabled();
+      expect(screen.getByLabelText('DWN endpoint 1')).toBeDisabled();
+    });
+    resolveSlow?.(new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 }));
   });
 
   it('skips endpoint selection when the existing vault is only resetting its PIN', async () => {

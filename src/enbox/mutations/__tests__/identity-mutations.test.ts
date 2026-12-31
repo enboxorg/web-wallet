@@ -655,4 +655,52 @@ describe('identity mutations', () => {
       name   : 'Gaming',
     });
   });
+
+  it('fails BEFORE identity.create on missing ToS, blind-token+ToS, missing blindToken metadata, or missing credits (0 leaked DIDs)', async () => {
+    const agent = createAgent('did:dht:never-leaked') as ReturnType<typeof createAgent> & {
+      secrets: { get: ReturnType<typeof vi.fn>; put: ReturnType<typeof vi.fn> };
+      rpc: { getServerInfo: ReturnType<typeof vi.fn> };
+    };
+    agent.secrets = { get: vi.fn(async () => undefined), put: vi.fn(async () => undefined) };
+    agent.rpc = {
+      getServerInfo: vi.fn(async () => ({ registrationRequirements: ['proof-of-work-sha256-v0', 'terms-of-service'] })),
+    };
+
+    await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://tos.example'] }))
+      .rejects.toThrow(/Terms of service acceptance is required/i);
+    expect(agent.identity.create).not.toHaveBeenCalled();
+
+    agent.rpc.getServerInfo.mockResolvedValueOnce({ registrationRequirements: ['blind-token-v1', 'terms-of-service'] });
+    await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://bt-tos.example'] }))
+      .rejects.toThrow(/not supported/i);
+    expect(agent.identity.create).not.toHaveBeenCalled();
+
+    // Missing blindToken metadata in both rpc.getServerInfo and direct GET /info -> 0 leaked DIDs.
+    agent.rpc.getServerInfo.mockResolvedValueOnce({ registrationRequirements: ['blind-token-v1'] });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ registrationRequirements: ['blind-token-v1'] }), { status: 200 }),
+    );
+    try {
+      await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://nometa.example'] }))
+        .rejects.toThrow(/blindToken metadata/i);
+    } finally { fetchSpy.mockRestore(); }
+    expect(agent.identity.create).not.toHaveBeenCalled();
+
+    // Direct GET /info returns valid blindToken when rpc.getServerInfo strips it -> blocks before identity.create when credits missing.
+    agent.rpc.getServerInfo.mockResolvedValueOnce({ registrationRequirements: ['blind-token-v1'] });
+    const fallbackSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({
+        registrationRequirements: ['blind-token-v1'],
+        blindToken: {
+          audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
+          units: [{ unit: 'storage-50mb-1yr', bytes: 52_428_800, durationSeconds: 31_536_000 }],
+        },
+      }), { status: 200 }),
+    );
+    try {
+      await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://fallback.example'] }))
+        .rejects.toThrow(/Storage credits are required/i);
+    } finally { fallbackSpy.mockRestore(); }
+    expect(agent.identity.create).not.toHaveBeenCalled();
+  });
 });
