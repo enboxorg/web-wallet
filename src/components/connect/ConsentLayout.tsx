@@ -24,7 +24,7 @@ import { Monogram } from '@/components/ui/Monogram';
 import { SiteIcon } from '@/components/ui/SiteIcon';
 import { PinInput } from '@/components/ui/PinInput';
 import { PIN_LENGTH } from '@/lib/constants';
-import { EnboxMark } from '@/components/brand/Brand';
+import { DevWalletBadge, EnboxMark } from '@/components/brand/Brand';
 import { cn, truncateDid } from '@/lib/utils';
 
 // ── Brand ────────────────────────────────────────────────────────────
@@ -44,6 +44,7 @@ export function ConsentBrandBar({ className }: { className?: string }) {
       </span>
       <span className="h-3.5 w-px bg-border-strong" aria-hidden="true" />
       <span className="font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-text-tertiary">Identity Wallet</span>
+      <DevWalletBadge />
     </div>
   );
 }

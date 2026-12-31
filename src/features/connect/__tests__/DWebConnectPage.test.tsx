@@ -21,10 +21,21 @@ const mocks = vi.hoisted(() => {
   return {
     agent: {
       id: 'agent-1',
+      agentDid: { uri: 'did:dht:agent' },
+      rpc: {
+        getServerInfo: vi.fn(),
+      },
+      sync: {
+        refreshIdentityRouting: vi.fn(async () => {}),
+      },
       identity: {
         getDwnEndpoints: vi.fn(),
       },
     },
+    connectVault: vi.fn(),
+    autoCreateIdentity: vi.fn(),
+    createPasskeyVault: vi.fn(),
+    ensureRegistrationForDids: vi.fn(),
     approvePopupConnectRequest: vi.fn(),
     applyCrossDeviceGrants: vi.fn(),
     createTransport: vi.fn(),
@@ -62,7 +73,7 @@ vi.mock('@/enbox/hooks/use-auth', () => ({
     unlocked: !mocks.firstTime,
     firstTime: mocks.firstTime,
     agent: mocks.firstTime ? null : mocks.agent,
-    connect: vi.fn(),
+    connect: mocks.connectVault,
     unlock: vi.fn(),
     restore: vi.fn(),
     lock: vi.fn(),
@@ -70,6 +81,21 @@ vi.mock('@/enbox/hooks/use-auth', () => ({
     error: null,
     isLoading: false,
   }),
+}));
+
+vi.mock('@/lib/auto-identity', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/auto-identity')>(),
+  autoCreateIdentity: mocks.autoCreateIdentity,
+}));
+
+vi.mock('@/lib/passkeys', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/passkeys')>(),
+  createPasskeyVault: mocks.createPasskeyVault,
+}));
+
+vi.mock('@/enbox/registration', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/enbox/registration')>(),
+  ensureRegistrationForDids: mocks.ensureRegistrationForDids,
 }));
 
 vi.mock('@/enbox/hooks/use-identities', () => ({
@@ -1316,5 +1342,78 @@ describe('DWebConnectPage', () => {
     fireEvent.click(allow);
     await waitFor(() => expect(mocks.approvePopupConnectRequest).toHaveBeenCalledOnce());
     expect(mocks.approvePopupConnectRequest.mock.calls[0][6]?.afterPrimaryApproval).toBeUndefined();
+  });
+
+  it('threads edited popup Network options through vault creation, agent registration, and identity creation', async () => {
+    mocks.firstTime = true;
+    useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+    mocks.createPasskeyVault.mockImplementation(
+      async (activate: (password: string) => Promise<void>) => activate('wrapped-vault-password'),
+    );
+    mocks.connectVault.mockImplementation(async () => {
+      useAuthStore.setState({ agent: mocks.agent as never, firstTime: false });
+      return 'recovery phrase words';
+    });
+    mocks.ensureRegistrationForDids.mockResolvedValue(undefined);
+    mocks.autoCreateIdentity.mockResolvedValue({ did: { uri: 'did:dht:fresh' } });
+
+    vi.stubEnv('VITE_WALLET_ENV', 'dev');
+    try {
+      render(<DWebConnectPage />);
+
+      expect(await screen.findByText('DEV')).toBeInTheDocument();
+      expect(screen.getByText(/ephemeral and may be wiped/i)).toBeInTheDocument();
+
+      const toggle = screen.getByRole('button', { name: /network options/i });
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute('aria-expanded', 'true');
+
+      const input = screen.getByLabelText('DWN endpoint 1');
+      expect(input).toHaveValue('https://dwn.example');
+
+      // Invalid URL disables submission.
+      fireEvent.change(input, { target: { value: 'not-a-url' } });
+      const createBtn = screen.getByRole('button', { name: /create wallet & connect/i });
+      expect(createBtn).toBeDisabled();
+
+      // Edited valid endpoint re-enables and flows end to end.
+      fireEvent.change(input, { target: { value: 'https://dev.dwn.enbox.id/' } });
+      expect(createBtn).toBeEnabled();
+      fireEvent.click(createBtn);
+
+      await waitFor(() => {
+        expect(mocks.connectVault).toHaveBeenCalledWith(
+          'wrapped-vault-password',
+          ['https://dev.dwn.enbox.id'],
+        );
+      });
+      await waitFor(() => {
+        expect(mocks.ensureRegistrationForDids).toHaveBeenCalledWith(
+          mocks.agent,
+          ['https://dev.dwn.enbox.id'],
+          ['did:dht:agent'],
+        );
+      });
+      await waitFor(() => {
+        expect(mocks.autoCreateIdentity).toHaveBeenCalledWith(
+          mocks.agent,
+          ['https://dev.dwn.enbox.id'],
+        );
+      });
+      await waitFor(() => {
+        expect(mocks.approvePopupConnectRequest).toHaveBeenCalledWith(
+          'did:dht:fresh',
+          expect.anything(),
+          'https://app.example',
+          DEFAULT_APPROVAL_SECONDS,
+          mocks.agent,
+          [],
+          expect.anything(),
+        );
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

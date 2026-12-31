@@ -134,4 +134,19 @@ describe('Sidebar', () => {
     renderSidebar({ className: 'my-custom' });
     expect(screen.getByTestId('sidebar').className).toContain('my-custom');
   });
+
+  it('shows a DEV badge in the brand header only when VITE_WALLET_ENV=dev', () => {
+    const { rerender } = renderSidebar();
+    expect(screen.queryByText('DEV')).not.toBeInTheDocument();
+
+    vi.stubEnv('VITE_WALLET_ENV', 'dev');
+    try {
+      rerender(
+        <Sidebar items={navItems} currentPath="/identity" onNavigate={vi.fn()} />,
+      );
+      expect(screen.getByText('DEV')).toBeInTheDocument();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

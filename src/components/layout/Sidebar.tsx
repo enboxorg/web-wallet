@@ -1,5 +1,5 @@
 import { Lock, Moon, PanelLeftClose, PanelLeftOpen, Sun } from 'lucide-react';
-import { EnboxMarkTile, Wordmark } from '@/components/brand/Brand';
+import { DevWalletBadge, EnboxMarkTile, Wordmark } from '@/components/brand/Brand';
 import { cn } from '@/lib/utils';
 import { isNavItemActive } from './nav-active';
 import type { NavItem } from './types';
@@ -57,12 +57,13 @@ export function Sidebar({
       {/* Brand */}
       <div
         className={cn(
-          'flex h-[4.5rem] shrink-0 items-center gap-3',
-          mini ? 'justify-center px-0' : 'px-5',
+          'flex h-[4.5rem] shrink-0 items-center',
+          mini ? 'flex-col justify-center gap-1 px-0' : 'gap-2.5 px-5',
         )}
       >
         <EnboxMarkTile size="sm" />
         {!mini && <Wordmark className="text-xl" />}
+        <DevWalletBadge className={mini ? 'px-1.5 text-[9px]' : undefined} />
       </div>
 
       {/* Nav sections */}

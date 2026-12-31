@@ -1,6 +1,6 @@
 import { Moon, Sun } from 'lucide-react';
 
-import { EnboxMarkTile, Wordmark } from '@/components/brand/Brand';
+import { DevWalletBadge, EnboxMarkTile, Wordmark } from '@/components/brand/Brand';
 import { cn } from '@/lib/utils';
 import { useUIStore } from '@/stores/ui-store';
 
@@ -36,14 +36,20 @@ export function AppBar({ isDesktop = true, title, className }: AppBarProps) {
           <>
             <EnboxMarkTile size="sm" />
             <Wordmark className="text-lg" />
+            <DevWalletBadge />
           </>
         )}
 
         {/* Desktop: optional page title */}
-        {isDesktop && title && (
-          <h1 className="truncate text-sm font-semibold text-text-primary">
-            {title}
-          </h1>
+        {isDesktop && (
+          <div className="flex min-w-0 items-center gap-2">
+            {title && (
+              <h1 className="truncate text-sm font-semibold text-text-primary">
+                {title}
+              </h1>
+            )}
+            <DevWalletBadge />
+          </div>
         )}
 
         <div className="flex-1" />

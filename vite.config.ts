@@ -57,6 +57,115 @@ function connectDiscoveryPlugin(connectServerUrl: string): Plugin {
   };
 }
 
+const DEFAULT_CONNECT_SERVER_URL = 'https://cf-east.dwn.enbox.id/connect';
+const PROD_DWN_HOSTS = new Set(['cf-east.dwn.enbox.id', 'cf-west.dwn.enbox.id']);
+const DEV_DWN_HOST = 'dev.dwn.enbox.id';
+const PROD_WALLET_HOST = 'wallet.enbox.id';
+const DEV_WALLET_HOST = 'dev-wallet.enbox.id';
+
+function parseHttpsUrl(raw: string, label: string, { originOnly = false } = {}): URL {
+  const value = raw.trim();
+  if (value.length === 0) {
+    throw new Error(`${label} is required for hosted wallet builds.`);
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`${label} must be a valid absolute HTTPS URL (got "${raw}").`);
+  }
+  if (url.protocol !== 'https:') {
+    throw new Error(`${label} must use HTTPS (got "${raw}").`);
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw new Error(`${label} cannot contain credentials.`);
+  }
+  if (url.search !== '' || url.hash !== '') {
+    throw new Error(`${label} cannot contain query strings or fragments.`);
+  }
+  if (originOnly && url.pathname !== '' && url.pathname !== '/') {
+    throw new Error(`${label} must be a bare HTTPS origin without a path (got "${raw}").`);
+  }
+  if (url.hostname === 'pages.dev' || url.hostname.endsWith('.pages.dev')) {
+    throw new Error(`${label} cannot use a .pages.dev host (got "${raw}").`);
+  }
+  return url;
+}
+
+export interface HostedBuildEnvResult {
+  walletEnv?: 'prod' | 'dev';
+  walletUrl?: string;
+  connectServerUrl: string;
+  dwnEndpoints?: string[];
+}
+
+/**
+ * Validates hosted CI builds (`VITE_WALLET_ENV=prod|dev`) so missing,
+ * malformed, `.pages.dev`, or cross-environment values fail the build
+ * immediately instead of silently falling back to production defaults.
+ */
+export function validateHostedBuildEnv(
+  env: Record<string, string | undefined>,
+): HostedBuildEnvResult {
+  const rawWalletEnv = env.VITE_WALLET_ENV?.trim() ?? '';
+  if (rawWalletEnv === '') {
+    return {
+      connectServerUrl: env.VITE_CONNECT_SERVER_URL?.trim() || DEFAULT_CONNECT_SERVER_URL,
+    };
+  }
+  if (rawWalletEnv !== 'prod' && rawWalletEnv !== 'dev') {
+    throw new Error(`Invalid VITE_WALLET_ENV "${rawWalletEnv}". Expected "prod" or "dev".`);
+  }
+
+  const walletUrl = parseHttpsUrl(env.VITE_WALLET_URL ?? '', 'VITE_WALLET_URL', { originOnly: true });
+  const connectUrl = parseHttpsUrl(env.VITE_CONNECT_SERVER_URL ?? '', 'VITE_CONNECT_SERVER_URL');
+
+  const rawEndpoints = env.VITE_DWN_ENDPOINTS?.trim() ?? '';
+  if (rawEndpoints.length === 0) {
+    throw new Error('VITE_DWN_ENDPOINTS is required for hosted wallet builds.');
+  }
+  const parsedEndpoints = rawEndpoints.split(',').map((entry) => parseHttpsUrl(entry, 'VITE_DWN_ENDPOINTS'));
+  const normalizedEndpoints = parsedEndpoints.map((url) => {
+    const serialized = url.toString();
+    return serialized.endsWith('/') ? serialized.slice(0, -1) : serialized;
+  });
+  if (new Set(normalizedEndpoints).size !== normalizedEndpoints.length) {
+    throw new Error('VITE_DWN_ENDPOINTS must not contain duplicate endpoints.');
+  }
+
+  if (rawWalletEnv === 'dev') {
+    if (walletUrl.hostname === PROD_WALLET_HOST) {
+      throw new Error('VITE_WALLET_ENV=dev cannot target production wallet.enbox.id.');
+    }
+    if (PROD_DWN_HOSTS.has(connectUrl.hostname)) {
+      throw new Error('VITE_WALLET_ENV=dev cannot use a production Connect relay.');
+    }
+    if (parsedEndpoints.some((url) => PROD_DWN_HOSTS.has(url.hostname))) {
+      throw new Error('VITE_WALLET_ENV=dev cannot include production Cloudflare DWN endpoints.');
+    }
+  } else {
+    if (walletUrl.hostname === DEV_WALLET_HOST) {
+      throw new Error('VITE_WALLET_ENV=prod cannot target dev-wallet.enbox.id.');
+    }
+    if (connectUrl.hostname === DEV_DWN_HOST) {
+      throw new Error('VITE_WALLET_ENV=prod cannot use the dev Connect relay.');
+    }
+    if (parsedEndpoints.some((url) => url.hostname === DEV_DWN_HOST)) {
+      throw new Error('VITE_WALLET_ENV=prod cannot include the ephemeral dev DWN endpoint.');
+    }
+  }
+
+  const serializedConnectUrl = connectUrl.toString();
+  return {
+    walletEnv: rawWalletEnv,
+    walletUrl: walletUrl.origin,
+    connectServerUrl: serializedConnectUrl.endsWith('/')
+      ? serializedConnectUrl.slice(0, -1)
+      : serializedConnectUrl,
+    dwnEndpoints: normalizedEndpoints,
+  };
+}
+
 function resolveProductBrand(theme: string | undefined): 'blue' | 'orange' | 'rose' {
   if (theme === 'blue') return 'blue';
   if (theme === 'orange') return 'orange';
@@ -66,8 +175,7 @@ function resolveProductBrand(theme: string | undefined): 'blue' | 'orange' | 'ro
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   const brand = resolveProductBrand(env.VITE_PRODUCT_THEME);
-  const connectServerUrl = env.VITE_CONNECT_SERVER_URL?.trim()
-    || 'https://cf-east.dwn.enbox.id/connect';
+  const { connectServerUrl } = validateHostedBuildEnv(env);
 
   return {
     base: '/',

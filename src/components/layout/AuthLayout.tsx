@@ -1,3 +1,5 @@
+import { DevWalletBadge } from '@/components/brand/Brand';
+import { isDevWallet } from '@/lib/dwn-endpoints';
 import { cn } from '@/lib/utils';
 
 interface AuthLayoutProps {
@@ -30,6 +32,11 @@ export function AuthLayout({ children, width = 'sm', align = 'center', className
         paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 2.5rem)',
       }}
     >
+      {isDevWallet() && (
+        <div className="mx-auto mb-3 flex w-full max-w-md justify-center">
+          <DevWalletBadge />
+        </div>
+      )}
       <div
         data-testid="auth-layout-column"
         className={cn(

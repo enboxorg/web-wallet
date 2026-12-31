@@ -30,6 +30,7 @@ import {
 import { Button } from '@/components/ui/Button';
 import { Loader } from '@/components/ui/Loader';
 import { ErrorAlert } from '@/components/ui/ErrorAlert';
+import { NetworkOptionsDisclosure } from '@/components/ui/DwnEndpointEditor';
 import { StarterStorageOnboardingSection } from '@/components/connect/StarterStorageInviteBox';
 import {
   PermissionDisplay,
@@ -83,6 +84,11 @@ import { useAllPermissions } from '@/enbox/hooks/use-all-permissions';
 import { runEnboxPromise } from '@/enbox/effect/runtime';
 import { publishWalletEvent } from '@/enbox/effect/wallet-events';
 import { cn, truncateDid } from '@/lib/utils';
+import {
+  getDwnEndpointValidationError,
+  isDevWallet,
+  normalizeDwnEndpoints,
+} from '@/lib/dwn-endpoints';
 import { sanitizeDisplayText } from '@/lib/display-text';
 import { autoCreateIdentity } from '@/lib/auto-identity';
 import {
@@ -206,6 +212,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   const [remoteProbeCheckedToken, setRemoteProbeCheckedToken] = useState<string | null>(null);
   const [starterInviteCode, setStarterInviteCode] = useState('');
   const [starterInvitePreview, setStarterInvitePreview] = useState<InvitePreview | null>(null);
+  const [onboardDwnEndpoints, setOnboardDwnEndpoints] = useState<string[]>(() => [...defaultDwnEndpoints]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -315,9 +322,18 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     && (connectionRequest === undefined
       || connectionRequest.supportedDidMethods.includes('did:dht'));
 
+  const onboardEndpointsInvalid = getDwnEndpointValidationError(onboardDwnEndpoints) !== null;
+  const normalizedOnboardEndpoints = useMemo(() => {
+    try {
+      return normalizeDwnEndpoints(onboardDwnEndpoints);
+    } catch {
+      return [];
+    }
+  }, [onboardDwnEndpoints]);
+
   const { blindEndpoints, resolveBlindEndpoints } = useBlindTokenEndpoints(
-    defaultDwnEndpoints,
-    onboardingSupported,
+    normalizedOnboardEndpoints,
+    onboardingSupported && !onboardEndpointsInvalid,
   );
 
   useEffect(() => {
@@ -965,6 +981,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     | { source: 'manual'; inviteCode: string; blindEndpointsCount: number };
 
   async function ensureOnboardingFundingReady(): Promise<AppOnboardingFunding> {
+    normalizeDwnEndpoints(onboardDwnEndpoints);
     const resolvedBlindEndpoints = await resolveBlindEndpoints();
     if (resolvedBlindEndpoints.length === 0) {
       return { source: 'none', blindEndpointsCount: 0 };
@@ -998,6 +1015,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     viaPasskey: boolean,
     funding: AppOnboardingFunding,
   ) {
+    const targetEndpoints = normalizeDwnEndpoints(onboardDwnEndpoints);
     setPhase('authorizing');
     setStatusMessage('Creating your wallet...');
 
@@ -1012,7 +1030,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       }
     }
 
-    const recoveryPhrase = await connectVault(vaultPassword, defaultDwnEndpoints);
+    const recoveryPhrase = await connectVault(vaultPassword, targetEndpoints);
     if (!viaPasskey) {
       markPinAuthMethod();
     }
@@ -1027,7 +1045,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
 
     const storageBlocksPerEndpoint = await applyOnboardingStorageFunding({
       agent: liveAgent,
-      dwnEndpoints: defaultDwnEndpoints,
+      dwnEndpoints: targetEndpoints,
       blindEndpointsCount: funding.blindEndpointsCount,
       funding: remoteClaim
         ? { source: 'tokens', claim: remoteClaim }
@@ -1039,8 +1057,8 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
 
     setStatusMessage('Setting up your profile...');
     const identity = storageBlocksPerEndpoint
-      ? await autoCreateIdentity(liveAgent, defaultDwnEndpoints, { storageBlocksPerEndpoint })
-      : await autoCreateIdentity(liveAgent, defaultDwnEndpoints);
+      ? await autoCreateIdentity(liveAgent, targetEndpoints, { storageBlocksPerEndpoint })
+      : await autoCreateIdentity(liveAgent, targetEndpoints);
     const approvalDid = identity.did.uri;
     // Standalone onboarding runs without <WalletBackgroundServices>, so update
     // the identities cache immediately to prevent AuthGate from reading a stale
@@ -1502,6 +1520,11 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                       connect it to {displayAppName ?? 'the app'}. You can
                       customise your profile any time.
                     </ConsentOnboardingIntro>
+                    {isDevWallet() && (
+                      <ConsentNotice tone="warning" role="status">
+                        Development wallet: data stored on the free dev DWN is ephemeral and may be wiped.
+                      </ConsentNotice>
+                    )}
                     <StarterStorageOnboardingSection
                       blindEndpointCount={blindEndpoints.length}
                       starterStorageMbPerNode={remoteStarter?.storageMbPerNode}
@@ -1513,6 +1536,13 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                       }}
                       preview={starterInvitePreview}
                       onPreviewChange={setStarterInvitePreview}
+                    />
+                    <NetworkOptionsDisclosure
+                      endpoints={onboardDwnEndpoints}
+                      onChange={(nextEndpoints) => {
+                        setOnboardDwnEndpoints(nextEndpoints);
+                        setOnboardError(null);
+                      }}
                     />
                   </div>
                 ) : identityOptions.length > 0 ? (
@@ -1592,6 +1622,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                   className="min-w-0 flex-[2]"
                   onClick={handleCreateWalletAndConnect}
                   loading={onboardBusy}
+                  disabled={onboardEndpointsInvalid}
                 >
                   <Fingerprint className="size-4" />
                   Create wallet & connect

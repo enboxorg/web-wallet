@@ -135,6 +135,23 @@ describe('AppShell', () => {
       expect(screen.getByTestId('appbar')).toBeInTheDocument();
     });
 
+    it('renders a DEV badge in the AppBar only on dev wallet builds', () => {
+      const { rerender } = renderShell();
+      expect(within(screen.getByTestId('appbar')).queryByText('DEV')).not.toBeInTheDocument();
+
+      vi.stubEnv('VITE_WALLET_ENV', 'dev');
+      try {
+        rerender(
+          <AppShell sidebarItems={sidebarItems} bottomTabItems={bottomTabItems}>
+            <div data-testid="page-content">Page content</div>
+          </AppShell>,
+        );
+        expect(within(screen.getByTestId('appbar')).getByText('DEV')).toBeInTheDocument();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('navigates when a bottom tab is tapped', async () => {
       const user = userEvent.setup();
       renderShell();

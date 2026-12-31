@@ -133,4 +133,19 @@ describe('WelcomeScreen', () => {
     await userEvent.click(screen.getByRole('button', { name: /i already have a wallet/i }));
     expect(onSwitchToRestore).toHaveBeenCalled();
   });
+
+  it('shows the DEV badge and ephemeral-storage notice only on dev wallet builds', () => {
+    const { rerender } = render(<WelcomeScreen {...defaults} />);
+    expect(screen.queryByText('DEV')).not.toBeInTheDocument();
+    expect(screen.queryByText(/ephemeral and may be wiped/i)).not.toBeInTheDocument();
+
+    vi.stubEnv('VITE_WALLET_ENV', 'dev');
+    try {
+      rerender(<WelcomeScreen {...defaults} />);
+      expect(screen.getByText('DEV')).toBeInTheDocument();
+      expect(screen.getByText(/ephemeral and may be wiped/i)).toBeInTheDocument();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

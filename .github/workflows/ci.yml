@@ -88,21 +88,24 @@ jobs:
     strategy:
       matrix:
         include:
-          - name: default
-            theme: ""
-            project: enbox-wallet
-            environment: production
-            url: https://enbox-wallet.pages.dev
-          - name: blue
-            theme: blue
-            project: blue-enbox-wallet
-            environment: production-blue
-            url: https://blue-enbox-wallet.pages.dev
-          - name: orange
+          - name: prod
             theme: orange
             project: orange-enbox-wallet
             environment: production-orange
             url: https://wallet.enbox.id
+            wallet_url: https://wallet.enbox.id
+            dwn_endpoints: https://cf-east.dwn.enbox.id,https://cf-west.dwn.enbox.id
+            connect_server_url: https://cf-east.dwn.enbox.id/connect
+            wallet_env: prod
+          - name: dev
+            theme: ""
+            project: dev-enbox-wallet
+            environment: development
+            url: https://dev-wallet.enbox.id
+            wallet_url: https://dev-wallet.enbox.id
+            dwn_endpoints: https://dev.dwn.enbox.id
+            connect_server_url: https://dev.dwn.enbox.id/connect
+            wallet_env: dev
 
     permissions:
       contents: read
@@ -129,6 +132,10 @@ jobs:
         env:
           NODE_ENV: production
           VITE_PRODUCT_THEME: ${{ matrix.theme }}
+          VITE_WALLET_URL: ${{ matrix.wallet_url }}
+          VITE_DWN_ENDPOINTS: ${{ matrix.dwn_endpoints }}
+          VITE_CONNECT_SERVER_URL: ${{ matrix.connect_server_url }}
+          VITE_WALLET_ENV: ${{ matrix.wallet_env }}
 
       # NOTE: cloudflare/pages-action@v1 is deprecated and pins Wrangler v2,
       # which mangles multi-line / non-ASCII commit messages and causes the
@@ -163,7 +170,22 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Build
+      - name: Build (prod)
         run: bun run build
         env:
           NODE_ENV: production
+          VITE_PRODUCT_THEME: orange
+          VITE_WALLET_URL: https://wallet.enbox.id
+          VITE_DWN_ENDPOINTS: https://cf-east.dwn.enbox.id,https://cf-west.dwn.enbox.id
+          VITE_CONNECT_SERVER_URL: https://cf-east.dwn.enbox.id/connect
+          VITE_WALLET_ENV: prod
+
+      - name: Build (dev)
+        run: bun run build
+        env:
+          NODE_ENV: production
+          VITE_PRODUCT_THEME: ""
+          VITE_WALLET_URL: https://dev-wallet.enbox.id
+          VITE_DWN_ENDPOINTS: https://dev.dwn.enbox.id
+          VITE_CONNECT_SERVER_URL: https://dev.dwn.enbox.id/connect
+          VITE_WALLET_ENV: dev
