@@ -92,4 +92,13 @@ describe('CreateIdentityPage', () => {
     expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /create profile/i })).toBeDisabled();
   });
+
+  it('shows validation error and disables submit when all DWN endpoints are removed', async () => {
+    render(<MemoryRouter><CreateIdentityPage /></MemoryRouter>);
+    await screen.findByDisplayValue('https://actor-a.example/dwn');
+    fireEvent.click(screen.getByRole('button', { name: /remove dwn endpoint 1/i }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/add at least one dwn endpoint/i);
+    expect(screen.getByRole('button', { name: /create profile/i })).toBeDisabled();
+  });
 });

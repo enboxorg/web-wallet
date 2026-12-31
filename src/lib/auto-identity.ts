@@ -25,6 +25,7 @@ export const JUST_ONBOARDED_KEY = 'enbox:justOnboarded';
 export const STARTER_STORAGE_BLOCKS_KEY = 'enbox:starterStorageBlocks';
 
 export function markJustOnboarded(): void {
+  justOnboardedCache = true;
   try {
     sessionStorage.setItem(JUST_ONBOARDED_KEY, '1');
   } catch {

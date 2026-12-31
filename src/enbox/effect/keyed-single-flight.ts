@@ -1,3 +1,5 @@
+import { normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
+
 type FlightOperation<T> = () => Promise<T>;
 
 export interface KeyedSingleFlight {
@@ -41,7 +43,9 @@ export function runRegistrationSingleFlight<T>(
 ): Promise<T> {
   let queues = registrationQueues.get(agent);
   if (!queues) { queues = new Map(); registrationQueues.set(agent, queues); }
-  const pairKey = JSON.stringify([did, endpoint.trim().replace(/\/+$/, '')]);
+  let normalizedEndpoint: string;
+  try { normalizedEndpoint = normalizeDwnEndpoint(endpoint); } catch { normalizedEndpoint = endpoint.trim().replace(/\/+$/, ''); }
+  const pairKey = JSON.stringify([did, normalizedEndpoint]);
   const queue = queues.get(pairKey) ?? [];
   const tail = queue[queue.length - 1];
   if (tail && decisionKey !== null && tail.decisionKey === decisionKey) {

@@ -48,7 +48,7 @@ export default function CreateIdentityPage() {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
-  const gates = useDwnEndpointGates(dwnEndpoints, { enabled: dwnEndpoints.length > 0 });
+  const gates = useDwnEndpointGates(dwnEndpoints);
   useEffect(() => {
     if (!agent || gates.creditEndpoints.length === 0) return;
     let cancelled = false;

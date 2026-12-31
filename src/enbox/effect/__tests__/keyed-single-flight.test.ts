@@ -64,7 +64,7 @@ describe('KeyedSingleFlight', () => {
     const opA = vi.fn(async () => { order.push('A-start'); await gate; order.push('A-fail'); throw new Error('A failed'); });
     const opB = vi.fn(async () => { order.push('B-start'); return 'B-ok'; });
 
-    const p1 = runRegistrationSingleFlight(agent, 'did:dht:alice', 'https://dwn.example/', opA, 'pow:hashA');
+    const p1 = runRegistrationSingleFlight(agent, 'did:dht:alice', 'https://DWN.EXAMPLE:443/', opA, 'pow:hashA');
     const p2 = runRegistrationSingleFlight(agent, 'did:dht:alice', 'https://dwn.example', opA, 'pow:hashA');
     const p3 = runRegistrationSingleFlight(agent, 'did:dht:alice', 'https://dwn.example', opB, 'pow:hashB');
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ServerInfo } from '@enbox/dwn-clients';
 import type { ServerBlindTokenDescriptor } from '@/lib/blind-tokens';
 import { getDwnEndpointValidationError, normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
@@ -62,12 +62,29 @@ export function useDwnEndpointGates(endpoints: readonly string[], options?: { en
   const [cache, setCache] = useState<Record<string, EndpointProbeResult>>({});
   const [acceptedTerms, setAcceptedTerms] = useState<Record<string, string>>({});
   const [retryTick, setRetryTick] = useState(0);
-  const refs = useRef({ cache, acceptedTerms, endpointsKey, enabled, resolveAbort: null as AbortController | null });
-  Object.assign(refs.current, { cache, acceptedTerms, endpointsKey, enabled });
+  const refs = useRef({
+    cache, acceptedTerms, endpointsKey, enabled,
+    probeAbort: null as AbortController | null,
+    resolveAbort: null as AbortController | null,
+  });
+  useLayoutEffect(() => {
+    refs.current.cache = cache;
+    refs.current.acceptedTerms = acceptedTerms;
+    refs.current.endpointsKey = endpointsKey;
+    refs.current.enabled = enabled;
+  }, [cache, acceptedTerms, endpointsKey, enabled]);
 
   useEffect(() => {
-    refs.current.resolveAbort?.abort();
-    refs.current.resolveAbort = null;
+    const state = refs.current;
+    return () => { state.probeAbort?.abort(); state.resolveAbort?.abort(); };
+  }, []);
+
+  useEffect(() => {
+    const state = refs.current;
+    state.probeAbort?.abort();
+    state.probeAbort = null;
+    state.resolveAbort?.abort();
+    state.resolveAbort = null;
     const current = new Set(endpoints.map(tryNormalize).filter((u): u is string => Boolean(u)));
     setCache((prev) => {
       const next: Record<string, EndpointProbeResult> = {};
@@ -76,15 +93,16 @@ export function useDwnEndpointGates(endpoints: readonly string[], options?: { en
       return changed ? next : prev;
     });
     if (!enabled || current.size === 0) return;
-    const toProbe = [...current].filter((url) => !refs.current.cache[url]);
+    const toProbe = [...current].filter((url) => !state.cache[url]);
     if (toProbe.length === 0) return;
     const controller = new AbortController();
+    state.probeAbort = controller;
     for (const url of toProbe) {
       void probeDwnEndpoint(url, { signal: controller.signal }).then((res) => {
         if (!controller.signal.aborted) setCache((prev) => ({ ...prev, [url]: res }));
       });
     }
-    return () => { controller.abort(); refs.current.resolveAbort?.abort(); };
+    return () => { controller.abort(); if (state.probeAbort === controller) state.probeAbort = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, endpointsKey, retryTick]);
 
@@ -103,6 +121,8 @@ export function useDwnEndpointGates(endpoints: readonly string[], options?: { en
     const submittedKey = refs.current.endpointsKey;
     if (!refs.current.enabled) return summarizeGates(endpoints, {}, active, true);
     if (getDwnEndpointValidationError(endpoints)) return summarizeGates(endpoints, refs.current.cache, true, false);
+    refs.current.probeAbort?.abort();
+    refs.current.probeAbort = null;
     refs.current.resolveAbort?.abort();
     const controller = new AbortController();
     refs.current.resolveAbort = controller;

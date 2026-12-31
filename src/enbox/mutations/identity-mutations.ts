@@ -263,14 +263,21 @@ function preflightIdentityCreationGatesEffect(
       if (method === 'blind-token') {
         let rawBlind = caps.blindToken;
         if (rawBlind === undefined) {
-          const timeout = createTimeoutSignal(DEFAULT_GATE_TIMEOUT_MS);
-          try {
-            const direct = yield* Effect.tryPromise({
-              try: () => fetchEndpointBlindTokenInfo(ep, { forceRefresh: true, fetchFn: (i, init) => fetch(i, { ...init, signal: init?.signal ?? timeout.signal }) }),
-              catch: sdkError('identity.preflightBlindTokenInfo'),
-            });
-            rawBlind = direct.blindToken;
-          } finally { timeout.cleanup(); }
+          const direct = yield* Effect.tryPromise({
+            try: async () => {
+              const timeout = createTimeoutSignal(DEFAULT_GATE_TIMEOUT_MS);
+              try {
+                return await fetchEndpointBlindTokenInfo(ep, {
+                  forceRefresh: true,
+                  fetchFn: (i, init) => fetch(i, { ...init, signal: init?.signal ?? timeout.signal }),
+                });
+              } finally {
+                timeout.cleanup();
+              }
+            },
+            catch: sdkError('identity.preflightBlindTokenInfo'),
+          });
+          rawBlind = direct.blindToken;
         }
         const validated = validateBlindTokenDescriptor(rawBlind, ep);
         if (!validated.ok) return yield* Effect.fail(new Error(validated.reason));

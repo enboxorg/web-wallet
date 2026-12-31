@@ -80,7 +80,7 @@ function EditIdentityForm({ did }: { did: string }) {
   const dwnEndpoints = dwnEndpointsDraft ?? serverEndpoints;
   const endpointsChanged = JSON.stringify(dwnEndpoints) !== JSON.stringify(serverEndpoints);
 
-  const gates = useDwnEndpointGates(dwnEndpoints, { enabled: dwnEndpoints.length > 0, active: endpointsChanged });
+  const gates = useDwnEndpointGates(dwnEndpoints, { active: endpointsChanged });
   const creditEndpointsKey = gates.creditEndpoints.join('|');
 
   const checkQuotas = (eps: readonly string[], descriptors: typeof gates.blindDescriptors) =>
@@ -172,6 +172,7 @@ function EditIdentityForm({ did }: { did: string }) {
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (updateProfile.isPending || updateEndpoints.isPending || savingEndpoints) return;
 
     const trimmedPersona = persona.trim();
     if (serverPersona !== '' && trimmedPersona === '') {

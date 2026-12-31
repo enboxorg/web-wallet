@@ -93,7 +93,7 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
   const autoStartedRef = useRef(false);
 
   const seed = agent?.agentDid?.uri ?? 'default-seed';
-  const gates = useDwnEndpointGates(dwnEndpoints, { enabled: !autoMode && dwnEndpoints.length > 0 });
+  const gates = useDwnEndpointGates(dwnEndpoints, { enabled: !autoMode });
 
   useEffect(() => {
     if (autoMode || !agent || gates.creditEndpoints.length === 0) return;
@@ -258,7 +258,7 @@ function AuthGate() {
 
   const [showRestore, setShowRestore] = useState(false);
   const [forgotPin, setForgotPin] = useState(false);
-  const [applyingSetupInvite, setApplyingSetupInvite] = useState(false);
+  const [setupFinalizingMessage, setSetupFinalizingMessage] = useState<string | null>(null);
   // Allow user to skip identity creation and go straight to the app
   const [identitySkipped, setIdentitySkipped] = useState(false);
   const [authUiError, setAuthUiError] = useState<string | null>(null);
@@ -291,7 +291,7 @@ function AuthGate() {
   const handleSetup = useCallback(
     async (pin: string, dwnEndpoints: string[], inviteCode?: string, registrationContext?: WelcomeSetupRegistrationContext) => {
       setAuthUiError(null);
-      if (inviteCode) setApplyingSetupInvite(true);
+      setSetupFinalizingMessage(inviteCode ? 'Applying storage invite...' : 'Setting up your wallet...');
       try {
         const recoveryPhrase = await connect(pin, dwnEndpoints);
         const liveAgent = useAuthStore.getState().agent;
@@ -315,10 +315,12 @@ function AuthGate() {
         if (recoveryPhrase) setPhrase(recoveryPhrase);
         return recoveryPhrase;
       } catch (err) {
-        if (inviteCode) toast.error(err instanceof Error ? err.message : 'Failed to apply storage invite.');
+        if (inviteCode || useAuthStore.getState().agent !== null) {
+          toast.error(err instanceof Error ? err.message : (inviteCode ? 'Failed to apply storage invite.' : 'Failed to finish wallet setup.'));
+        }
         throw err;
       } finally {
-        if (inviteCode) setApplyingSetupInvite(false);
+        setSetupFinalizingMessage(null);
       }
     },
     [connect, setPhrase],
@@ -480,8 +482,8 @@ function AuthGate() {
     );
   }
 
-  if (applyingSetupInvite) {
-    return <Loader message="Applying storage invite..." fullScreen />;
+  if (setupFinalizingMessage) {
+    return <Loader message={setupFinalizingMessage} fullScreen />;
   }
 
   const mountBackgroundServices = location.pathname !== '/connect/app';

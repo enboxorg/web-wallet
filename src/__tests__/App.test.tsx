@@ -6,6 +6,8 @@ import { MemoryRouter } from 'react-router';
 
 import App from '../App';
 import type { WalletRestoreOptions } from '@/enbox/types';
+import { markJustOnboarded } from '@/lib/auto-identity';
+import { useAuthStore } from '@/stores/auth-store';
 
 const mocks = vi.hoisted(() => ({
   authState: {
@@ -23,6 +25,8 @@ const mocks = vi.hoisted(() => ({
   retryInitialization: vi.fn(),
   setPhrase: vi.fn(),
   createIdentity: vi.fn(),
+  autoCreateIdentity: vi.fn(),
+  applyOnboardingStorageFunding: vi.fn(),
   unlockWithStoredPasskey: vi.fn(),
   useSyncQueryInvalidation: vi.fn(),
   useIdentitySyncReconciliation: vi.fn(),
@@ -161,6 +165,36 @@ vi.mock('@/features/auth/RestoreWalletPage', () => ({
   ),
 }));
 
+vi.mock('@/lib/auto-identity', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/auto-identity')>(),
+  autoCreateIdentity: (...args: unknown[]) => mocks.autoCreateIdentity(...args),
+}));
+
+vi.mock('@/features/connect/starter-storage-handoff', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/features/connect/starter-storage-handoff')>(),
+  applyOnboardingStorageFunding: (...args: unknown[]) => mocks.applyOnboardingStorageFunding(...args),
+}));
+
+vi.mock('@/features/auth/WelcomeScreen', () => ({
+  WelcomeScreen: ({ onSetup }: { onSetup: (...args: unknown[]) => Promise<unknown> }) => (
+    <button
+      type="button"
+      onClick={() => {
+        markJustOnboarded();
+        void onSetup('1234', ['https://tos.example'], undefined, {
+          serverInfoByEndpoint: {
+            'https://tos.example': { registrationRequirements: ['proof-of-work-sha256-v0', 'terms-of-service'] },
+          },
+          acceptedTermsHashesByEndpoint: { 'https://tos.example': 'hash-tos-v1' },
+          blindEndpoints: [],
+        });
+      }}
+    >
+      Complete ToS setup
+    </button>
+  ),
+}));
+
 vi.mock('@/features/auth/SetupScreen', () => ({
   SetupScreen: ({ onSwitchToRestore }: { onSwitchToRestore: () => void }) => (
     <section>
@@ -199,6 +233,9 @@ describe('App auth restore flow', () => {
     mocks.unlock.mockResolvedValue(undefined);
     mocks.unlockWithStoredPasskey.mockResolvedValue('vault-password');
     mocks.createIdentity.mockResolvedValue({ did: { uri: 'did:dht:alice' } });
+    mocks.autoCreateIdentity.mockResolvedValue({ did: { uri: 'did:dht:auto' } });
+    mocks.applyOnboardingStorageFunding.mockResolvedValue(undefined);
+    useAuthStore.setState({ agent: null });
   });
 
   it('offers a retry when wallet initialization fails', async () => {
@@ -321,5 +358,42 @@ describe('App auth restore flow', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('holds finalizing loader during non-invite ToS setup so FirstIdentityGate receives accepted ToS hashes', async () => {
+    const user = userEvent.setup();
+    const mockAgent = { agentDid: { uri: 'did:dht:agent' } } as never;
+    let releaseFunding!: () => void;
+    mocks.authState.firstTime = true;
+    mocks.authState.dwnEndpoints = ['https://tos.example'];
+    mocks.connect.mockImplementation(async () => {
+      mocks.authState.unlocked = true;
+      mocks.authState.firstTime = false;
+      mocks.authState.agent = mockAgent;
+      useAuthStore.setState({ agent: mockAgent });
+      return 'seed phrase';
+    });
+    mocks.applyOnboardingStorageFunding.mockImplementation(
+      () => new Promise<undefined>((resolve) => { releaseFunding = () => resolve(undefined); }),
+    );
+
+    renderApp();
+    await user.click(screen.getByRole('button', { name: 'Complete ToS setup' }));
+
+    expect(await screen.findByText('Setting up your wallet...')).toBeInTheDocument();
+    expect(mocks.autoCreateIdentity).not.toHaveBeenCalled();
+    expect(mocks.useSyncQueryInvalidation).not.toHaveBeenCalled();
+
+    await act(async () => { releaseFunding(); });
+
+    await waitFor(() => {
+      expect(mocks.autoCreateIdentity).toHaveBeenCalledWith(
+        mockAgent,
+        ['https://tos.example'],
+        expect.objectContaining({
+          acceptedTermsHashesByEndpoint: { 'https://tos.example': 'hash-tos-v1' },
+        }),
+      );
+    });
   });
 });

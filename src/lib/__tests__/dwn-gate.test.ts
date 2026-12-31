@@ -43,6 +43,13 @@ describe('dwn-gate', () => {
     }));
     expect(selectPreferredRegistrationMethod(powDual)).toBe('proof-of-work');
 
+    const emptyRefresh = parseDwnRegistrationCapabilities(serverInfo({
+      registrationRequirements: ['provider-auth-v0'],
+      providerAuth: { authorizeUrl: 'https://dwn.example/auth', tokenUrl: 'https://dwn.example/token', refreshUrl: '' },
+    }));
+    expect(emptyRefresh.isSupported).toBe(true);
+    expect(emptyRefresh.providerAuth).toEqual({ authorizeUrl: 'https://dwn.example/auth', tokenUrl: 'https://dwn.example/token' });
+
     expect(parseDwnRegistrationCapabilities(serverInfo({ registrationRequirements: ['terms-of-service'] })).isSupported).toBe(false);
     expect(parseDwnRegistrationCapabilities(serverInfo({ registrationRequirements: ['unknown-v9'] })).isSupported).toBe(false);
     expect(() => parseDwnRegistrationCapabilities({})).toThrow(TypeError);

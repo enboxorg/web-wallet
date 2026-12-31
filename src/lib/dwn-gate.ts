@@ -102,8 +102,8 @@ export function parseDwnRegistrationCapabilities(info: unknown): DwnRegistration
     else if (req === 'blind-token-v1') addMethod('blind-token');
     else if (req === 'provider-auth-v0') {
       const raw = info.providerAuth;
-      if (isObj(raw) && isHttpUrl(raw.authorizeUrl) && isHttpUrl(raw.tokenUrl) && (raw.refreshUrl === undefined || isHttpUrl(raw.refreshUrl))) {
-        providerAuth = { authorizeUrl: raw.authorizeUrl, tokenUrl: raw.tokenUrl, ...(raw.refreshUrl ? { refreshUrl: raw.refreshUrl } : {}) };
+      if (isObj(raw) && isHttpUrl(raw.authorizeUrl) && isHttpUrl(raw.tokenUrl)) {
+        providerAuth = { authorizeUrl: raw.authorizeUrl, tokenUrl: raw.tokenUrl, ...(isHttpUrl(raw.refreshUrl) ? { refreshUrl: raw.refreshUrl } : {}) };
         addMethod('provider-auth');
       } else providerAuthReason = 'Server advertises provider-auth-v0 without valid providerAuth URLs.';
     } else if (!unknownRequirements.includes(req)) unknownRequirements.push(req);

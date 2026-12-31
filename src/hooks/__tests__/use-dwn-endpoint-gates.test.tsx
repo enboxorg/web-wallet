@@ -79,4 +79,37 @@ describe('useDwnEndpointGates', () => {
     expect((await p2).stale).toBe(true);
     resolveSlow?.(new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 }));
   });
+
+  it('aborts in-flight initial probes when resolveGates() starts and aborts resolveGates() on unmount', async () => {
+    const signals: AbortSignal[] = [];
+    let call = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
+      call += 1;
+      if (init?.signal) signals.push(init.signal);
+      if (call === 1) {
+        return new Promise<Response>((_res, rej) => {
+          init?.signal?.addEventListener('abort', () => rej(new Error('aborted')), { once: true });
+        });
+      }
+      if (call === 2) {
+        return Promise.resolve(new Response(JSON.stringify({ registrationRequirements: ['proof-of-work-sha256-v0'] }), { status: 200 }));
+      }
+      return new Promise<Response>((_res, rej) => {
+        init?.signal?.addEventListener('abort', () => rej(new Error('aborted')), { once: true });
+      });
+    });
+
+    const { result, unmount } = renderHook(() => useDwnEndpointGates(['https://a.example']));
+    await waitFor(() => expect(signals).toHaveLength(1));
+
+    const snap = await result.current.resolveGates();
+    expect(signals[0]?.aborted).toBe(true);
+    expect(snap.entries[0]?.kind).toBe('proof-of-work');
+
+    const inflight = result.current.resolveGates();
+    await waitFor(() => expect(signals).toHaveLength(3));
+    unmount();
+    expect(signals[2]?.aborted).toBe(true);
+    expect((await inflight).stale).toBe(true);
+  });
 });
