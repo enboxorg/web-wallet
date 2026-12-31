@@ -551,7 +551,10 @@ export async function finalizeBlindToken(
 
 function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
     signal.addEventListener('abort', onAbort, { once: true });

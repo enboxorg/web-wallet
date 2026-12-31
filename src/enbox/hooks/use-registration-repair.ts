@@ -20,7 +20,7 @@ export function useRegistrationRepair(): void {
       return;
     }
 
-    return agent.sync.on((event: SyncEvent): void => {
+    const unsubscribe = agent.sync.on((event: SyncEvent): void => {
       if (event.type !== 'repair:failed' || !isRepairableRegistrationFailure(event.error)) {
         return;
       }
@@ -31,5 +31,10 @@ export function useRegistrationRepair(): void {
         );
       });
     });
+
+    return () => {
+      unsubscribe();
+      useTermsRepairStore.getState().reset();
+    };
   }, [agent]);
 }

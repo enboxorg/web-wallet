@@ -262,17 +262,30 @@ describe('registration repair', () => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
 
-    // Paused banner allows reopening and accepting later.
+    // Paused banner allows reopening and accepting later — even if another DID races in while reopened, BOTH get repaired!
     fireEvent.click(await screen.findByRole('button', { name: /review terms/i }));
     expect(await screen.findByText(provTerms)).toBeInTheDocument();
+    const racingBob = repairRegistrationFromSyncEvent(
+      agent,
+      repairFailedEvent('MessagesSubscribe failed: 401 Agreed terms-of-service is outdated.', { remoteEndpoint: provEp, tenantDid: 'did:dht:bob' }),
+    );
+    await waitFor(() => {
+      expect(useTermsRepairStore.getState().activePrompt?.tenantDids).toContain('did:dht:bob');
+    });
     fireEvent.click(screen.getByRole('checkbox'));
     fireEvent.click(screen.getByRole('button', { name: /accept & resume sync/i }));
+    await expect(racingBob).resolves.toBe(true);
     await waitFor(() => {
-      expect(mocks.ensureRegistrationForDids).toHaveBeenCalledWith(
-        agent, [provEp], ['did:dht:alice'],
-        expect.objectContaining({ acceptedTermsHashesByEndpoint: { [provEp]: provHash } }),
-      );
       expect(agent.sync.refreshIdentityRouting).toHaveBeenCalledWith('did:dht:alice');
     });
+    expect(mocks.ensureRegistrationForDids).toHaveBeenCalledWith(
+      agent, [provEp], ['did:dht:alice'],
+      expect.objectContaining({ acceptedTermsHashesByEndpoint: { [provEp]: provHash } }),
+    );
+    expect(mocks.ensureRegistrationForDids).toHaveBeenCalledWith(
+      agent, [provEp], ['did:dht:bob'],
+      expect.objectContaining({ acceptedTermsHashesByEndpoint: { [provEp]: provHash } }),
+    );
+    expect(agent.sync.refreshIdentityRouting).toHaveBeenCalledWith('did:dht:bob');
   });
 });

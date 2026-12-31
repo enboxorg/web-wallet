@@ -768,6 +768,31 @@ export async function acquireServiceTokens(
   };
 }
 
+/** Return normalized endpoints with a persisted, unexpired pending registration attempt reusable by `did`. */
+export async function getReusablePendingRegistrationEndpoints(
+  agent: BlindTokenVaultAgent | null | undefined,
+  did: string,
+  nowMs: number = Date.now(),
+): Promise<Set<string>> {
+  const endpoints = new Set<string>();
+  if (!agent || !hasEncryptedSecrets(agent) || !did) return endpoints;
+  try {
+    const vault = await loadBlindTokenVault(agent);
+    for (const attempt of vault.pendingRegistrations ?? []) {
+      if (attempt.did !== did || attempt.tokenIds.length === 0) continue;
+      const validKeys = new Set(
+        (vault.serviceTokens[attempt.audience] ?? [])
+          .filter((t) => !isTokenExpired(t, nowMs))
+          .map(tokenIdentityKey),
+      );
+      if (attempt.tokenIds.every((id) => validKeys.has(id))) {
+        endpoints.add(normalizeDwnEndpoint(attempt.endpoint));
+      }
+    }
+  } catch { /* ignore */ }
+  return endpoints;
+}
+
 /** Resolve and clear a persisted initial-registration pending record (spent or released). */
 export async function finalizePendingRegistration(
   agent: BlindTokenVaultAgent,

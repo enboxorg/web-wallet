@@ -371,4 +371,76 @@ describe('EditIdentityPage', () => {
     expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /save changes/i })).toBeDisabled();
   });
+
+  it('reuses a persisted pending registration token on Edit retry without demanding a second invite, while other DIDs still see 0 credits', async () => {
+    vi.restoreAllMocks();
+    const { BLIND_TOKENS_SECRET_KEY } = await import('@/enbox/blind-token-vault');
+    const paidEp = 'https://cf-east.dwn.enbox.id';
+    const vaultBytes = new TextEncoder().encode(JSON.stringify({
+      version: 1,
+      mintUrl: 'https://mint.enbox.id',
+      mintCredits: [],
+      serviceTokens: {
+        'dwn-cf-east': [{
+          kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', msg: 'm-pending', sig: 's-pending',
+          credits: 1, addedAt: '2026-11-23T00:00:00.000Z',
+        }],
+      },
+      pendingRegistrations: [{
+        did: testDid,
+        endpoint: paidEp,
+        audience: 'dwn-cf-east',
+        tokenIds: ['dwn-cf-east:storage-50mb-1yr:2026-Q4:m-pending'],
+        createdAt: '2026-11-23T00:00:00.000Z',
+      }],
+    }));
+    const mockSigner = { algorithm: 'EdDSA', keyId: '#sig-0', sign: vi.fn(async () => new Uint8Array([1, 2, 3, 4])) };
+    const secrets = { get: vi.fn(async (k: string) => (k === BLIND_TOKENS_SECRET_KEY ? vaultBytes : undefined)), put: vi.fn(async () => {}) };
+    useAuthStore.setState({
+      agent: {
+        agentDid: { uri: 'did:dht:agent', getSigner: vi.fn(async () => mockSigner) },
+        identity: { get: vi.fn(async () => ({ did: { getSigner: vi.fn(async () => mockSigner) } })) },
+        secrets,
+      } as never,
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === `${paidEp}/info`) {
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
+            units: [{ unit: 'storage-50mb-1yr', bytes: 52_428_800, durationSeconds: 31_536_000 }],
+          },
+        }), { status: 200 });
+      }
+      if (url === `${paidEp}/registration/quota`) {
+        return new Response(JSON.stringify({ did: mocks.activeDid, registered: false, suspended: false }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 });
+    });
+
+    // 1. Same DID retrying the failed paid endpoint: NO invite box, save proceeds directly to updateEndpoints.
+    const { unmount } = renderWithProviders(<EditIdentityPage />, { initialRoute: `/identity/${encodeURIComponent(testDid)}/edit` });
+    fireEvent.click(screen.getByRole('button', { name: /add endpoint/i }));
+    fireEvent.change(screen.getByLabelText('DWN endpoint 2'), { target: { value: paidEp } });
+    expect(await screen.findByText('Invite / credits')).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
+    await waitFor(() => expect(mocks.updateEndpoints).toHaveBeenCalledWith(expect.objectContaining({
+      did: testDid, endpoints: ['https://dwn.example', paidEp],
+    })));
+    expect(mocks.claimAndStoreInvite).not.toHaveBeenCalled();
+    unmount();
+
+    // 2. Different DID cannot reuse testDid's pending token: still sees 0 credits and invite box is shown.
+    mocks.updateEndpoints.mockClear();
+    mocks.activeDid = 'did:dht:other-did';
+    mocks.identities = [createMockIdentity({ did: 'did:dht:other-did', name: 'Other' })];
+    mocks.profile = createMockProfile({ did: 'did:dht:other-did', displayName: 'Other User' });
+    renderWithProviders(<EditIdentityPage />, { initialRoute: `/identity/${encodeURIComponent('did:dht:other-did')}/edit` });
+    fireEvent.click(screen.getByRole('button', { name: /add endpoint/i }));
+    fireEvent.change(screen.getByLabelText('DWN endpoint 2'), { target: { value: paidEp } });
+    expect(await screen.findByPlaceholderText(/ENBOX-/i)).toBeInTheDocument();
+  });
 });

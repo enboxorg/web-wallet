@@ -273,8 +273,10 @@ export async function applyOnboardingStorageFunding(params: {
 
   if (funding.source === 'tokens') {
     onStatus?.('Adding storage credits...');
-    await importMintCredits(agent, { tokens: funding.claim.tokens, mintUrl: funding.claim.mintUrl || DEFAULT_MINT_URL });
-    totalBlocksPerEndpoint = funding.claim.blocksPerEndpoint;
+    const imported = await importMintCredits(agent, { tokens: funding.claim.tokens, mintUrl: funding.claim.mintUrl || DEFAULT_MINT_URL });
+    totalBlocksPerEndpoint = (imported?.addedCredits ?? 0) > 0 && blindEndpointsCount > 0
+      ? Math.min(funding.claim.blocksPerEndpoint, computeInitialStorageBlocks(imported.addedCredits, creditsPerRound))
+      : funding.claim.blocksPerEndpoint;
   } else if (funding.source === 'invite' && blindEndpointsCount > 0) {
     onStatus?.('Redeeming storage invite...');
     const redeemed = await claimAndStoreInvite(agent, { mintUrl: DEFAULT_MINT_URL, inviteCode: funding.inviteCode });

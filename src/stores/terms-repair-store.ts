@@ -9,17 +9,21 @@ export interface TermsRepairEntry {
   readonly tenantDids: readonly string[];
 }
 
-type Waiter = (acceptedHash: string | null) => void;
+type Waiter = { tenantDid: string; resolve: (acceptedHash: string | null) => void };
 const waitersByKey = new Map<string, Waiter[]>();
 const keyFor = (endpoint: string, hash: string) => `${endpoint}\0${hash}`;
 
-function resolveWaiters(endpoint: string, hash: string, value: string | null): boolean {
+function resolveWaiters(endpoint: string, hash: string, value: string | null): Set<string> {
   const key = keyFor(endpoint, hash);
   const waiters = waitersByKey.get(key);
-  if (!waiters || waiters.length === 0) return false;
+  const waitedDids = new Set<string>();
+  if (!waiters || waiters.length === 0) return waitedDids;
   waitersByKey.delete(key);
-  for (const resolve of waiters) resolve(value);
-  return true;
+  for (const waiter of waiters) {
+    waitedDids.add(waiter.tenantDid);
+    waiter.resolve(value);
+  }
+  return waitedDids;
 }
 
 interface TermsRepairState {
@@ -27,7 +31,7 @@ interface TermsRepairState {
   queue: TermsRepairEntry[];
   declinedByEndpoint: Record<string, TermsRepairEntry>;
   requestAcceptance: (params: Omit<TermsRepairEntry, 'tenantDids'> & { tenantDid: string }) => Promise<string | null>;
-  acceptActive: () => boolean;
+  acceptActive: () => string[];
   declineActive: () => void;
   reopenDeclined: (endpoint: string) => TermsRepairEntry | null;
   clearDeclined: (endpoint: string) => void;
@@ -57,8 +61,8 @@ export const useTermsRepairStore = create<TermsRepairState>((set, get) => ({
     const key = keyFor(endpoint, termsHash);
     const promise = new Promise<string | null>((resolve) => {
       const existing = waitersByKey.get(key);
-      if (existing) existing.push(resolve);
-      else waitersByKey.set(key, [resolve]);
+      if (existing) existing.push({ tenantDid, resolve });
+      else waitersByKey.set(key, [{ tenantDid, resolve }]);
     });
 
     if (state.activePrompt?.endpoint === endpoint && state.activePrompt.termsHash === termsHash) {
@@ -86,10 +90,11 @@ export const useTermsRepairStore = create<TermsRepairState>((set, get) => ({
 
   acceptActive() {
     const { activePrompt, queue } = get();
-    if (!activePrompt) return false;
+    if (!activePrompt) return [];
     const [next, ...rest] = queue;
     set({ activePrompt: next ?? null, queue: rest });
-    return resolveWaiters(activePrompt.endpoint, activePrompt.termsHash, activePrompt.termsHash);
+    const waitedDids = resolveWaiters(activePrompt.endpoint, activePrompt.termsHash, activePrompt.termsHash);
+    return activePrompt.tenantDids.filter((did) => !waitedDids.has(did));
   },
 
   declineActive() {
@@ -125,7 +130,7 @@ export const useTermsRepairStore = create<TermsRepairState>((set, get) => ({
 
   reset() {
     for (const waiters of waitersByKey.values()) {
-      for (const resolve of waiters) resolve(null);
+      for (const waiter of waiters) waiter.resolve(null);
     }
     waitersByKey.clear();
     set({ activePrompt: null, queue: [], declinedByEndpoint: {} });

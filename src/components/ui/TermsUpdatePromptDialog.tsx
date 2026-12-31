@@ -28,9 +28,9 @@ export function TermsUpdatePromptDialog() {
     const current = activePrompt;
     setSubmitting(true);
     try {
-      const hadWaiters = acceptActive();
-      if (!hadWaiters && agent && current.tenantDids.length > 0) {
-        await repairAcceptedTermsForEndpoint(agent, current);
+      const unwaitedDids = acceptActive();
+      if (agent && unwaitedDids.length > 0) {
+        await repairAcceptedTermsForEndpoint(agent, { ...current, tenantDids: unwaitedDids });
       }
     } catch (err) {
       useTermsRepairStore.setState((s) => ({ declinedByEndpoint: { ...s.declinedByEndpoint, [current.endpoint]: current } }));

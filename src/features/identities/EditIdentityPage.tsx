@@ -9,8 +9,16 @@ import { useDwnEndpoints } from '@/enbox/hooks/use-dwn-endpoints';
 import { useBlobUrl } from '@/enbox/hooks/use-blob-url';
 import { useUpdateIdentityProfile, useUpdateDwnEndpoints } from '@/enbox/hooks/use-identity-mutations';
 import { useAuthStore } from '@/stores/auth-store';
-import { getVaultSummary, type BlindTokenVaultSummary } from '@/enbox/blind-token-vault';
-import { checkBlindTokenTenantStatus, type BlindTokenTenantQuotaStatus } from '@/enbox/registration';
+import {
+  getReusablePendingRegistrationEndpoints,
+  getVaultSummary,
+  type BlindTokenVaultSummary,
+} from '@/enbox/blind-token-vault';
+import {
+  checkBlindTokenTenantStatus,
+  formatUnknownQuotaError,
+  type BlindTokenTenantQuotaStatus,
+} from '@/enbox/registration';
 import type { InvitePreview } from '@/lib/blind-tokens';
 import { evaluateCreditNeeds, formatEndpointHost } from '@/lib/dwn-gate';
 import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
@@ -61,6 +69,7 @@ function EditIdentityForm({ did }: { did: string }) {
   const [bioDraft, setBioDraft] = useState<string | null>(null);
   const [dwnEndpointsDraft, setDwnEndpointsDraft] = useState<string[] | null>(null);
   const [vaultSummary, setVaultSummary] = useState<BlindTokenVaultSummary | null>(null);
+  const [reusablePendingEndpoints, setReusablePendingEndpoints] = useState<Set<string>>(() => new Set());
   const [quotaByEndpoint, setQuotaByEndpoint] = useState<Record<string, BlindTokenTenantQuotaStatus>>({});
   const [inviteCode, setInviteCode] = useState('');
   const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
@@ -92,15 +101,27 @@ function EditIdentityForm({ did }: { did: string }) {
     ] as const));
 
   useEffect(() => {
-    if (!agent || gates.creditEndpoints.length === 0) { setQuotaByEndpoint({}); return; }
+    if (!agent || gates.creditEndpoints.length === 0) { setQuotaByEndpoint({}); setReusablePendingEndpoints(new Set()); return; }
     let cancelled = false;
-    void Promise.all([getVaultSummary(agent).catch(() => null), checkQuotas(gates.creditEndpoints, gates.blindDescriptors)])
-      .then(([summary, statuses]) => { if (!cancelled) { setVaultSummary(summary); setQuotaByEndpoint(Object.fromEntries(statuses)); } });
+    void Promise.all([
+      getVaultSummary(agent).catch(() => null),
+      getReusablePendingRegistrationEndpoints(agent, did),
+      checkQuotas(gates.creditEndpoints, gates.blindDescriptors),
+    ]).then(([summary, reusable, statuses]) => {
+      if (!cancelled) {
+        setVaultSummary(summary);
+        setReusablePendingEndpoints(reusable);
+        setQuotaByEndpoint(Object.fromEntries(statuses));
+      }
+    });
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agent, did, creditEndpointsKey]);
 
-  const unregisteredCreditEndpoints = useMemo(() => gates.creditEndpoints.filter((ep) => quotaByEndpoint[ep]?.state === 'unregistered'), [gates.creditEndpoints, quotaByEndpoint]);
+  const unregisteredCreditEndpoints = useMemo(
+    () => gates.creditEndpoints.filter((ep) => quotaByEndpoint[ep]?.state === 'unregistered' && !reusablePendingEndpoints.has(ep)),
+    [gates.creditEndpoints, quotaByEndpoint, reusablePendingEndpoints],
+  );
   const lowStorageEndpoints = useMemo(() => gates.creditEndpoints.filter((ep) => { const s = quotaByEndpoint[ep]; return s?.state === 'registered' && s.lowStorage; }), [gates.creditEndpoints, quotaByEndpoint]);
   const creditNeeds = useMemo(
     () => evaluateCreditNeeds(unregisteredCreditEndpoints, gates.blindDescriptors, vaultSummary, { tariffs: gates.blindTariffs }),
@@ -229,16 +250,22 @@ function EditIdentityForm({ did }: { did: string }) {
           if (!verified.ok) { setEndpointError(verified.message); toast.error(verified.message); return; }
           const { snapshot } = verified;
           if (snapshot.creditEndpoints.length > 0 && agent) {
-            const statuses = await checkQuotas(snapshot.creditEndpoints, snapshot.blindDescriptors);
+            const [reusable, statuses] = await Promise.all([
+              getReusablePendingRegistrationEndpoints(agent, did),
+              checkQuotas(snapshot.creditEndpoints, snapshot.blindDescriptors),
+            ]);
+            setReusablePendingEndpoints(reusable);
             setQuotaByEndpoint(Object.fromEntries(statuses));
             const blocked = statuses.find(([, s]) => s.state === 'suspended' || s.state === 'unknown');
             if (blocked) {
               const msg = blocked[1].state === 'suspended'
                 ? `Account is suspended on ${blocked[0]}. No storage credit or invite was spent.`
-                : `Could not verify existing registration status on ${blocked[0]}. No invite was claimed and no credit was spent.`;
+                : formatUnknownQuotaError(blocked[0], blocked[1].state === 'unknown' ? blocked[1].error : undefined);
               setEndpointError(msg); toast.error(msg); return;
             }
-            const unregistered = statuses.filter(([, s]) => s.state === 'unregistered').map(([ep]) => ep);
+            const unregistered = statuses
+              .filter(([ep, s]) => s.state === 'unregistered' && !reusable.has(ep))
+              .map(([ep]) => ep);
             if (unregistered.length > 0) {
               const funded = await claimInviteForShortfall({ agent, creditEndpoints: unregistered, blindDescriptors: snapshot.blindDescriptors, blindTariffs: snapshot.blindTariffs, inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary });
               setVaultSummary(funded.summary);
@@ -246,7 +273,18 @@ function EditIdentityForm({ did }: { did: string }) {
             }
           }
           await updateEndpoints.mutateAsync({ did, endpoints: snapshot.confirmedEndpoints, ...verified.registrationOptions });
-        } finally { setSavingEndpoints(false); }
+        } finally {
+          if (agent) {
+            void Promise.all([
+              getVaultSummary(agent).catch(() => null),
+              getReusablePendingRegistrationEndpoints(agent, did),
+            ]).then(([summary, reusable]) => {
+              setVaultSummary(summary);
+              setReusablePendingEndpoints(reusable);
+            });
+          }
+          setSavingEndpoints(false);
+        }
       }
 
       toast.success('Profile updated');
