@@ -10,16 +10,15 @@
 
 <p align="center">
   <a href="https://github.com/enboxorg/web-wallet/actions/workflows/ci.yml"><img src="https://github.com/enboxorg/web-wallet/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="https://enbox-wallet.pages.dev"><img src="https://img.shields.io/badge/demo-live-brightgreen" alt="Live Demo"></a>
+  <a href="https://wallet.enbox.id"><img src="https://img.shields.io/badge/wallet-live-brightgreen" alt="Live Wallet"></a>
   <a href="https://github.com/enboxorg/web-wallet/blob/main/LICENSE"><img src="https://img.shields.io/github/license/enboxorg/web-wallet" alt="License"></a>
   <img src="https://img.shields.io/badge/tests-509-blue" alt="Tests">
   <img src="https://img.shields.io/badge/coverage-26%25-yellow" alt="Coverage">
 </p>
 
 <p align="center">
-  <a href="https://enbox-wallet.pages.dev">Live Demo</a> &bull;
-  <a href="https://blue-enbox-wallet.pages.dev">Blue Variant</a> &bull;
-  <a href="https://wallet.enbox.id">Orange (Cloudflare) Variant</a> &bull;
+  <a href="https://wallet.enbox.id">Production Wallet</a> &bull;
+  <a href="https://dev-wallet.enbox.id">Dev Wallet</a> &bull;
   <a href="#getting-started">Getting Started</a> &bull;
   <a href="#testing">Testing</a> &bull;
   <a href="#architecture">Architecture</a>
@@ -262,15 +261,14 @@ App.tsx
 
 The wallet configures the SDK's live WebSocket sync and otherwise leaves sync lifecycle management to `AuthManager`. It does not set a custom interval: Enbox's default five-minute durable-feed settle check is a degraded-network safety net, not a polling loop. Identity registration hot-adds live subscriptions, `delivery:applied` events route remote changes into the affected query caches, and `getReplicationLinks()` drives the caught-up/repair state shown per remote. Status refreshes are event-driven with an infrequent safety refresh; the wallet does not run its own one-shot sync passes.
 
-## Theme Variants
+## Environments & Theme Variants
 
-Build-time product themes via `VITE_PRODUCT_THEME`:
+Hosted deployments use `VITE_WALLET_ENV` and `VITE_PRODUCT_THEME`:
 
-| Variant | Accent | Default DWNs | Demo |
-|---------|--------|--------------|------|
-| Default | Rose / Pink | Cloudflare East + West (`cf-east.dwn.enbox.id`, `cf-west.dwn.enbox.id`) | [enbox-wallet.pages.dev](https://enbox-wallet.pages.dev) |
-| Blue | Blue | Cloudflare East + West (`cf-east.dwn.enbox.id`, `cf-west.dwn.enbox.id`) | [blue-enbox-wallet.pages.dev](https://blue-enbox-wallet.pages.dev) |
-| Orange | Cloudflare Orange | Cloudflare East + West (`cf-east.dwn.enbox.id`, `cf-west.dwn.enbox.id`) | [wallet.enbox.id](https://wallet.enbox.id) |
+| Environment | Theme / Accent | Default DWNs | URL |
+|-------------|----------------|--------------|-----|
+| Production (`prod`) | Orange (`orange`) | Cloudflare East + West (`cf-east.dwn.enbox.id`, `cf-west.dwn.enbox.id`) | [wallet.enbox.id](https://wallet.enbox.id) |
+| Development (`dev`) | Default Rose / Pink (`""`) | Free dev DWN (`dev.dwn.enbox.id`, ephemeral) | [dev-wallet.enbox.id](https://dev-wallet.enbox.id) |
 
 ```bash
 VITE_PRODUCT_THEME=blue bun run build
