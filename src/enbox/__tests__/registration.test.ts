@@ -1143,5 +1143,45 @@ describe('ensureRegistrationEffect', () => {
         expect(await countAvailableCreditsForEndpoint(agent, descriptor)).toBe(1);
       } finally { vi.unstubAllGlobals(); }
     }
+
+    // 5. Held matching service token succeeds during a mint 503 outage without requiring mint exchange.
+    {
+      const map = new Map<string, Uint8Array>();
+      map.set(BLIND_TOKENS_SECRET_KEY, new TextEncoder().encode(JSON.stringify({
+        version: 1,
+        mintUrl: 'https://mint.enbox.id',
+        mintCredits: [],
+        serviceTokens: {
+          'dwn-cf-east': [{
+            kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', msg: 'held-msg', sig: 'held-sig',
+            credits: 1, addedAt: '2026-11-23T00:00:00.000Z',
+          }],
+        },
+      })));
+      const agent = attachSecrets(map);
+      let postCount = 0;
+      let exchangeCalls = 0;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/mint-config.json')) return new Response('mint down', { status: 503 });
+        if (url.endsWith('/v1/exchange')) { exchangeCalls += 1; return new Response('mint down', { status: 503 }); }
+        if (url === `${endpoint}/registration/quota`) {
+          return new Response(JSON.stringify({ did: 'did:dht:agent', registered: false, suspended: false }), { status: 200 });
+        }
+        if (url === `${endpoint}/registration`) {
+          postCount += 1;
+          return new Response(JSON.stringify({ success: true, grantedBytes: 52_428_800 }), { status: 200 });
+        }
+        return new Response('missing', { status: 404 });
+      }));
+      try {
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent'], {
+          quotaRetryDelaysMs: [], registrationRetryDelaysMs: [],
+        })).resolves.toEqual({ failed: 0, succeeded: 1 });
+        expect(postCount).toBe(1);
+        expect(exchangeCalls).toBe(0);
+        expect(await countAvailableCreditsForEndpoint(agent, descriptor)).toBe(0);
+      } finally { vi.unstubAllGlobals(); }
+    }
   }, 30_000);
 });

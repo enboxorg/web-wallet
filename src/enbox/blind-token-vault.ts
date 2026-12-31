@@ -892,16 +892,21 @@ export async function prepareRegistrationAttemptTokens(
   const vault = await loadBlindTokenVault(agent);
   const pendingIds = getPendingTokenIds(vault);
   const supportedUnits = new Set(params.descriptor.units.map((u) => u.unit));
-  const anyMatchingHeld = (vault.serviceTokens[params.descriptor.audience] ?? []).some((t) => {
+  const heldByUnit = new Map<string, number>();
+  for (const t of vault.serviceTokens[params.descriptor.audience] ?? []) {
     const key = tokenIdentityKey(t);
     const parsed = parseKeyId(t.kid);
-    return !isTokenExpired(t, nowMs) && !inFlight.has(key) && !pendingIds.has(key)
-      && parsed !== null && (supportedUnits.size === 0 || supportedUnits.has(parsed.unit));
-  });
+    if (
+      !isTokenExpired(t, nowMs) && !inFlight.has(key) && !pendingIds.has(key)
+      && parsed !== null && (supportedUnits.size === 0 || supportedUnits.has(parsed.unit))
+    ) {
+      heldByUnit.set(parsed.unit, (heldByUnit.get(parsed.unit) ?? 0) + 1);
+    }
+  }
   const availableMintCredits = isMintAcceptedByDescriptor(vault.mintUrl, params.descriptor)
     ? vault.mintCredits.filter((t) => !isTokenExpired(t, nowMs)).reduce((sum, t) => sum + t.credits, 0)
     : 0;
-  if (!anyMatchingHeld && availableMintCredits <= 0) {
+  if (heldByUnit.size === 0 && availableMintCredits <= 0) {
     throw new InsufficientCreditsError(
       1,
       0,
@@ -909,26 +914,36 @@ export async function prepareRegistrationAttemptTokens(
     );
   }
 
-  const mintUrl = resolveMintUrl(params.descriptor.issuerUrls, vault.mintUrl);
-  const config = await fetchMintConfig(mintUrl, fetchFn, params.signal);
-  const { tariff } = chooseStorageUnit(config, params.descriptor);
-  const matchingHeldBlocks = (vault.serviceTokens[params.descriptor.audience] ?? []).filter((t) => {
-    const key = tokenIdentityKey(t);
-    return !isTokenExpired(t, nowMs) && !inFlight.has(key) && !pendingIds.has(key) && parseKeyId(t.kid)?.unit === tariff.unit;
-  }).length;
-  const affordableBlocks = matchingHeldBlocks + Math.floor(availableMintCredits / tariff.credits);
-  if (affordableBlocks <= 0) {
-    throw new InsufficientCreditsError(
-      tariff.credits,
-      availableMintCredits,
-      `Storage credits are required to register with ${normalized}. Open Settings -> Credits & Storage to claim an invite code.`,
-    );
+  let mintUrl: string | undefined;
+  let config: MintConfigDocument | undefined;
+  let selectedUnit: string;
+  let count: number;
+  try {
+    mintUrl = resolveMintUrl(params.descriptor.issuerUrls, vault.mintUrl);
+    config = await fetchMintConfig(mintUrl, fetchFn, params.signal);
+    const { tariff } = chooseStorageUnit(config, params.descriptor);
+    const matchingHeldBlocks = heldByUnit.get(tariff.unit) ?? 0;
+    const affordableBlocks = matchingHeldBlocks + Math.floor(availableMintCredits / tariff.credits);
+    if (affordableBlocks <= 0) {
+      throw new InsufficientCreditsError(
+        tariff.credits,
+        availableMintCredits,
+        `Storage credits are required to register with ${normalized}. Open Settings -> Credits & Storage to claim an invite code.`,
+      );
+    }
+    selectedUnit = tariff.unit;
+    count = Math.max(1, Math.min(params.requestedBlocks, affordableBlocks));
+  } catch (err) {
+    if (config !== undefined || params.signal?.aborted) throw err;
+    const fallbackUnit = params.descriptor.units.map((u) => u.unit).find((u) => (heldByUnit.get(u) ?? 0) > 0);
+    if (!fallbackUnit) throw err;
+    selectedUnit = fallbackUnit;
+    count = Math.max(1, Math.min(params.requestedBlocks, heldByUnit.get(fallbackUnit)!));
   }
 
-  const count = Math.max(1, Math.min(params.requestedBlocks, affordableBlocks));
   const acquired = await acquireServiceTokens(agent, {
     audience: params.descriptor.audience,
-    unit: tariff.unit,
+    unit: selectedUnit,
     count,
     mintUrl,
     config,

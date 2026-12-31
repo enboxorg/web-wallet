@@ -14,7 +14,7 @@ import { Loader } from '@/components/ui/Loader';
 import { useAgent } from '@/enbox/hooks/use-agent';
 import { useIdentities } from '@/enbox/hooks/use-identities';
 import { useDwnEndpoints } from '@/enbox/hooks/use-dwn-endpoints';
-import { DEFAULT_DWN_ENDPOINTS } from '@/lib/dwn-endpoints';
+import { DEFAULT_DWN_ENDPOINTS, normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
 import {
   chooseStorageUnit,
   clearEndpointBlindTokenCache,
@@ -266,6 +266,7 @@ export default function CreditsPage() {
     prevDidRef.current = selectedDid;
     if (didChanged) {
       setEndpointStates({});
+      setPendingRegEndpoints(new Set());
     }
 
     const endpoints = activeEndpointsKey.split('|').filter(Boolean);
@@ -355,26 +356,27 @@ export default function CreditsPage() {
   }
 
   async function handleResumeRegistration(endpoint: string, descriptor: ServerBlindTokenDescriptor) {
-    if (!selectedDid) return;
+    const did = selectedDid;
+    if (!did) return;
     setResumingEndpoint(endpoint);
     try {
-      await ensureRegistrationForDids(agent, [endpoint], [selectedDid], {
+      await ensureRegistrationForDids(agent, [endpoint], [did], {
         serverInfoByEndpoint: {
           [endpoint]: { registrationRequirements: ['blind-token-v1'], blindToken: descriptor } as never,
         },
       });
       toast.success(`Resumed registration on ${formatEndpointLabel(endpoint)}`);
-      await agent.sync?.refreshIdentityRouting?.(selectedDid).catch(() => undefined);
+      await agent.sync?.refreshIdentityRouting?.(did).catch(() => undefined);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to resume registration';
       toast.error(msg);
     } finally {
       await Promise.all([
         loadVaultAndMint(),
-        getReusablePendingRegistrationEndpoints(agent, selectedDid).then((pending) => {
-          if (mountedRef.current) setPendingRegEndpoints(pending);
+        getReusablePendingRegistrationEndpoints(agent, did).then((pending) => {
+          if (mountedRef.current && prevDidRef.current === did) setPendingRegEndpoints(pending);
         }),
-        refreshEndpointStatus(endpoint, selectedDid, false, endpointGenRef.current),
+        refreshEndpointStatus(endpoint, did, false, endpointGenRef.current),
       ]);
       setResumingEndpoint(null);
     }
@@ -646,7 +648,7 @@ export default function CreditsPage() {
               const heldForAudience = descriptor
                 ? (vaultSummary?.serviceTokenCounts[descriptor.audience]?.count ?? 0)
                 : 0;
-              const hasPendingRegistration = pendingRegEndpoints.has(endpoint);
+              const hasPendingRegistration = pendingRegEndpoints.has(normalizeDwnEndpoint(endpoint));
               const canTopUp =
                 Boolean(descriptor) &&
                 !hasPendingRegistration &&
