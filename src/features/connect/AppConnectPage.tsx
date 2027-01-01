@@ -1635,9 +1635,13 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                     disabled={expectedAuthenticationDid !== undefined}
                     onChange={setSelectedDid}
                   />
+                ) : !needsOnboarding && (identities?.length ?? 0) === 0 ? (
+                  <ConsentNotice tone="warning">
+                    No profiles here yet. Create a profile first, then try again.
+                  </ConsentNotice>
                 ) : (
                   <ConsentNotice tone="warning">
-                    None of your profiles are supported by this app's request.
+                    None of your profiles are supported by this app&apos;s request.
                   </ConsentNotice>
                 )}
 

@@ -2466,6 +2466,8 @@ describe('AppConnectPage', () => {
 
         expect(observedSignal?.aborted).toBe(true);
         expect(screen.getByText('Server verification cancelled.')).toBeInTheDocument();
+        expect(screen.getByText(/No profiles here yet/i)).toBeInTheDocument();
+        expect(screen.queryByText(/None of your profiles are supported/i)).not.toBeInTheDocument();
         expect(mocks.autoCreateIdentity).not.toHaveBeenCalled();
         expect(mocks.approveConnectRequest).not.toHaveBeenCalled();
       } finally {

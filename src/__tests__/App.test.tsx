@@ -493,4 +493,22 @@ describe('App auth restore flow', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('aborts in-flight auto-profile setup when FirstIdentityGate unmounts', async () => {
+    let observedSignal: AbortSignal | undefined;
+    mocks.authState.unlocked = true;
+    mocks.authState.agent = { agentDid: { uri: 'did:dht:agent' } } as never;
+    mocks.autoCreateIdentity.mockImplementation((_agent, _eps, opts?: { signal?: AbortSignal }) => {
+      observedSignal = opts?.signal;
+      return new Promise(() => {});
+    });
+    markJustOnboarded();
+
+    const view = renderApp();
+    await waitFor(() => expect(mocks.autoCreateIdentity).toHaveBeenCalledOnce());
+    expect(observedSignal?.aborted).toBe(false);
+
+    view.unmount();
+    expect(observedSignal?.aborted).toBe(true);
+  });
 });

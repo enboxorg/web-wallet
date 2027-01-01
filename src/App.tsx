@@ -99,6 +99,10 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
   const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
   const autoStartedRef = useRef(false);
   const autoAbortRef = useRef<AbortController | null>(null);
+  const pendingAutoInitRef = useRef<{
+    storageBlocksPerEndpoint: number | undefined;
+    pendingCtx: ReturnType<typeof consumePendingRegistrationContext>;
+  } | null>(null);
 
   const seed = agent?.agentDid?.uri ?? 'default-seed';
   const gates = useDwnEndpointGates(dwnEndpoints, { enabled: !autoMode });
@@ -122,10 +126,16 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
   useEffect(() => {
     if (!autoMode || !agent || autoStartedRef.current) return;
     autoStartedRef.current = true;
+    let active = true;
     const abortController = new AbortController();
     autoAbortRef.current = abortController;
-    const storageBlocksPerEndpoint = consumePendingInitialStorageBlocks();
-    const pendingCtx = consumePendingRegistrationContext();
+    // Cache consumed pending onboarding state across React StrictMode
+    // mount-unmount-remount cycles so the remount retains the verified context.
+    pendingAutoInitRef.current ??= {
+      storageBlocksPerEndpoint: consumePendingInitialStorageBlocks(),
+      pendingCtx: consumePendingRegistrationContext(),
+    };
+    const { storageBlocksPerEndpoint, pendingCtx } = pendingAutoInitRef.current;
     const opts = {
       ...(storageBlocksPerEndpoint ? { storageBlocksPerEndpoint } : {}),
       ...(pendingCtx?.serverInfoByEndpoint ? { serverInfoByEndpoint: pendingCtx.serverInfoByEndpoint } : {}),
@@ -134,8 +144,13 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
       onStatus: setAutoStatusMessage,
     };
     autoCreateIdentity(agent, dwnEndpoints, opts)
-      .then(() => { queryClient.invalidateQueries({ queryKey: queryKeys.identities.all }); onDone(); })
+      .then(() => {
+        if (!active) return;
+        queryClient.invalidateQueries({ queryKey: queryKeys.identities.all });
+        onDone();
+      })
       .catch((err) => {
+        if (!active) return;
         if (isRegistrationCancelledError(err)) {
           toast.info('Profile setup cancelled — you can create your profile below.');
         } else {
@@ -146,8 +161,16 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
       })
       .finally(() => {
         if (autoAbortRef.current === abortController) autoAbortRef.current = null;
+        if (!active) return;
+        pendingAutoInitRef.current = null;
         clearJustOnboarded();
       });
+    return () => {
+      active = false;
+      autoStartedRef.current = false;
+      abortController.abort(new DOMException('Registration cancelled.', 'AbortError'));
+      if (autoAbortRef.current === abortController) autoAbortRef.current = null;
+    };
   }, [autoMode, agent, dwnEndpoints, onDone]);
 
   const handleCreate = useCallback(

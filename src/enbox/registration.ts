@@ -94,11 +94,21 @@ function createRegistrationCancelledError(
   });
 }
 
+function isExplicitRegistrationCancelledError(error: unknown): boolean {
+  if (error instanceof DwnRegistrationError && error.message === 'Registration cancelled.') return true;
+  if (error instanceof Error) {
+    const cause = (error as { cause?: unknown }).cause;
+    if (cause !== undefined && cause !== error && isExplicitRegistrationCancelledError(cause)) return true;
+  }
+  return false;
+}
+
 export function isRegistrationCancelledError(error: unknown): boolean {
+  if (error instanceof DwnRegistrationError) return error.message === 'Registration cancelled.';
+  if (error instanceof Error && /timed out/i.test(error.message)) return false;
   if (error instanceof DOMException && error.name === 'AbortError') return true;
   if (error instanceof Error) {
     if (error.name === 'AbortError') return true;
-    if (error instanceof DwnRegistrationError && error.message === 'Registration cancelled.') return true;
     const cause = (error as { cause?: unknown }).cause;
     if (cause !== undefined && cause !== error && isRegistrationCancelledError(cause)) return true;
   }
@@ -110,19 +120,21 @@ function createLinkedTimeoutSignal(
   signals: readonly (AbortSignal | undefined)[],
 ) {
   const controller = new AbortController();
+  const alreadyAborted = signals.find((signal) => signal?.aborted);
+  if (alreadyAborted) {
+    controller.abort(alreadyAborted.reason ?? createAbortError());
+    return {
+      signal: controller.signal,
+      didTimeout: () => false,
+      cleanup: () => {},
+    };
+  }
+
   let timedOut = false;
   const listeners: Array<{ signal: AbortSignal; handler: () => void }> = [];
 
   for (const signal of signals) {
     if (!signal) continue;
-    if (signal.aborted) {
-      controller.abort(signal.reason ?? createAbortError());
-      return {
-        signal: controller.signal,
-        didTimeout: () => false,
-        cleanup: () => {},
-      };
-    }
     const handler = (): void => {
       controller.abort(signal.reason ?? createAbortError());
     };
@@ -564,7 +576,7 @@ function registerDidWithEndpointEffect(
       yield* Effect.tryPromise({
         try: () => executeBlindTokenRegistration(agent, dwnEndpoint, did, capabilities.blindToken, options),
         catch: (cause) =>
-          options?.signal?.aborted || isRegistrationCancelledError(cause)
+          options?.signal?.aborted || isExplicitRegistrationCancelledError(cause)
             ? createRegistrationCancelledError(dwnEndpoint, did, cause)
             : registrationError('tenant.registerWithBlindToken', dwnEndpoint, did)(cause),
       });
@@ -628,7 +640,7 @@ function registerDidWithEndpointEffect(
                   : `${powTimeoutMs}ms`;
                 throw new Error(
                   `Proof-of-work registration with ${dwnEndpoint} timed out after ${durationLabel}.`,
-                  { cause: error },
+                  { cause: new DOMException(`Timed out after ${powTimeoutMs}ms`, 'TimeoutError') },
                 );
               }
               throw error;
@@ -643,7 +655,7 @@ function registerDidWithEndpointEffect(
           );
         },
         catch: (cause) =>
-          options?.signal?.aborted || isRegistrationCancelledError(cause)
+          options?.signal?.aborted || isExplicitRegistrationCancelledError(cause)
             ? createRegistrationCancelledError(dwnEndpoint, did, cause)
             : registrationError('tenant.register', dwnEndpoint, did)(cause),
       }),
@@ -711,14 +723,14 @@ export function ensureRegistrationEffect(
         Effect.tryPromise({
           try: async (): Promise<ServerInfo> => raceWithAbort(agent.rpc.getServerInfo(endpoint), options?.signal),
           catch: (cause) =>
-            options?.signal?.aborted || isRegistrationCancelledError(cause)
+            options?.signal?.aborted || isExplicitRegistrationCancelledError(cause)
               ? createRegistrationCancelledError(endpoint, undefined, cause)
               : registrationError('serverInfo.get', endpoint)(cause),
         }),
         () => registrationTimeout('serverInfo.get', endpoint),
       ).pipe(
         Effect.catchAll((err) => {
-          if (options?.signal?.aborted || isRegistrationCancelledError(err)) {
+          if (options?.signal?.aborted || isExplicitRegistrationCancelledError(err)) {
             return tokenStore.set(tokens).pipe(
               Effect.andThen(Effect.fail(createRegistrationCancelledError(endpoint, undefined, err))),
             );
@@ -744,7 +756,7 @@ export function ensureRegistrationEffect(
         const registration = yield* registerDidWithEndpointEffect(endpoint, did, serverInfo, tokens, options).pipe(
           Effect.map((updatedTokens) => ({ updatedTokens, succeeded: true as const })),
           Effect.catchAll((err) => {
-            if (options?.signal?.aborted || isRegistrationCancelledError(err)) {
+            if (options?.signal?.aborted || isExplicitRegistrationCancelledError(err)) {
               return tokenStore.set(tokens).pipe(
                 Effect.andThen(Effect.fail(createRegistrationCancelledError(endpoint, did, err))),
               );

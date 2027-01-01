@@ -1057,6 +1057,69 @@ describe('ensureRegistrationEffect', () => {
     expect((caught as Error).message).toBe('Registration cancelled.');
   });
 
+  it('does not misclassify a PoW timeout rejecting with AbortError or an unrelated internal fetch AbortError as user cancellation', async () => {
+    // 1. PoW timeout fires and underlying fetch rejects with AbortError -> must NOT be classified as user cancellation.
+    const agent1 = createAgent();
+    vi.mocked(DwnRegistrar.registerTenant).mockImplementation((_ep, _did, opts) => {
+      const sig = (opts as { signal?: AbortSignal } | undefined)?.signal;
+      return new Promise<void>((_resolve, reject) => {
+        sig?.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted.', 'AbortError'));
+        }, { once: true });
+      });
+    });
+
+    let timeoutCaught: unknown;
+    try {
+      await runWithAgentAndStore(agent1, createTokenStore(), ['https://pow-fetch-abort.example'], ['did:dht:agent'], {
+        serverInfoByEndpoint: { 'https://pow-fetch-abort.example': { registrationRequirements: ['proof-of-work-sha256-v0'] } as never },
+        powTimeoutMs: 25,
+      });
+    } catch (error) {
+      timeoutCaught = error;
+    }
+
+    expect(DwnRegistrar.registerTenant).toHaveBeenCalledTimes(1);
+    expect(isRegistrationCancelledError(timeoutCaught)).toBe(false);
+    const timeoutErr = timeoutCaught as Error & { cause?: { failures?: Array<{ message?: string }> } };
+    expect(timeoutErr.cause?.failures?.[0]?.message).toMatch(/Proof-of-work registration.*timed out/i);
+
+    // 2. Unrelated internal AbortError on endpoint 1 with an active (non-aborted) user signal must NOT short-circuit endpoint 2.
+    vi.mocked(DwnRegistrar.registerTenant).mockClear();
+    const agent2 = createAgent();
+    const activeController = new AbortController();
+    const seenEndpoints: string[] = [];
+    vi.mocked(DwnRegistrar.registerTenant).mockImplementation(async (endpoint) => {
+      seenEndpoints.push(endpoint);
+      if (endpoint === 'https://pow-a.example') {
+        throw new DOMException('Internal fetch aborted', 'AbortError');
+      }
+    });
+
+    let internalAbortCaught: unknown;
+    try {
+      await runWithAgentAndStore(
+        agent2,
+        createTokenStore(),
+        ['https://pow-a.example', 'https://pow-b.example'],
+        ['did:dht:agent'],
+        {
+          serverInfoByEndpoint: {
+            'https://pow-a.example': { registrationRequirements: ['proof-of-work-sha256-v0'] } as never,
+            'https://pow-b.example': { registrationRequirements: ['proof-of-work-sha256-v0'] } as never,
+          },
+          signal: activeController.signal,
+        },
+      );
+    } catch (error) {
+      internalAbortCaught = error;
+    }
+
+    expect(seenEndpoints).toEqual(['https://pow-a.example', 'https://pow-b.example']);
+    expect(isRegistrationCancelledError(internalAbortCaught)).toBe(false);
+    expect((internalAbortCaught as Error).message).toContain('did:dht:agent with https://pow-a.example');
+  });
+
   it('persists pending registration tokens across reload, reconciles lost 502 to 0 remaining credits, retries 503 with same token, handles 409 reservation, and enforces bounded paid timeout', async () => {
     const { RSABSSA } = await import('@cloudflare/blindrsa-ts');
     const { clearEndpointBlindTokenCache, formatKeyId, fromBase64Url, toBase64Url } = await import('@/lib/blind-tokens');
