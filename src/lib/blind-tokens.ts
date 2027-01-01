@@ -71,6 +71,12 @@ export interface InvitePreview {
   expiresAt: string | null;
   /** Normalized (trimmed) invite code that this preview was validated against. */
   checkedCode?: string;
+  /**
+   * True when a matching prepared blind batch is persisted in the vault within
+   * Mint's 5-minute idempotency window, allowing recovery even if `/info` now
+   * reports `valid: false` / `remainingUses: 0`.
+   */
+  resumable?: boolean;
 }
 
 export interface BlindedRequestItem {

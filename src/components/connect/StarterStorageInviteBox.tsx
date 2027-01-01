@@ -14,6 +14,7 @@ import {
   isMatchingValidInvitePreview,
   validateStarterInviteCode,
 } from '@/features/connect/starter-storage-handoff';
+import { useAuthStore } from '@/stores/auth-store';
 import { cn } from '@/lib/utils';
 
 export interface StarterStorageInviteBoxProps {
@@ -41,6 +42,7 @@ export function StarterStorageInviteBox({
   compact = false,
   hint,
 }: StarterStorageInviteBoxProps) {
+  const agent = useAuthStore((s) => s.agent);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
@@ -76,6 +78,7 @@ export function StarterStorageInviteBox({
         inviteCode: checkedCode,
         blindDescriptors,
         requiredEndpoints: blindEndpoints,
+        agent,
       });
       if (!mountedRef.current || reqSeq !== requestSeqRef.current || latestCodeRef.current !== checkedCode) {
         return;
@@ -130,6 +133,7 @@ export function StarterStorageInviteBox({
       {grantSummary && (
         <p className="mt-1.5 text-xs font-medium text-text-secondary">
           {grantSummary.detailSummary}
+          {activePreview?.resumable ? ' — previous redemption ready to resume.' : ''}
         </p>
       )}
 

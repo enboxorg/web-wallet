@@ -6,6 +6,7 @@ import type { ConnectPermissionRequest, ConnectRequest } from '@enbox/connect';
 
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
+import { ErrorAlert } from '@/components/ui/ErrorAlert';
 import { Loader } from '@/components/ui/Loader';
 import { NetworkOptionsDisclosure } from '@/components/ui/DwnEndpointEditor';
 import { TermsOfServiceBox } from '@/components/ui/TermsOfServiceBox';
@@ -74,7 +75,7 @@ import {
   moduleSetupAllowsApproval,
   useModuleSetupInspection,
 } from './use-module-setup-statuses';
-import { claimConnectDecision, requireConnectApprovalContext } from './connect-decision';
+import { claimConnectDecision, requireConnectApprovalContext, resetConnectDecision } from './connect-decision';
 import { getConnectErrorMessage } from './connect-error';
 import {
   formatConnectApprovalPhase,
@@ -90,9 +91,12 @@ import {
 } from '@/enbox/registration';
 import type { InvitePreview } from '@/lib/blind-tokens';
 import {
+  applyHeldStorageTokensToExistingWallet,
   applyOnboardingStorageFunding,
-  applyStarterClaimToExistingWallet,
   claimOpenerStarterStorage,
+  confirmOpenerStarterStorage,
+  formatIncompleteStorageLeaseWarning,
+  importStarterClaimToVault,
   isMatchingValidInvitePreview,
   probeOpenerStarterStorage,
   validateStarterInviteCode,
@@ -150,6 +154,8 @@ export default function DWebConnectPage() {
   const openerStarterClaimedRef = useRef(false);
   const [openerStarter, setOpenerStarter] = useState<OpenerStarterStorageAvailability | null>(null);
   const [openerProbeCheckedKey, setOpenerProbeCheckedKey] = useState<string | null>(null);
+  const [storageImportError, setStorageImportError] = useState<string | null>(null);
+  const [storageLeaseWarning, setStorageLeaseWarning] = useState<string | null>(null);
   const [starterInviteCode, setStarterInviteCode] = useState('');
   const [starterInvitePreview, setStarterInvitePreview] = useState<InvitePreview | null>(null);
   const [onboardDwnEndpoints, setOnboardDwnEndpoints] = useState<string[]>(() => [...defaultDwnEndpoints]);
@@ -345,7 +351,10 @@ export default function DWebConnectPage() {
     if (approvalCompletedRef.current) { return; }
     if (!claimConnectDecision(decisionStartedRef)) { return; }
 
+    setStorageImportError(null);
+    setStorageLeaseWarning(null);
     setPhase('connecting');
+    let leaseWarning: string | null = null;
 
     try {
       const {
@@ -361,23 +370,61 @@ export default function DWebConnectPage() {
         throw new Error('This profile uses an ID type the app does not support.');
       }
 
+      // Phase 1 (durable vault import + `enbox:starter-storage-confirmed`) and
+      // Phase 2 (apply DWN leases) for opener starter storage on existing wallets.
+      // Never mark claimed or continue connecting if Phase 1 fails.
       if (openerStarter && origin && !openerStarterClaimedRef.current && !isRefresh) {
         openerStarterClaimedRef.current = true;
         try {
           setStatusMessage('Importing cloud storage tokens...');
           const claim = await claimOpenerStarterStorage(origin, openerStarter.summary.nodeCount || 2);
+          await importStarterClaimToVault(liveAgent, {
+            claim,
+            onStatus: setStatusMessage,
+            onAfterDurableImport: () => {
+              confirmOpenerStarterStorage(origin, claim.requestId);
+            },
+          });
+        } catch (storageErr) {
+          openerStarterClaimedRef.current = false;
+          resetConnectDecision(decisionStartedRef);
+          const detail = storageErr instanceof Error ? storageErr.message : 'vault write failed';
+          setStorageImportError(
+            `Could not save your cloud storage tokens into your wallet (${detail}). Your storage was not claimed — try approving again or close and reconnect.`,
+          );
+          setStatusMessage('');
+          setPhase('request');
+          return;
+        }
+
+        setOpenerStarter(null);
+
+        // Phase 2: apply held tokens to East & West. Partial node failures keep
+        // remaining unspent tokens safely in Wallet's vault without rolling back
+        // the already-confirmed import, and surface a clear warning to the user.
+        try {
           const profileEndpoints = await liveAgent.identity
             .getDwnEndpoints({ didUri: approveAsDid })
             .catch(() => defaultDwnEndpoints);
-          await applyStarterClaimToExistingWallet(liveAgent, {
-            claim,
+          const applied = await applyHeldStorageTokensToExistingWallet(liveAgent, {
             ownerDid: approveAsDid,
             dwnEndpoints: profileEndpoints.length > 0 ? profileEndpoints : defaultDwnEndpoints,
             onStatus: setStatusMessage,
           });
-          setOpenerStarter(null);
-        } catch (storageErr) {
-          console.warn('Failed to apply opener starter storage during popup connect:', storageErr);
+          if (applied.errors.length > 0) {
+            leaseWarning = formatIncompleteStorageLeaseWarning(applied.errors);
+            setStorageLeaseWarning(leaseWarning);
+          }
+        } catch (leaseErr) {
+          console.warn('Failed to apply saved opener storage leases during popup connect:', leaseErr);
+          leaseWarning = formatIncompleteStorageLeaseWarning([
+            {
+              endpoint: 'your cloud storage nodes',
+              did: approveAsDid,
+              message: leaseErr instanceof Error ? leaseErr.message : 'Failed to apply storage lease',
+            },
+          ]);
+          setStorageLeaseWarning(leaseWarning);
         }
       }
 
@@ -442,9 +489,9 @@ export default function DWebConnectPage() {
         console.warn('DWeb connect approval event failed:', err);
       }
 
-      // Only an acknowledged response is safe to auto-close. Older dapps
-      // retain a manual close affordance after the response is delivered.
-      if (confirmed) {
+      // Only an acknowledged response without pending storage warnings is safe
+      // to auto-close. Keep the popup open if a DWN lease needs attention.
+      if (confirmed && !leaseWarning) {
         setTimeout(() => window.close(), 3000);
       }
     } catch (err) {
@@ -546,9 +593,15 @@ export default function DWebConnectPage() {
       if (funding.source === 'opener') {
         setStatusMessage('Importing cloud storage tokens...');
         const claim = await claimOpenerStarterStorage(origin, funding.blindEndpointsCount);
-        openerStarterClaimedRef.current = true;
-        setOpenerStarter(null);
-        storageFunding = { source: 'tokens', claim };
+        storageFunding = {
+          source: 'tokens',
+          claim,
+          onAfterDurableImport: () => {
+            openerStarterClaimedRef.current = true;
+            setOpenerStarter(null);
+            confirmOpenerStarterStorage(origin, claim.requestId);
+          },
+        };
       } else if (funding.source === 'manual') {
         storageFunding = { source: 'invite', inviteCode: funding.inviteCode };
       }
@@ -836,34 +889,50 @@ export default function DWebConnectPage() {
 
       {/* Done */}
       {phase === 'done' && (
-        <ConsentOutcome
-          tone="success"
-          icon={<Check />}
-          title={connectionConfirmed ? (authenticationOnly ? 'Signed in!' : 'Connected!') : 'Connection response sent'}
-          message={connectionConfirmed
-            ? 'This window will close automatically.'
-            : 'Return to the app to finish, then close this window.'}
-          action={!connectionConfirmed && (
-            <Button variant="secondary" className="w-full" onClick={() => window.close()}>
-              Close
-            </Button>
+        <div className="flex flex-1 flex-col gap-4">
+          {storageLeaseWarning && (
+            <ConsentNotice tone="warning" role="status">
+              {storageLeaseWarning}
+            </ConsentNotice>
           )}
-        />
+          <ConsentOutcome
+            tone="success"
+            icon={<Check />}
+            title={connectionConfirmed ? (authenticationOnly ? 'Signed in!' : 'Connected!') : 'Connection response sent'}
+            message={storageLeaseWarning
+              ? 'Your connection succeeded, but cloud storage setup needs attention in Settings → Storage before closing.'
+              : connectionConfirmed
+                ? 'This window will close automatically.'
+                : 'Return to the app to finish, then close this window.'}
+            action={(!connectionConfirmed || Boolean(storageLeaseWarning)) && (
+              <Button variant="secondary" className="w-full" onClick={() => window.close()}>
+                Close
+              </Button>
+            )}
+          />
+        </div>
       )}
 
       {/* Error */}
       {phase === 'error' && (
-        <ConsentOutcome
-          tone="error"
-          icon={<AlertCircle />}
-          title="Couldn't complete the request"
-          message={<p className="text-error">{errorMessage}</p>}
-          action={(
-            <Button variant="secondary" className="w-full" onClick={handleErrorAction}>
-              Close
-            </Button>
+        <div className="flex flex-1 flex-col gap-4">
+          {storageLeaseWarning && (
+            <ConsentNotice tone="warning" role="status">
+              {storageLeaseWarning}
+            </ConsentNotice>
           )}
-        />
+          <ConsentOutcome
+            tone="error"
+            icon={<AlertCircle />}
+            title="Couldn't complete the request"
+            message={<p className="text-error">{errorMessage}</p>}
+            action={(
+              <Button variant="secondary" className="w-full" onClick={handleErrorAction}>
+                Close
+              </Button>
+            )}
+          />
+        </div>
       )}
 
       {/* Connect request UI */}
@@ -1046,6 +1115,8 @@ export default function DWebConnectPage() {
             )}
 
             <CrossDeviceSyncOptions {...crossDevice.optionsProps} />
+
+            {storageImportError && <ErrorAlert message={storageImportError} />}
 
             {onboardError && (
               <p className="text-center text-sm text-error" role="alert">

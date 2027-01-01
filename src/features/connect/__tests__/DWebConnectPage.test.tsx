@@ -41,6 +41,8 @@ const mocks = vi.hoisted(() => {
     createPasskeyVault: vi.fn(),
     ensureRegistrationForDids: vi.fn(),
     importDwnStorageTokens: vi.fn(),
+    redeemStorageTokenForDid: vi.fn(),
+    getVaultSummary: vi.fn(),
     approvePopupConnectRequest: vi.fn(),
     applyCrossDeviceGrants: vi.fn(),
     createTransport: vi.fn(),
@@ -107,6 +109,8 @@ vi.mock('@/enbox/registration', async (importOriginal) => ({
 vi.mock('@/enbox/blind-token-vault', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/enbox/blind-token-vault')>(),
   importDwnStorageTokens: mocks.importDwnStorageTokens,
+  redeemStorageTokenForDid: mocks.redeemStorageTokenForDid,
+  getVaultSummary: mocks.getVaultSummary,
 }));
 
 vi.mock('@/enbox/hooks/use-identities', () => ({
@@ -1763,8 +1767,257 @@ describe('DWebConnectPage', () => {
           mintUrl: 'https://mint.enbox.id',
         }));
       });
+      await waitFor(() => {
+        expect(openerMock.postMessage).toHaveBeenCalledWith(
+          { type: 'enbox:starter-storage-confirmed', requestId: claimRequestId },
+          'https://app.example',
+        );
+      });
       expect(mocks.ensureRegistrationForDids).not.toHaveBeenCalled();
       expect(mocks.autoCreateIdentity).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('on existing-wallet popup connect, failed vault save does NOT post enbox:starter-storage-confirmed, blocks approval, keeps handoff retryable, and retry succeeds', async () => {
+    const sample4Grants = [
+      { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 },
+      { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', count: 1 },
+      { aud: 'dwn-cf-west', unit: 'storage-1gb-1yr', count: 1 },
+      { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr', count: 1 },
+    ];
+    const sample4Tokens = [
+      { kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'm-e1', sig: 's-e1' },
+      { kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', msg: 'm-e50', sig: 's-e50' },
+      { kid: 'dwn-cf-west:storage-1gb-1yr:2026-Q4', msg: 'm-w1', sig: 's-w1' },
+      { kid: 'dwn-cf-west:storage-50mb-1yr:2026-Q4', msg: 'm-w50', sig: 's-w50' },
+    ];
+    mocks.agent.identity.getDwnEndpoints.mockResolvedValue([
+      'https://cf-east.dwn.enbox.id',
+      'https://cf-west.dwn.enbox.id',
+    ]);
+    mocks.getVaultSummary.mockResolvedValue({
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokensByAudience: {
+        'dwn-cf-east': { audience: 'dwn-cf-east', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+        'dwn-cf-west': { audience: 'dwn-cf-west', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+      },
+      serviceTokensByUnit: {
+        'dwn-cf-east': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+        'dwn-cf-west': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+      },
+      totalServiceTokenCount: 4,
+      expiredServiceTokenCount: 0,
+    });
+    mocks.redeemStorageTokenForDid.mockImplementation(async (_agent, params) => ({
+      registration: { success: true },
+      unit: params.preferredUnit ?? 'storage-1gb-1yr',
+      grantedBytes: params.preferredUnit === 'storage-50mb-1yr' ? 50 * 1024 * 1024 : 1024 ** 3,
+      durationSeconds: 31_536_000,
+    }));
+
+    const events: string[] = [];
+    const confirmedRequestIds: string[] = [];
+    let latestClaimRequestId = '';
+    const openerMock = {
+      postMessage: vi.fn((data: Record<string, unknown>) => {
+        if (data.type === 'enbox:check-starter-storage') {
+          queueMicrotask(() => {
+            window.dispatchEvent(new MessageEvent('message', {
+              source: openerMock as unknown as MessageEventSource,
+              origin: 'https://app.example',
+              data: {
+                type: 'enbox:starter-storage-available',
+                requestId: data.requestId,
+                mintUrl: 'https://mint.enbox.id',
+                grants: sample4Grants,
+              },
+            }));
+          });
+        } else if (data.type === 'enbox:claim-starter-storage') {
+          latestClaimRequestId = String(data.requestId);
+          events.push('claim');
+          queueMicrotask(() => {
+            window.dispatchEvent(new MessageEvent('message', {
+              source: openerMock as unknown as MessageEventSource,
+              origin: 'https://app.example',
+              data: {
+                type: 'enbox:starter-storage-tokens',
+                requestId: data.requestId,
+                mintUrl: 'https://mint.enbox.id',
+                tokens: sample4Tokens,
+              },
+            }));
+          });
+        } else if (data.type === 'enbox:starter-storage-confirmed') {
+          events.push('confirmed');
+          confirmedRequestIds.push(String(data.requestId));
+        }
+      }),
+    };
+    Object.defineProperty(window, 'opener', { configurable: true, value: openerMock });
+
+    mocks.importDwnStorageTokens
+      .mockImplementationOnce(async () => {
+        events.push('import:fail');
+        throw new Error('Vault storage quota exceeded');
+      })
+      .mockImplementationOnce(async () => {
+        events.push('import:ok');
+        return { addedCount: 4, addedByAudience: {}, summary: {} };
+      });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === 'https://cf-east.dwn.enbox.id/info' || url === 'https://cf-west.dwn.enbox.id/info') {
+        const aud = url.includes('west') ? 'dwn-cf-west' : 'dwn-cf-east';
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: aud,
+            issuerUrls: ['https://mint.enbox.id'],
+            units: [
+              { unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 },
+              { unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+            ],
+          },
+        }), { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    try {
+      render(<DWebConnectPage />);
+      expect(await screen.findByText('Cloud storage ready to add')).toBeInTheDocument();
+
+      // Attempt 1: vault save fails -> no confirm posted, approval NOT sent, error shown, handoff stays retryable.
+      fireEvent.click(screen.getByRole('button', { name: /approve/i }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(/Vault storage quota exceeded/i);
+      expect(confirmedRequestIds).toEqual([]);
+      expect(mocks.approvePopupConnectRequest).not.toHaveBeenCalled();
+      expect(screen.getByText('Cloud storage ready to add')).toBeInTheDocument();
+
+      // Attempt 2: retry Approve -> vault save succeeds -> enbox:starter-storage-confirmed posted strictly AFTER import -> connects!
+      fireEvent.click(screen.getByRole('button', { name: /approve/i }));
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(confirmedRequestIds).toEqual([latestClaimRequestId]);
+      expect(events).toEqual(['claim', 'import:fail', 'claim', 'import:ok', 'confirmed']);
+      expect(mocks.approvePopupConnectRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('on existing-wallet popup connect when West DWN fails after East succeeds, posts enbox:starter-storage-confirmed and surfaces incomplete registration warning', async () => {
+    const sample4Grants = [
+      { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 },
+      { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', count: 1 },
+      { aud: 'dwn-cf-west', unit: 'storage-1gb-1yr', count: 1 },
+      { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr', count: 1 },
+    ];
+    const sample4Tokens = [
+      { kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'm-e1', sig: 's-e1' },
+      { kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', msg: 'm-e50', sig: 's-e50' },
+      { kid: 'dwn-cf-west:storage-1gb-1yr:2026-Q4', msg: 'm-w1', sig: 's-w1' },
+      { kid: 'dwn-cf-west:storage-50mb-1yr:2026-Q4', msg: 'm-w50', sig: 's-w50' },
+    ];
+    mocks.agent.identity.getDwnEndpoints.mockResolvedValue([
+      'https://cf-east.dwn.enbox.id',
+      'https://cf-west.dwn.enbox.id',
+    ]);
+    mocks.importDwnStorageTokens.mockResolvedValue({ addedCount: 4, addedByAudience: {}, summary: {} });
+    mocks.getVaultSummary.mockResolvedValue({
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokensByAudience: {
+        'dwn-cf-east': { audience: 'dwn-cf-east', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+        'dwn-cf-west': { audience: 'dwn-cf-west', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+      },
+      serviceTokensByUnit: {
+        'dwn-cf-east': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+        'dwn-cf-west': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+      },
+      totalServiceTokenCount: 4,
+      expiredServiceTokenCount: 0,
+    });
+    mocks.redeemStorageTokenForDid.mockImplementation(async (_agent, params) => {
+      if (params.endpoint === 'https://cf-west.dwn.enbox.id') {
+        throw new Error('West DWN 503');
+      }
+      return {
+        registration: { success: true },
+        unit: params.preferredUnit ?? 'storage-1gb-1yr',
+        grantedBytes: params.preferredUnit === 'storage-50mb-1yr' ? 50 * 1024 * 1024 : 1024 ** 3,
+        durationSeconds: 31_536_000,
+      };
+    });
+
+    const confirmedRequestIds: string[] = [];
+    const openerMock = {
+      postMessage: vi.fn((data: Record<string, unknown>) => {
+        if (data.type === 'enbox:check-starter-storage') {
+          queueMicrotask(() => {
+            window.dispatchEvent(new MessageEvent('message', {
+              source: openerMock as unknown as MessageEventSource,
+              origin: 'https://app.example',
+              data: {
+                type: 'enbox:starter-storage-available',
+                requestId: data.requestId,
+                mintUrl: 'https://mint.enbox.id',
+                grants: sample4Grants,
+              },
+            }));
+          });
+        } else if (data.type === 'enbox:claim-starter-storage') {
+          queueMicrotask(() => {
+            window.dispatchEvent(new MessageEvent('message', {
+              source: openerMock as unknown as MessageEventSource,
+              origin: 'https://app.example',
+              data: {
+                type: 'enbox:starter-storage-tokens',
+                requestId: data.requestId,
+                mintUrl: 'https://mint.enbox.id',
+                tokens: sample4Tokens,
+              },
+            }));
+          });
+        } else if (data.type === 'enbox:starter-storage-confirmed') {
+          confirmedRequestIds.push(String(data.requestId));
+        }
+      }),
+    };
+    Object.defineProperty(window, 'opener', { configurable: true, value: openerMock });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === 'https://cf-east.dwn.enbox.id/info' || url === 'https://cf-west.dwn.enbox.id/info') {
+        const aud = url.includes('west') ? 'dwn-cf-west' : 'dwn-cf-east';
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: aud,
+            issuerUrls: ['https://mint.enbox.id'],
+            units: [
+              { unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 },
+              { unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+            ],
+          },
+        }), { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    try {
+      render(<DWebConnectPage />);
+      expect(await screen.findByText('Cloud storage ready to add')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /approve/i }));
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(confirmedRequestIds).toHaveLength(1);
+      expect(screen.getByRole('status')).toHaveTextContent(/cf-west\.dwn\.enbox\.id/);
+      expect(screen.getByRole('status')).toHaveTextContent(/Settings → Storage/i);
+      // Manual Close button stays visible when a storage warning is present (no silent auto-close).
+      expect(screen.getByRole('button', { name: /^close$/i })).toBeInTheDocument();
     } finally {
       fetchSpy.mockRestore();
     }

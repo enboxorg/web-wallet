@@ -8,10 +8,12 @@ import {
   fetchMintConfig,
   getStorageUnitBytes,
   getStorageUnitDurationSeconds,
+  hashInviteCode,
   InsufficientStorageTokensError,
   type InviteGrantItem,
   isDwnAudience,
   type MintConfigDocument,
+  normalizeBaseUrl,
   normalizeInviteGrants,
   parseKeyId,
   type PendingInvitePersistence,
@@ -27,6 +29,7 @@ import {
 import { normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
 
 export const BLIND_TOKENS_SECRET_KEY = 'enbox:blind-tokens:v2';
+export const PENDING_INVITE_REPLAY_WINDOW_MS = 5 * 60 * 1000;
 
 export class PendingRegistrationAttemptError extends Error {
   constructor(message: string) {
@@ -401,6 +404,47 @@ export async function getVaultSummary(
 ): Promise<BlindTokenVaultSummary> {
   const vault = await loadBlindTokenVault(agent);
   return summarizeBlindTokenVault(vault, nowMs);
+}
+
+/**
+ * Returns a matching prepared blind-redemption batch saved in the vault within
+ * Mint's 5-minute replay window, or `null` if none exists or the window expired.
+ */
+export async function getPendingInviteRedemption(
+  agent: BlindTokenVaultAgent | null | undefined,
+  inviteCode: string,
+  options?: {
+    mintUrl?: string;
+    nowMs?: number;
+    maxAgeMs?: number;
+  },
+): Promise<PendingInviteRedemption | null> {
+  const trimmed = inviteCode.trim();
+  if (!agent || !hasEncryptedSecrets(agent) || !trimmed) {
+    return null;
+  }
+  try {
+    const vault = await loadBlindTokenVault(agent);
+    const mintUrl = resolveMintUrl(undefined, options?.mintUrl || vault.mintUrl);
+    const inviteCodeHash = await hashInviteCode(trimmed);
+    const entry = vault.pendingInviteRedemptions?.[inviteCodeHash];
+    if (!entry || entry.states.length === 0) {
+      return null;
+    }
+    if (normalizeBaseUrl(entry.mintUrl) !== mintUrl) {
+      return null;
+    }
+    const refIso = entry.attemptedAt ?? entry.createdAt;
+    const refMs = Date.parse(refIso);
+    const nowMs = options?.nowMs ?? Date.now();
+    const maxAgeMs = options?.maxAgeMs ?? PENDING_INVITE_REPLAY_WINDOW_MS;
+    if (Number.isFinite(refMs) && nowMs - refMs > maxAgeMs) {
+      return null;
+    }
+    return entry;
+  } catch {
+    return null;
+  }
 }
 
 /**

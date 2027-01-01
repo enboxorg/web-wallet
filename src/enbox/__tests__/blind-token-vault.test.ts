@@ -16,10 +16,12 @@ import {
   BLIND_TOKENS_SECRET_KEY,
   claimAndStoreInvite,
   countAvailableTokensForEndpoint,
+  getPendingInviteRedemption,
   getVaultSummary,
   hasTokensForEndpoint,
   importDwnStorageTokens,
   loadBlindTokenVault,
+  PENDING_INVITE_REPLAY_WINDOW_MS,
   pruneExpiredServiceTokens,
   redeemStorageTokenForDid,
   saveBlindTokenVault,
@@ -575,5 +577,61 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
     expect(redeemed.unit).toBe(STORAGE_UNIT_1GB_1YR);
     expect(redeemed.grantedBytes).toBe(1024 ** 3);
     expect((await getVaultSummary(agent)).totalServiceTokenCount).toBe(0);
+  });
+
+  it('finds a matching prepared blind batch via getPendingInviteRedemption within 5 minutes and rejects unrelated or expired batches', async () => {
+    const agent = createMemorySecretAgent();
+    const { config } = backend;
+    const nowMs = Date.parse('2026-10-15T12:00:00.000Z');
+
+    const interruptedFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/mint-config.json')) {
+        return new Response(JSON.stringify(config), { status: 200 });
+      }
+      if (url.endsWith('/v1/invites/info')) {
+        return new Response(JSON.stringify({
+          valid: true,
+          template: 'dwn-storage-1gb-1yr',
+          grants: [
+            { aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+            { aud: 'dwn-cf-west', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+          ],
+          remainingUses: 1,
+          expiresAt: null,
+        }), { status: 200 });
+      }
+      if (url.endsWith('/v1/invites/redeem')) {
+        throw new Error('response dropped after Mint commit');
+      }
+      return new Response('missing', { status: 404 });
+    });
+
+    await expect(claimAndStoreInvite(agent, {
+      inviteCode: 'ENBOX-RECOVER-ME',
+      mintUrl: 'https://mint.enbox.id',
+      fetchFn: interruptedFetch as unknown as typeof fetch,
+      nowMs,
+    })).rejects.toThrow('response dropped after Mint commit');
+
+    // Within 5-minute replay window: matches the exact invite code
+    const found = await getPendingInviteRedemption(agent, '  ENBOX-RECOVER-ME  ', {
+      mintUrl: 'https://mint.enbox.id',
+      nowMs: nowMs + 60_000,
+    });
+    expect(found).not.toBeNull();
+    expect(found?.states).toHaveLength(2);
+
+    // Different invite code: returns null
+    expect(await getPendingInviteRedemption(agent, 'ENBOX-DIFFERENT', {
+      mintUrl: 'https://mint.enbox.id',
+      nowMs: nowMs + 60_000,
+    })).toBeNull();
+
+    // Past 5-minute replay window: returns null
+    expect(await getPendingInviteRedemption(agent, 'ENBOX-RECOVER-ME', {
+      mintUrl: 'https://mint.enbox.id',
+      nowMs: nowMs + PENDING_INVITE_REPLAY_WINDOW_MS + 1_000,
+    })).toBeNull();
   });
 });

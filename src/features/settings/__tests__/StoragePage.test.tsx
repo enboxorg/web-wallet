@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => {
     toastError: vi.fn(),
     toastInfo: vi.fn(),
     getVaultSummary: vi.fn(),
+    getPendingInviteRedemption: vi.fn(),
     getReusablePendingRegistrationEndpoints: vi.fn(),
     claimAndStoreInvite: vi.fn(),
     pruneExpiredServiceTokens: vi.fn(),
@@ -34,7 +35,7 @@ const mocks = vi.hoisted(() => {
           did: { uri: 'did:dht:alice00000000000000000000000000' },
           metadata: { name: 'Personal' },
         },
-      ],
+      ] as Array<{ did: { uri: string }; metadata: { name: string } }> | undefined,
     },
     endpointsResult: {
       isLoading: false,
@@ -65,6 +66,7 @@ vi.mock('@/enbox/hooks/use-dwn-endpoints', () => ({
 
 vi.mock('@/enbox/blind-token-vault', () => ({
   getVaultSummary: mocks.getVaultSummary,
+  getPendingInviteRedemption: mocks.getPendingInviteRedemption,
   getReusablePendingRegistrationEndpoints: mocks.getReusablePendingRegistrationEndpoints,
   claimAndStoreInvite: mocks.claimAndStoreInvite,
   pruneExpiredServiceTokens: mocks.pruneExpiredServiceTokens,
@@ -131,6 +133,7 @@ const sample4Grants = [
 describe('StoragePage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.identitiesResult.isLoading = false;
     mocks.identitiesResult.data = [
       {
         did: { uri: 'did:dht:alice00000000000000000000000000' },
@@ -139,6 +142,7 @@ describe('StoragePage', () => {
     ];
     mocks.endpointsResult.data = ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'];
     mocks.refreshIdentityRouting.mockResolvedValue(undefined);
+    mocks.getPendingInviteRedemption.mockResolvedValue(null);
     mocks.getReusablePendingRegistrationEndpoints.mockResolvedValue(new Set());
     mocks.ensureRegistrationForDids.mockResolvedValue(undefined);
     mocks.getVaultSummary.mockResolvedValue({
@@ -477,5 +481,130 @@ describe('StoragePage', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(screen.getByText(/20 MiB of 1 GiB used/i)).toBeInTheDocument();
     expect(screen.queryByText(/5 MiB of 1 GiB used/i)).not.toBeInTheDocument();
+  });
+
+  it('does not bind to agentDid while profiles load asynchronously, and never passes agentDid as ownerDid when clicking Apply to all nodes', async () => {
+    const aliceDid = 'did:dht:alice00000000000000000000000000';
+    const agentDid = 'did:dht:agent00000000000000000000000000';
+
+    // Initial render: identities are still loading (`undefined`), while `agent.agentDid` already exists.
+    mocks.identitiesResult.isLoading = true;
+    mocks.identitiesResult.data = undefined;
+    mocks.applyHeldStorageTokensToExistingWallet.mockResolvedValue({
+      appliedOwner: [
+        { endpoint: 'https://cf-east.dwn.enbox.id', did: aliceDid, unit: STORAGE_UNIT_1GB_1YR, grantedBytes: 1024 ** 3 },
+      ],
+      appliedAgent: [
+        { endpoint: 'https://cf-east.dwn.enbox.id', did: agentDid, unit: STORAGE_UNIT_50MB_1YR, grantedBytes: 50 * 1024 * 1024 },
+      ],
+      errors: [],
+    });
+
+    const { rerender, user } = renderWithProviders(<StoragePage />);
+
+    expect(await screen.findByText('Loading profiles...')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /apply to all nodes/i })).not.toBeInTheDocument();
+    expect(mocks.fetchEndpointQuota).not.toHaveBeenCalledWith(expect.objectContaining({ didUri: agentDid }));
+
+    // Profiles finish loading asynchronously AFTER agentDid was already present.
+    mocks.identitiesResult.isLoading = false;
+    mocks.identitiesResult.data = [{ did: { uri: aliceDid }, metadata: { name: 'Personal' } }];
+    rerender(<StoragePage />);
+
+    const profileSelect = await screen.findByLabelText(/profile/i) as HTMLSelectElement;
+    await waitFor(() => expect(profileSelect.value).toBe(aliceDid));
+
+    const applyAllBtn = await screen.findByRole('button', { name: /apply to all nodes/i });
+    await user.click(applyAllBtn);
+    await waitFor(() => {
+      expect(mocks.applyHeldStorageTokensToExistingWallet).toHaveBeenCalledWith(
+        mocks.mockAgent,
+        expect.objectContaining({ ownerDid: aliceDid }),
+      );
+    });
+
+    // Even when manually inspecting Wallet sync identity in the dropdown,
+    // "Apply to all nodes" still passes the primary profile DID (never agentDid) as ownerDid,
+    // and manual "Add storage" on sync identity requests strictly 50 MiB.
+    mocks.applyHeldStorageTokensToExistingWallet.mockClear();
+    mocks.redeemStorageTokenForDid.mockResolvedValue({
+      registration: { success: true, grantedBytes: 50 * 1024 * 1024 },
+      unit: STORAGE_UNIT_50MB_1YR,
+      grantedBytes: 50 * 1024 * 1024,
+      durationSeconds: 31_536_000,
+    });
+    await user.selectOptions(profileSelect, agentDid);
+    await waitFor(() => expect(profileSelect.value).toBe(agentDid));
+
+    await user.click(await screen.findByRole('button', { name: /apply to all nodes/i }));
+    await waitFor(() => {
+      expect(mocks.applyHeldStorageTokensToExistingWallet).toHaveBeenCalledWith(
+        mocks.mockAgent,
+        expect.objectContaining({ ownerDid: aliceDid }),
+      );
+    });
+
+    const addButtons = screen.getAllByRole('button', { name: /^add storage$/i });
+    await user.click(addButtons[0]!);
+    await waitFor(() => {
+      expect(mocks.redeemStorageTokenForDid).toHaveBeenCalledWith(
+        mocks.mockAgent,
+        expect.objectContaining({
+          did: agentDid,
+          preferredUnit: STORAGE_UNIT_50MB_1YR,
+          strictUnit: true,
+        }),
+      );
+    });
+  });
+
+  it('allows resuming a matching prepared blind invite batch even if /v1/invites/info would report valid:false / remainingUses:0', async () => {
+    mocks.getPendingInviteRedemption.mockResolvedValue({
+      inviteCodeHash: 'pending-hash',
+      mintUrl: 'https://mint.enbox.id',
+      grants: sample4Grants,
+      template: 'dwn-storage-1gb-1yr',
+      createdAt: new Date().toISOString(),
+      attemptedAt: new Date().toISOString(),
+      states: [{ kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', preparedMsg: 'a', blindedMsg: 'b', inv: 'c' }],
+    });
+    mocks.previewInvite.mockResolvedValue({
+      valid: false,
+      template: null,
+      grants: [],
+      remainingUses: 0,
+      expiresAt: null,
+    });
+    mocks.claimAndStoreInvite.mockResolvedValue({
+      addedCount: 4,
+      tokens: [],
+      grants: sample4Grants,
+      template: 'dwn-storage-1gb-1yr',
+      summary: {
+        mintUrl: 'https://mint.enbox.id',
+        serviceTokensByAudience: {},
+        serviceTokensByUnit: {},
+        totalServiceTokenCount: 4,
+        expiredServiceTokenCount: 0,
+      },
+    });
+
+    const { user } = renderWithProviders(<StoragePage />);
+    await screen.findByText('4 ready storage tokens');
+
+    await user.type(screen.getByLabelText(/invite code/i), 'ENBOX-RESUME-5M');
+    await user.click(screen.getByRole('button', { name: /check invite/i }));
+
+    expect(await screen.findByText('Resume ready')).toBeInTheDocument();
+    expect(screen.getByText(/1 GiB \+ 50 MiB sync per node \(1 year\)/i)).toBeInTheDocument();
+    expect(mocks.previewInvite).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: /resume redemption/i }));
+    await waitFor(() => {
+      expect(mocks.claimAndStoreInvite).toHaveBeenCalledWith(
+        mocks.mockAgent,
+        expect.objectContaining({ inviteCode: 'ENBOX-RESUME-5M' }),
+      );
+    });
   });
 });

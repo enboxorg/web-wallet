@@ -26,17 +26,22 @@ import {
   findNonDwnAudiences,
   formatStorageBytes,
   formatStorageUnitLabel,
+  grantsFromBlindTokens,
   type InvitePreview,
   NON_DWN_INVITE_MESSAGE,
   NonDwnInviteError,
   normalizeBaseUrl,
+  normalizeInviteGrants,
   previewInvite,
   type ServerBlindTokenDescriptor,
+  STORAGE_UNIT_1GB_1YR,
+  STORAGE_UNIT_50MB_1YR,
   summarizeStorageGrants,
 } from '@/lib/blind-tokens';
 import {
   type BlindTokenVaultSummary,
   claimAndStoreInvite,
+  getPendingInviteRedemption,
   getReusablePendingRegistrationEndpoints,
   getVaultSummary,
   pruneExpiredServiceTokens,
@@ -121,47 +126,75 @@ export default function StoragePage() {
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [nonDwnNotice, setNonDwnNotice] = useState<string | null>(null);
 
-  const identityOptions = useMemo(() => {
-    const items = (identities ?? []).map((identity: any) => {
+  const agentDidUri = agent?.agentDid?.uri ?? '';
+  const identitiesReady = !identitiesLoading && identities !== undefined;
+
+  // Keep real profile identities strictly separate from `agentDid` so automatic
+  // bundle application never passes `agentDid` as the primary profile DID.
+  const profileOptions = useMemo(() => {
+    if (!identitiesReady) return [];
+    return (identities ?? []).map((identity: any) => {
       const didUri: string = identity?.did?.uri ?? '';
       const name: string = identity?.metadata?.name?.trim() || 'Profile';
       return {
         value: didUri,
         label: `${name} (${truncateDid(didUri)})`,
       };
-    }).filter((item) => item.value.length > 0);
+    }).filter((item) => item.value.length > 0 && item.value !== agentDidUri);
+  }, [identities, identitiesReady, agentDidUri]);
 
-    const agentDidUri = agent?.agentDid?.uri;
-    if (agentDidUri && !items.some((item) => item.value === agentDidUri)) {
+  const identityOptions = useMemo(() => {
+    if (!identitiesReady) return [];
+    const items = [...profileOptions];
+    if (agentDidUri) {
       items.push({
         value: agentDidUri,
-        label: items.length === 0
-          ? `Wallet identity (${truncateDid(agentDidUri)})`
-          : `Wallet sync identity (${truncateDid(agentDidUri)})`,
+        label: `Wallet sync identity (${truncateDid(agentDidUri)})`,
       });
     }
     return items;
-  }, [identities, agent]);
+  }, [profileOptions, identitiesReady, agentDidUri]);
 
   const [selectedDid, setSelectedDid] = useState('');
   useEffect(() => {
-    if (identityOptions.length === 0) return;
+    // Wait until profile identities finish loading before binding `selectedDid`
+    // so we never prematurely bind to `agentDid` while profiles are still loading.
+    if (!identitiesReady || identityOptions.length === 0) return;
     if (!selectedDid || !identityOptions.some((opt) => opt.value === selectedDid)) {
-      setSelectedDid(identityOptions[0]!.value);
+      setSelectedDid(profileOptions[0]?.value ?? identityOptions[0]!.value);
     }
-  }, [identityOptions, selectedDid]);
+  }, [identitiesReady, identityOptions, profileOptions, selectedDid]);
+
+  // Primary profile DID for automatic bundle application (`ownerDid`).
+  // Never returns `agentDid` even while the user is inspecting sync identity leases.
+  const primaryProfileDid = useMemo(() => {
+    if (!identitiesReady) return '';
+    if (selectedDid && profileOptions.some((opt) => opt.value === selectedDid)) {
+      return selectedDid;
+    }
+    return profileOptions[0]?.value ?? '';
+  }, [identitiesReady, selectedDid, profileOptions]);
 
   const { data: identityEndpoints, isLoading: endpointsLoading } = useDwnEndpoints(selectedDid);
+  const { data: primaryProfileEndpoints } = useDwnEndpoints(primaryProfileDid);
   const activeEndpoints = useMemo(() => {
     const list = identityEndpoints && identityEndpoints.length > 0
       ? identityEndpoints
       : DEFAULT_DWN_ENDPOINTS;
     return [...new Set(list.map(normalizeBaseUrl))];
   }, [identityEndpoints]);
+  const bundleEndpoints = useMemo(() => {
+    const list = primaryProfileEndpoints && primaryProfileEndpoints.length > 0
+      ? primaryProfileEndpoints
+      : activeEndpoints;
+    return [...new Set(list.map(normalizeBaseUrl))];
+  }, [primaryProfileEndpoints, activeEndpoints]);
   const activeEndpointsKey = activeEndpoints.join('|');
 
   const [endpointStates, setEndpointStates] = useState<Record<string, EndpointStorageStatus>>({});
   const [pendingRegEndpoints, setPendingRegEndpoints] = useState<Set<string>>(() => new Set());
+  const [pendingOwnerEndpoints, setPendingOwnerEndpoints] = useState<Set<string>>(() => new Set());
+  const [pendingAgentEndpoints, setPendingAgentEndpoints] = useState<Set<string>>(() => new Set());
   const [topUpEndpoint, setTopUpEndpoint] = useState<string | null>(null);
   const [resumingEndpoint, setResumingEndpoint] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -311,13 +344,27 @@ export default function StoragePage() {
     void getReusablePendingRegistrationEndpoints(agent, selectedDid).then((pending) => {
       if (mountedRef.current && gen === endpointGenRef.current) setPendingRegEndpoints(pending);
     });
+    if (primaryProfileDid) {
+      void getReusablePendingRegistrationEndpoints(agent, primaryProfileDid).then((pending) => {
+        if (mountedRef.current && gen === endpointGenRef.current) setPendingOwnerEndpoints(pending);
+      });
+    } else {
+      setPendingOwnerEndpoints(new Set());
+    }
+    if (agentDidUri) {
+      void getReusablePendingRegistrationEndpoints(agent, agentDidUri).then((pending) => {
+        if (mountedRef.current && gen === endpointGenRef.current) setPendingAgentEndpoints(pending);
+      });
+    } else {
+      setPendingAgentEndpoints(new Set());
+    }
     if (forceInfoRefresh) {
       clearEndpointBlindTokenCache();
     }
     for (const endpoint of endpoints) {
       void refreshEndpointStatus(endpoint, selectedDid, forceInfoRefresh, gen);
     }
-  }, [agent, selectedDid, activeEndpointsKey, refreshEndpointStatus]);
+  }, [agent, selectedDid, primaryProfileDid, agentDidUri, activeEndpointsKey, refreshEndpointStatus]);
 
   useEffect(() => {
     refreshAllEndpoints(false);
@@ -334,14 +381,14 @@ export default function StoragePage() {
   }, [endpointStates]);
 
   async function handleClaimHandoff() {
-    if (!handoffToken || !selectedDid) return;
+    if (!handoffToken || !identitiesReady || (!primaryProfileDid && !agentDidUri)) return;
     setHandoffClaiming(true);
     setHandoffError(null);
     try {
       const result = await claimAndApplyStarterStorageForExistingWallet(agent, {
         handoffToken,
-        ownerDid: selectedDid,
-        dwnEndpoints: activeEndpoints,
+        ownerDid: primaryProfileDid || undefined,
+        dwnEndpoints: bundleEndpoints,
         descriptorsByEndpoint,
       });
       setHandoffToken(null);
@@ -351,11 +398,15 @@ export default function StoragePage() {
       refreshAllEndpoints(false);
 
       const appliedCount = result.applied.appliedOwner.length + result.applied.appliedAgent.length;
+      const appliedNodeCount = new Set([
+        ...result.applied.appliedOwner.map((e) => e.endpoint),
+        ...result.applied.appliedAgent.map((e) => e.endpoint),
+      ]).size;
       if (result.applied.errors.length > 0) {
         const msg = `Imported ${result.imported.addedCount} storage tokens, but some nodes could not be updated yet. Retry below.`;
         toast.error(msg);
       } else if (appliedCount > 0) {
-        toast.success(`Claimed and applied cloud storage across ${result.applied.appliedOwner.length} ${result.applied.appliedOwner.length === 1 ? 'node' : 'nodes'}`);
+        toast.success(`Claimed and applied cloud storage across ${appliedNodeCount} ${appliedNodeCount === 1 ? 'node' : 'nodes'}`);
       } else {
         toast.success(`Imported ${result.imported.addedCount} storage ${result.imported.addedCount === 1 ? 'token' : 'tokens'} into your wallet`);
       }
@@ -385,12 +436,12 @@ export default function StoragePage() {
   }
 
   async function handleApplyAllHeldTokens() {
-    if (!selectedDid) return;
+    if (!identitiesReady || (!primaryProfileDid && !agentDidUri)) return;
     setApplyingAll(true);
     try {
       const result = await applyHeldStorageTokensToExistingWallet(agent, {
-        ownerDid: selectedDid,
-        dwnEndpoints: activeEndpoints,
+        ownerDid: primaryProfileDid || undefined,
+        dwnEndpoints: bundleEndpoints,
         descriptorsByEndpoint,
       });
       await loadVault();
@@ -398,7 +449,11 @@ export default function StoragePage() {
       if (result.errors.length > 0) {
         toast.error(result.errors[0]!.message);
       } else if (result.appliedOwner.length > 0 || result.appliedAgent.length > 0) {
-        toast.success(`Applied storage leases across ${Math.max(result.appliedOwner.length, result.appliedAgent.length)} ${Math.max(result.appliedOwner.length, result.appliedAgent.length) === 1 ? 'node' : 'nodes'}`);
+        const appliedNodeCount = new Set([
+          ...result.appliedOwner.map((e) => e.endpoint),
+          ...result.appliedAgent.map((e) => e.endpoint),
+        ]).size;
+        toast.success(`Applied storage leases across ${appliedNodeCount} ${appliedNodeCount === 1 ? 'node' : 'nodes'}`);
       } else {
         toast.info('No matching held storage tokens for these endpoints.');
       }
@@ -420,8 +475,34 @@ export default function StoragePage() {
     setInviteError(null);
     setNonDwnNotice(null);
     try {
+      const mintUrl = vaultSummary?.mintUrl || DEFAULT_MINT_URL;
+      // Check for a matching saved prepared blind batch within Mint's 5-min
+      // replay window before rejecting `valid: false` / `remainingUses: 0`.
+      const pending = await getPendingInviteRedemption(agent, code, { mintUrl });
+      if (pending) {
+        const normalizedGrants = normalizeInviteGrants(pending.grants);
+        const grants = normalizedGrants.length > 0
+          ? normalizedGrants
+          : grantsFromBlindTokens(pending.states.map((s) => ({ kid: s.kid })));
+        const resumablePreview: InvitePreview = {
+          valid: true,
+          resumable: true,
+          template: pending.template ?? null,
+          ...(pending.label !== undefined ? { label: pending.label } : {}),
+          grants,
+          remainingUses: 0,
+          expiresAt: null,
+          checkedCode: code,
+        };
+        setInvitePreview(resumablePreview);
+        if (findNonDwnAudiences(grants).length > 0) {
+          setNonDwnNotice(NON_DWN_INVITE_MESSAGE);
+        }
+        return;
+      }
+
       const preview = await previewInvite({
-        mintUrl: vaultSummary?.mintUrl || DEFAULT_MINT_URL,
+        mintUrl,
         inviteCode: code,
       });
       setInvitePreview(preview);
@@ -499,11 +580,13 @@ export default function StoragePage() {
   async function handleAddStorage(endpoint: string, descriptor: ServerBlindTokenDescriptor) {
     if (!selectedDid) return;
     setTopUpEndpoint(endpoint);
+    const isSyncIdentity = Boolean(agentDidUri) && selectedDid === agentDidUri;
     try {
       const res = await redeemStorageTokenForDid(agent, {
         did: selectedDid,
         endpoint,
         descriptor,
+        ...(isSyncIdentity ? { preferredUnit: STORAGE_UNIT_50MB_1YR, strictUnit: true } : {}),
       });
       toast.success(`Added ${formatStorageBytes(res.grantedBytes)} storage on ${formatEndpointLabel(endpoint)}`);
       await Promise.all([
@@ -530,13 +613,30 @@ export default function StoragePage() {
     !nonDwnNotice;
 
   const hasApplicableTokens = useMemo(() => {
-    if (!vaultSummary || totalTokenCount === 0) return false;
-    return activeEndpoints.some((ep) => {
+    if (!identitiesReady || !vaultSummary) return false;
+    return bundleEndpoints.some((ep) => {
+      const normalized = normalizeDwnEndpoint(ep);
       const aud = endpointStates[ep]?.info?.blindToken?.audience;
       if (!aud) return false;
-      return (vaultSummary.serviceTokensByAudience[aud]?.count ?? 0) > 0 && !pendingRegEndpoints.has(normalizeDwnEndpoint(ep));
+      const byUnit = vaultSummary.serviceTokensByUnit[aud] ?? vaultSummary.serviceTokensByAudience[aud]?.byUnit;
+      const hasOwnerWork = Boolean(primaryProfileDid) && (
+        (byUnit?.[STORAGE_UNIT_1GB_1YR] ?? 0) > 0 || pendingOwnerEndpoints.has(normalized)
+      );
+      const hasAgentWork = Boolean(agentDidUri) && (
+        (byUnit?.[STORAGE_UNIT_50MB_1YR] ?? 0) > 0 || pendingAgentEndpoints.has(normalized)
+      );
+      return hasOwnerWork || hasAgentWork;
     });
-  }, [vaultSummary, totalTokenCount, activeEndpoints, endpointStates, pendingRegEndpoints]);
+  }, [
+    identitiesReady,
+    vaultSummary,
+    bundleEndpoints,
+    endpointStates,
+    primaryProfileDid,
+    agentDidUri,
+    pendingOwnerEndpoints,
+    pendingAgentEndpoints,
+  ]);
 
   return (
     <div className="mx-auto w-full max-w-2xl space-y-5">
@@ -591,7 +691,7 @@ export default function StoragePage() {
                 size="sm"
                 onClick={() => void handleClaimHandoff()}
                 loading={handoffClaiming}
-                disabled={!selectedDid || handoffClaiming}
+                disabled={!identitiesReady || (!primaryProfileDid && !agentDidUri) || handoffClaiming}
               >
                 Claim &amp; apply storage
               </Button>
@@ -634,7 +734,7 @@ export default function StoragePage() {
                 size="sm"
                 onClick={() => void handleApplyAllHeldTokens()}
                 loading={applyingAll}
-                disabled={!selectedDid || applyingAll || topUpEndpoint !== null}
+                disabled={!identitiesReady || (!primaryProfileDid && !agentDidUri) || applyingAll || topUpEndpoint !== null}
               >
                 Apply to all nodes
               </Button>
@@ -765,17 +865,30 @@ export default function StoragePage() {
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-default bg-surface-2 px-3.5 py-2.5 text-sm">
               <div className="space-y-0.5">
                 <p className="font-medium text-text-primary">
-                  {invitePreview.valid && invitePreview.remainingUses > 0 && previewSummary
+                  {invitePreview.valid && (invitePreview.remainingUses > 0 || invitePreview.resumable) && previewSummary
                     ? previewSummary.detailSummary
                     : 'Invite unavailable'}
                 </p>
                 <p className="text-xs text-text-tertiary">
-                  {invitePreview.remainingUses} remaining use{invitePreview.remainingUses === 1 ? '' : 's'}
-                  {invitePreview.expiresAt ? ` · Expires ${formatShortDate(invitePreview.expiresAt)}` : ''}
+                  {invitePreview.resumable
+                    ? 'Previous interrupted redemption ready to resume.'
+                    : `${invitePreview.remainingUses} remaining use${invitePreview.remainingUses === 1 ? '' : 's'}${invitePreview.expiresAt ? ` · Expires ${formatShortDate(invitePreview.expiresAt)}` : ''}`}
                 </p>
               </div>
-              <Badge tone={invitePreview.valid && invitePreview.remainingUses > 0 ? 'success' : 'danger'}>
-                {invitePreview.valid && invitePreview.remainingUses > 0 ? 'Valid' : 'Exhausted'}
+              <Badge
+                tone={
+                  invitePreview.resumable
+                    ? 'warning'
+                    : invitePreview.valid && invitePreview.remainingUses > 0
+                      ? 'success'
+                      : 'danger'
+                }
+              >
+                {invitePreview.resumable
+                  ? 'Resume ready'
+                  : invitePreview.valid && invitePreview.remainingUses > 0
+                    ? 'Valid'
+                    : 'Exhausted'}
               </Badge>
             </div>
           )}
@@ -796,7 +909,7 @@ export default function StoragePage() {
               loading={inviteBusy === 'claim'}
               disabled={!canSubmitInvite}
             >
-              Redeem invite
+              {invitePreview?.resumable ? 'Resume redemption' : 'Redeem invite'}
             </Button>
           </div>
         </form>
@@ -829,7 +942,7 @@ export default function StoragePage() {
           </Button>
         </div>
 
-        {identitiesLoading ? (
+        {!identitiesReady ? (
           <Loader message="Loading profiles..." className="min-h-20" />
         ) : (
           <Select
@@ -853,9 +966,16 @@ export default function StoragePage() {
               const heldSummary = descriptor
                 ? vaultSummary?.serviceTokensByAudience[descriptor.audience]
                 : undefined;
-              const heldForAudience = heldSummary?.count ?? 0;
+              const isInspectingSync = Boolean(agentDidUri) && selectedDid === agentDidUri;
+              const heldForSelectedRole = descriptor
+                ? isInspectingSync
+                  ? (vaultSummary?.serviceTokensByUnit[descriptor.audience]?.[STORAGE_UNIT_50MB_1YR]
+                    ?? heldSummary?.byUnit[STORAGE_UNIT_50MB_1YR]
+                    ?? 0)
+                  : (heldSummary?.count ?? 0)
+                : 0;
               const hasPendingRegistration = pendingRegEndpoints.has(normalizeDwnEndpoint(endpoint));
-              const canTopUp = Boolean(descriptor) && !hasPendingRegistration && heldForAudience > 0;
+              const canTopUp = Boolean(descriptor) && !hasPendingRegistration && heldForSelectedRole > 0;
 
               const limitBytes = quota?.storage.limitBytes ?? 0;
               const usedBytes = quota?.storage.usedBytes ?? 0;

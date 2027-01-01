@@ -3,11 +3,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import {
+  hashInviteCode,
   type InvitePreview,
   NON_DWN_INVITE_MESSAGE,
   STORAGE_UNIT_1GB_1YR,
   STORAGE_UNIT_50MB_1YR,
 } from '@/lib/blind-tokens';
+import { BLIND_TOKENS_SECRET_KEY } from '@/enbox/blind-token-vault';
+import { useAuthStore } from '@/stores/auth-store';
 import { areAllEnboxCloudEndpoints, hasEnboxCloudEndpoint, isEnboxCloudEndpoint } from '@/lib/dwn-gate';
 import { getOnboardingDecisionHint } from '../onboarding-hint';
 import { StarterStorageInviteBox } from '../StarterStorageInviteBox';
@@ -234,6 +237,57 @@ describe('StarterStorageInviteBox & onboarding hint copy', () => {
       />,
     );
     expect(screen.queryByText('1 GiB/yr')).not.toBeInTheDocument();
+  });
+
+  it('allows Check in StarterStorageInviteBox to resume a matching prepared blind batch even when /v1/invites/info reports exhausted', async () => {
+    const code = 'ENBOX-BOX-RESUME';
+    const hash = await hashInviteCode(code);
+    const vaultPayload = new TextEncoder().encode(JSON.stringify({
+      version: 2,
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokens: {},
+      pendingInviteRedemptions: {
+        [hash]: {
+          inviteCodeHash: hash,
+          mintUrl: 'https://mint.enbox.id',
+          grants: sample4Grants,
+          template: 'dwn-storage-1gb-1yr',
+          createdAt: new Date().toISOString(),
+          attemptedAt: new Date().toISOString(),
+          states: [{ kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', preparedMsg: 'a', blindedMsg: 'b', inv: 'c' }],
+        },
+      },
+    }));
+    const prevAgent = useAuthStore.getState().agent;
+    useAuthStore.setState({
+      agent: {
+        agentDid: { uri: 'did:dht:agent-box' },
+        secrets: {
+          get: vi.fn(async (key: string) => (key === BLIND_TOKENS_SECRET_KEY ? vaultPayload : undefined)),
+          put: vi.fn(async () => {}),
+        },
+      } as never,
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ valid: false, template: null, grants: [], remainingUses: 0, expiresAt: null }), { status: 200 }),
+    );
+    try {
+      render(
+        <StatefulInviteBox
+          blindEndpointCount={2}
+          blindEndpoints={['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id']}
+        />,
+      );
+      fireEvent.change(screen.getByLabelText('Storage invite code'), { target: { value: code } });
+      fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+
+      expect(await screen.findByText('1 GiB/yr')).toBeInTheDocument();
+      expect(screen.getByText(/previous redemption ready to resume/i)).toBeInTheDocument();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      useAuthStore.setState({ agent: prevAgent });
+      fetchSpy.mockRestore();
+    }
   });
 
   it('updates onboarding decision hint cleanly across free, invite, ToS, third-party, completed, checking, and error states', () => {

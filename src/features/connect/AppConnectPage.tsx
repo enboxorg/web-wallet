@@ -131,9 +131,12 @@ import {
 } from '@/enbox/registration';
 import type { InvitePreview } from '@/lib/blind-tokens';
 import {
+  applyHeldStorageTokensToExistingWallet,
   applyOnboardingStorageFunding,
-  claimAndApplyStarterStorageForExistingWallet,
+  claimAndImportRemoteStarterStorage,
   claimRemoteStarterStorage,
+  confirmRemoteStarterStorage,
+  formatIncompleteStorageLeaseWarning,
   isMatchingValidInvitePreview,
   probeRemoteStarterStorage,
   validateStarterInviteCode,
@@ -225,6 +228,8 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   const [starterHandoffToken, setStarterHandoffToken] = useState<string | undefined>(() => getDeepLinkStarterToken());
   const [remoteStarter, setRemoteStarter] = useState<RemoteStarterStorageAvailability | null>(null);
   const [remoteProbeCheckedToken, setRemoteProbeCheckedToken] = useState<string | null>(null);
+  const [storageImportError, setStorageImportError] = useState<string | null>(null);
+  const [storageLeaseWarning, setStorageLeaseWarning] = useState<string | null>(null);
   const [starterInviteCode, setStarterInviteCode] = useState('');
   const [starterInvitePreview, setStarterInvitePreview] = useState<InvitePreview | null>(null);
   const [onboardDwnEndpoints, setOnboardDwnEndpoints] = useState<string[]>(() => [...defaultDwnEndpoints]);
@@ -634,6 +639,8 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       : { request, promise: originVerification };
     setFailedReplyMode(undefined);
     setRedirectReturnError(null);
+    setStorageImportError(null);
+    setStorageLeaseWarning(null);
     setVerificationHandshake(undefined);
     setHandshakeError(null);
     setRedirectOriginVerified(false);
@@ -657,6 +664,8 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     setIsDeepLinkCeremony(false);
     setFailedReplyMode(undefined);
     setRedirectReturnError(null);
+    setStorageImportError(null);
+    setStorageLeaseWarning(null);
     setConnectionRequest(undefined);
     setVerificationHandshake(undefined);
     setHandshakeError(null);
@@ -769,7 +778,10 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     // before this component re-renders with the fresh agent.
     const candidateAgent = useAuthStore.getState().agent;
 
+    setStorageImportError(null);
+    setStorageLeaseWarning(null);
     setPhase('authorizing');
+    let leaseWarning: string | null = null;
     try {
       const {
         agent: liveAgent,
@@ -781,25 +793,63 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
         throw new Error('This profile uses an ID type the app does not support.');
       }
 
-      // Claim & apply any incoming `?st=<handoffId>` DWN storage handoff for
-      // existing unlocked wallets before writing module/permission grants so
-      // tokens are never stranded and leases are active on East & West first.
+      // Phase 1 (durable vault import + relay /confirm) and Phase 2 (apply DWN
+      // leases) for incoming `?st=<handoffId>` handoffs on existing wallets.
+      // Never mark the handoff claimed or continue connecting if Phase 1 fails.
       if (starterHandoffToken && !starterHandoffClaimedRef.current && !isRefresh) {
         starterHandoffClaimedRef.current = true;
+        try {
+          await claimAndImportRemoteStarterStorage(liveAgent, {
+            handoffToken: starterHandoffToken,
+            onStatus: setStatusMessage,
+          });
+        } catch (storageErr) {
+          starterHandoffClaimedRef.current = false;
+          const detail = storageErr instanceof Error ? storageErr.message : 'vault write failed';
+          const msg = `Could not save your cloud storage tokens into your wallet (${detail}). Your storage was not claimed — try approving again or reconnect.`;
+          if (params.mode === 'redirect') {
+            resetConnectDecision(decisionStartedRef);
+            if (mountedRef.current) {
+              setStorageImportError(msg);
+              setStatusMessage('Authorizing...');
+              setPhase('request');
+            }
+            return;
+          }
+          throw new Error(msg);
+        }
+
+        if (mountedRef.current) {
+          setRemoteStarter(null);
+          setStarterHandoffToken(undefined);
+        }
+
+        // Phase 2: apply held tokens to East & West. Partial node failures keep
+        // remaining unspent tokens safely in Wallet's vault without rolling back
+        // the already-confirmed import, and surface a clear warning to the user.
         try {
           const profileEndpoints = await liveAgent.identity
             .getDwnEndpoints({ didUri: approveAsDid })
             .catch(() => defaultDwnEndpoints);
-          await claimAndApplyStarterStorageForExistingWallet(liveAgent, {
-            handoffToken: starterHandoffToken,
+          const applied = await applyHeldStorageTokensToExistingWallet(liveAgent, {
             ownerDid: approveAsDid,
             dwnEndpoints: profileEndpoints.length > 0 ? profileEndpoints : defaultDwnEndpoints,
             onStatus: setStatusMessage,
           });
-          setRemoteStarter(null);
-          setStarterHandoffToken(undefined);
-        } catch (storageErr) {
-          console.warn('Failed to apply incoming storage handoff during connect:', storageErr);
+          if (applied.errors.length > 0) {
+            leaseWarning = formatIncompleteStorageLeaseWarning(applied.errors);
+            if (mountedRef.current) setStorageLeaseWarning(leaseWarning);
+          }
+        } catch (leaseErr) {
+          console.warn('Failed to apply saved storage leases during connect:', leaseErr);
+          leaseWarning = formatIncompleteStorageLeaseWarning([
+            {
+              endpoint: 'your cloud storage nodes',
+              did: approveAsDid,
+              message: leaseErr instanceof Error ? leaseErr.message : 'Failed to apply storage lease',
+            },
+          ]);
+          if (mountedRef.current) setStorageLeaseWarning(leaseWarning);
         }
       }
 
@@ -893,10 +943,14 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       if (returnUrl !== undefined) {
         setRedirectReturnUrl(returnUrl);
         setPhase('connected');
-        try {
-          performRedirectNavigation(returnUrl);
-        } catch {
-          // Keep the manual Return button visible if automatic navigation is blocked.
+        // Keep the user on the Connected screen when a DWN lease could not be
+        // applied so they see the warning and can open Settings → Storage.
+        if (!leaseWarning) {
+          try {
+            performRedirectNavigation(returnUrl);
+          } catch {
+            // Keep the manual Return button visible if automatic navigation is blocked.
+          }
         }
         return;
       }
@@ -1072,20 +1126,22 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     let approvalDid: string;
     try {
       let remoteClaim: Awaited<ReturnType<typeof claimRemoteStarterStorage>> | undefined;
+      let remoteToken: string | undefined;
       if (funding.source === 'remote') {
+        remoteToken = funding.token;
         try {
           remoteClaim = await claimRemoteStarterStorage(funding.token);
-          starterHandoffClaimedRef.current = true;
-          setRemoteStarter(null);
-          setStarterHandoffToken(undefined);
         } catch (err) {
-          setRemoteStarter(null);
-          setStarterHandoffToken(undefined);
+          if (mountedRef.current) {
+            setRemoteStarter(null);
+            setRemoteProbeCheckedToken(null);
+          }
           throw err;
         }
       }
-      // Once single-use starter storage tokens have been claimed, finish creating
-      // the vault and importing them into the vault before honoring cancellation.
+      // Once starter storage tokens have been fetched, finish creating the vault
+      // and durably importing them before honoring cancellation. Confirmation
+      // (`POST /confirm`) fires strictly AFTER `importDwnStorageTokens` succeeds.
       if (!remoteClaim) throwIfRegistrationAborted(abortController.signal);
 
       const recoveryPhrase = await connectVault(vaultPassword, targetEndpoints);
@@ -1106,7 +1162,20 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
         agent: liveAgent, dwnEndpoints: targetEndpoints,
         blindEndpoints: funding.blindEndpoints,
         funding: remoteClaim
-          ? { source: 'tokens', claim: remoteClaim }
+          ? {
+              source: 'tokens',
+              claim: remoteClaim,
+              onAfterDurableImport: async () => {
+                starterHandoffClaimedRef.current = true;
+                if (mountedRef.current) {
+                  setRemoteStarter(null);
+                  setStarterHandoffToken(undefined);
+                }
+                if (remoteToken) {
+                  await confirmRemoteStarterStorage(remoteToken);
+                }
+              },
+            }
           : funding.source === 'manual' ? { source: 'invite', inviteCode: funding.inviteCode } : { source: 'none' },
         ...funding.registrationOptions,
         signal: abortController.signal,
@@ -1498,6 +1567,11 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       {phase === 'error' && (
         <div className={`animate-[fadeIn_0.3s_ease-out] px-6 py-8 lg:px-0 space-y-4 max-w-lg mx-auto w-full ${standalone ? 'flex-1 flex flex-col justify-center pb-24' : ''}`}>
           <ErrorAlert message={errorMessage} />
+          {storageLeaseWarning && (
+            <ConsentNotice tone="warning" role="status">
+              {storageLeaseWarning}
+            </ConsentNotice>
+          )}
           {isRedirectReply || failedReplyMode === 'redirect' || standalone ? (
             <Button
               variant="secondary"
@@ -1728,6 +1802,8 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
 
             <CrossDeviceSyncOptions {...crossDevice.optionsProps} />
 
+            {storageImportError && <ErrorAlert message={storageImportError} />}
+
             {onboardError && (
               <p className="text-center text-sm text-error" role="alert">
                 {onboardError}
@@ -1862,13 +1938,22 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       {/* ─── Confirmed phase ──────────────────────────────────── */}
       {phase === 'connected' && (
         <div className={`mx-auto w-full max-w-lg px-6 lg:px-0 animate-[fadeIn_0.3s_ease-out] ${standalone ? 'flex flex-1 flex-col pb-24' : ''}`}>
+          {storageLeaseWarning && (
+            <div className="pt-6">
+              <ConsentNotice tone="warning" role="status">
+                {storageLeaseWarning}
+              </ConsentNotice>
+            </div>
+          )}
           <ConsentOutcome
             tone="success"
             icon={<Check />}
             title={authenticationOnly ? 'Signed in!' : 'Connected!'}
             message={
               redirectReturnUrl
-                ? `Returning to ${displayAppName ?? redirectOriginDisplay ?? 'the app'}...`
+                ? (storageLeaseWarning
+                  ? `You can return to ${displayAppName ?? redirectOriginDisplay ?? 'the app'} now, or open Settings → Storage in Enbox Wallet to finish applying storage.`
+                  : `Returning to ${displayAppName ?? redirectOriginDisplay ?? 'the app'}...`)
                 : relayConfirmed
                   ? 'The requesting application confirmed the connection.'
                   : `You can return to ${displayAppName ?? 'the app'} now.`

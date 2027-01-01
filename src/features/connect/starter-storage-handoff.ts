@@ -5,6 +5,8 @@ import {
   DEFAULT_MINT_URL,
   fetchEndpointBlindTokenInfo,
   findNonDwnAudiences,
+  getStorageUnitBytes,
+  grantsFromBlindTokens,
   type InviteGrantItem,
   type InvitePreview,
   isDwnAudience,
@@ -13,6 +15,7 @@ import {
   parseKeyId,
   previewInvite,
   type ServerBlindTokenDescriptor,
+  STORAGE_UNIT_1GB_1YR,
   STORAGE_UNIT_50MB_1YR,
   type StorageGrantsSummary,
   summarizeStorageGrants,
@@ -26,8 +29,10 @@ import {
 } from '@/lib/dwn-gate';
 import { DEFAULT_DWN_ENDPOINTS, normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
 import {
+  type BlindTokenVaultAgent,
   type BlindTokenVaultSummary,
   claimAndStoreInvite,
+  getPendingInviteRedemption,
   getReusablePendingRegistrationEndpoints,
   getVaultSummary,
   importDwnStorageTokens,
@@ -51,6 +56,10 @@ export interface StarterStorageClaimResult {
   tokens: BlindToken[];
 }
 
+export interface OpenerStarterStorageClaimResult extends StarterStorageClaimResult {
+  requestId: string;
+}
+
 export interface RemoteStarterStorageAvailability {
   handoffId: string;
   apiBase: string;
@@ -63,7 +72,16 @@ export interface RemoteStarterStorageAvailability {
 
 export type OnboardingStorageFundingInput =
   | { source: 'none' }
-  | { source: 'tokens'; claim: StarterStorageClaimResult }
+  | {
+      source: 'tokens';
+      claim: StarterStorageClaimResult;
+      /**
+       * Invoked strictly AFTER durable `importDwnStorageTokens` succeeds.
+       * Failures are swallowed (fail-soft) so post-save confirmation hiccups
+       * never roll back saved vault tokens.
+       */
+      onAfterDurableImport?: () => Promise<boolean | void> | boolean | void;
+    }
   | { source: 'invite'; inviteCode: string };
 
 export const DEFAULT_STARTER_HANDOFF_API_BASE = 'https://private-api.briand.app';
@@ -199,7 +217,7 @@ export function isMatchingValidInvitePreview(
   },
 ): boolean {
   const trimmed = inviteCode.trim();
-  if (!trimmed || !preview?.valid || preview.remainingUses <= 0) {
+  if (!trimmed || !preview?.valid || (preview.remainingUses <= 0 && !preview.resumable)) {
     return false;
   }
   if (preview.checkedCode !== trimmed) {
@@ -218,6 +236,9 @@ export function isMatchingValidInvitePreview(
 /**
  * Validates a manual storage invite code against the configured blind-token
  * endpoints, refusing to accept invites that include non-DWN app benefits.
+ * When `agent` is provided and a matching prepared blind batch is saved in the
+ * vault within Mint's 5-minute replay window, allows resuming it cleanly even
+ * if `/v1/invites/info` now reports zero remaining uses.
  */
 export async function validateStarterInviteCode(params: {
   inviteCode: string;
@@ -226,6 +247,8 @@ export async function validateStarterInviteCode(params: {
   cachedPreview?: InvitePreview | null;
   mintUrl?: string;
   fetchFn?: typeof fetch;
+  agent?: BlindTokenVaultAgent | null;
+  nowMs?: number;
 }): Promise<{ inviteCode: string; preview: InvitePreview }> {
   const trimmed = params.inviteCode.trim();
   if (!trimmed) {
@@ -239,8 +262,43 @@ export async function validateStarterInviteCode(params: {
   ) {
     return { inviteCode: trimmed, preview: params.cachedPreview! };
   }
+
+  const resolvedMintUrl = params.mintUrl ?? DEFAULT_MINT_URL;
+  if (params.agent) {
+    const pending = await getPendingInviteRedemption(params.agent, trimmed, {
+      mintUrl: resolvedMintUrl,
+      nowMs: params.nowMs,
+    });
+    if (pending) {
+      const normalized = normalizeInviteGrants(pending.grants);
+      const grants = normalized.length > 0
+        ? normalized
+        : grantsFromBlindTokens(pending.states.map((s) => ({ kid: s.kid })));
+      const nonDwn = findNonDwnAudiences(grants);
+      if (nonDwn.length > 0) {
+        throw new NonDwnInviteError(nonDwn);
+      }
+      if (!inviteGrantsCoverDescriptors(grants, params.blindDescriptors, params.requiredEndpoints)) {
+        throw new Error('This storage invite does not include storage tokens for all selected cloud nodes.');
+      }
+      return {
+        inviteCode: trimmed,
+        preview: {
+          valid: true,
+          resumable: true,
+          template: pending.template ?? null,
+          ...(pending.label !== undefined ? { label: pending.label } : {}),
+          grants,
+          remainingUses: 0,
+          expiresAt: null,
+          checkedCode: trimmed,
+        },
+      };
+    }
+  }
+
   const preview = await previewInvite({
-    mintUrl: params.mintUrl ?? DEFAULT_MINT_URL,
+    mintUrl: resolvedMintUrl,
     inviteCode: trimmed,
     fetchFn: params.fetchFn,
   });
@@ -275,6 +333,7 @@ export async function claimInviteForMissingEndpoints(params: {
     blindDescriptors: params.blindDescriptors,
     requiredEndpoints: needed.missingEndpoints,
     cachedPreview: params.cachedPreview,
+    agent: params.agent,
   });
   const claimed = await claimAndStoreInvite(params.agent, {
     mintUrl: DEFAULT_MINT_URL,
@@ -401,6 +460,87 @@ export async function registerAgentDidForOnboarding(params: {
   }
 }
 
+/**
+ * Phase 1 durable import: persists claimed DWN storage tokens into the encrypted
+ * wallet vault and invokes `onAfterDurableImport` (e.g. relay `/confirm` or opener
+ * `enbox:starter-storage-confirmed`) STRICTLY AFTER `importDwnStorageTokens` succeeds.
+ * Never confirms if vault persistence fails; post-save confirmation errors fail soft.
+ */
+export async function importStarterClaimToVault(
+  agent: EnboxAgent,
+  params: {
+    claim: StarterStorageClaimResult;
+    fetchFn?: typeof fetch;
+    onStatus?: (message: string) => void;
+    onAfterDurableImport?: () => Promise<boolean | void> | boolean | void;
+  },
+): Promise<{
+  imported: Awaited<ReturnType<typeof importDwnStorageTokens>>;
+  confirmed: boolean;
+}> {
+  params.onStatus?.('Importing cloud storage tokens...');
+  const imported = await importDwnStorageTokens(agent, {
+    tokens: params.claim.tokens,
+    mintUrl: params.claim.mintUrl || DEFAULT_MINT_URL,
+    fetchFn: params.fetchFn,
+  });
+
+  let confirmed = false;
+  if (params.onAfterDurableImport) {
+    try {
+      const result = await params.onAfterDurableImport();
+      confirmed = result !== false;
+    } catch {
+      confirmed = false;
+    }
+  }
+
+  return { imported, confirmed };
+}
+
+/**
+ * Phase 1 for `?st=<handoffId>` remote handoffs: reads the handoff bundle, durably
+ * imports tokens into the encrypted wallet vault, and ONLY AFTER vault persistence
+ * succeeds sends `POST /api/onboarding/storage-handoff/:id/confirm` (fail-soft).
+ */
+export async function claimAndImportRemoteStarterStorage(
+  agent: EnboxAgent,
+  params: {
+    handoffToken: string;
+    fetchFn?: typeof fetch;
+    onStatus?: (message: string) => void;
+  },
+): Promise<{
+  claim: StarterStorageClaimResult;
+  imported: Awaited<ReturnType<typeof importDwnStorageTokens>>;
+  confirmed: boolean;
+}> {
+  params.onStatus?.('Claiming cloud storage handoff...');
+  const claim = await claimRemoteStarterStorage(params.handoffToken, params.fetchFn);
+  const { imported, confirmed } = await importStarterClaimToVault(agent, {
+    claim,
+    fetchFn: params.fetchFn,
+    onStatus: params.onStatus,
+    onAfterDurableImport: () => confirmRemoteStarterStorage(params.handoffToken, params.fetchFn),
+  });
+  return { claim, imported, confirmed };
+}
+
+/** Formats a clear, app-agnostic warning when durable vault import succeeded but one or more DWN leases failed. */
+export function formatIncompleteStorageLeaseWarning(
+  errors: ReadonlyArray<{ endpoint: string; did: string; message: string }>,
+): string {
+  const hosts = [...new Set(errors.map((entry) => {
+    try {
+      return new URL(entry.endpoint).host;
+    } catch {
+      return entry.endpoint;
+    }
+  }).filter(Boolean))];
+  const nodePart = hosts.length > 0 ? ` on ${hosts.join(', ')}` : '';
+  return `Your storage tokens were saved in your wallet, but activating storage${nodePart} did not finish. Open Settings → Storage in Enbox Wallet to finish applying them.`;
+}
+
 /** Imports or claims typed DWN storage tokens and registers the agent sync DID. */
 export async function applyOnboardingStorageFunding(params: {
   agent: EnboxAgent;
@@ -416,13 +556,14 @@ export async function applyOnboardingStorageFunding(params: {
   const { agent, blindEndpoints, funding, onStatus, signal, fetchFn } = params;
 
   if (funding.source === 'tokens') {
-    // Always persist already-claimed DWN storage tokens into the vault before
-    // honoring cancellation so single-use starter tokens are never discarded.
-    onStatus?.('Importing cloud storage tokens...');
-    await importDwnStorageTokens(agent, {
-      tokens: funding.claim.tokens,
-      mintUrl: funding.claim.mintUrl || DEFAULT_MINT_URL,
+    // Always persist already-claimed DWN storage tokens into the vault (and confirm
+    // strictly after durable save) before honoring cancellation so starter tokens
+    // are never discarded.
+    await importStarterClaimToVault(agent, {
+      claim: funding.claim,
       fetchFn,
+      onStatus,
+      onAfterDurableImport: funding.onAfterDurableImport,
     });
     throwIfRegistrationAborted(signal);
   } else if (funding.source === 'invite' && (blindEndpoints === undefined || blindEndpoints.length > 0)) {
@@ -455,16 +596,38 @@ export interface ApplyExistingWalletStorageResult {
   errors: Array<{ endpoint: string; did: string; message: string }>;
 }
 
+function getHeldUnitCount(
+  summary: BlindTokenVaultSummary | null,
+  audience: string,
+  unit: string,
+): number {
+  if (!summary) return 0;
+  return (
+    summary.serviceTokensByUnit[audience]?.[unit]
+    ?? summary.serviceTokensByAudience[audience]?.byUnit[unit]
+    ?? 0
+  );
+}
+
+function getUnitBytesForDescriptor(
+  descriptor: ServerBlindTokenDescriptor,
+  unit: string,
+): number {
+  return descriptor.units.find((u) => u.unit === unit)?.bytes ?? getStorageUnitBytes(unit);
+}
+
 /**
- * Applies held DWN storage tokens in `vault.serviceTokens` to an existing unlocked
- * wallet's profile (`ownerDid`, preferring `storage-1gb-1yr` then `storage-50mb-1yr`)
- * and wallet sync identity (`agentDid`, redeeming companion `storage-50mb-1yr` tokens)
- * across all matching blind-token endpoints (e.g. East & West).
+ * Phase 2: Applies held DWN storage tokens in `vault.serviceTokens` to an existing
+ * unlocked wallet's primary profile (`ownerDid`, strictly `storage-1gb-1yr`, never
+ * consuming `storage-50mb-1yr` and never applying `1 GiB` to `agentDid`) and wallet
+ * sync identity (`agentDid`, strictly `storage-50mb-1yr`) across all matching
+ * blind-token endpoints (e.g. East & West). Already-completed roles are skipped
+ * cleanly on retry.
  */
 export async function applyHeldStorageTokensToExistingWallet(
   agent: EnboxAgent,
   params: {
-    ownerDid: string;
+    ownerDid?: string;
     dwnEndpoints?: readonly string[];
     descriptorsByEndpoint?: Readonly<Record<string, ServerBlindTokenDescriptor>>;
     fetchFn?: typeof fetch;
@@ -472,19 +635,22 @@ export async function applyHeldStorageTokensToExistingWallet(
     onStatus?: (message: string) => void;
   },
 ): Promise<ApplyExistingWalletStorageResult> {
-  const { ownerDid, fetchFn, signal, onStatus } = params;
+  const { fetchFn, signal, onStatus } = params;
   const rawEndpoints = params.dwnEndpoints && params.dwnEndpoints.length > 0
     ? params.dwnEndpoints
     : DEFAULT_DWN_ENDPOINTS;
   const endpoints = [...new Set(rawEndpoints.map(normalizeDwnEndpoint))];
   const agentDid = agent.agentDid?.uri;
+  const primaryOwnerDid = params.ownerDid && params.ownerDid !== agentDid ? params.ownerDid : undefined;
 
   const appliedOwner: AppliedLeaseEntry[] = [];
   const appliedAgent: AppliedLeaseEntry[] = [];
   const errors: Array<{ endpoint: string; did: string; message: string }> = [];
 
-  const pendingOwnerEndpoints = await getReusablePendingRegistrationEndpoints(agent, ownerDid);
-  const pendingAgentEndpoints = agentDid && agentDid !== ownerDid
+  const pendingOwnerEndpoints = primaryOwnerDid
+    ? await getReusablePendingRegistrationEndpoints(agent, primaryOwnerDid)
+    : new Set<string>();
+  const pendingAgentEndpoints = agentDid
     ? await getReusablePendingRegistrationEndpoints(agent, agentDid)
     : new Set<string>();
 
@@ -498,90 +664,143 @@ export async function applyHeldStorageTokensToExistingWallet(
           const validated = validateBlindTokenDescriptor(info.blindToken, endpoint);
           if (validated.ok) descriptor = validated.descriptor;
         }
-      } catch {
+      } catch (err) {
+        const summaryOnError = await getVaultSummary(agent).catch(() => null);
+        if (
+          (summaryOnError?.totalServiceTokenCount ?? 0) > 0
+          || pendingOwnerEndpoints.has(endpoint)
+          || pendingAgentEndpoints.has(endpoint)
+        ) {
+          errors.push({
+            endpoint,
+            did: primaryOwnerDid ?? agentDid ?? '',
+            message: err instanceof Error ? err.message : 'Unable to reach storage endpoint',
+          });
+        }
         continue;
       }
     }
     if (!descriptor) continue;
 
-    // 1. Apply primary storage token (1 GiB preferred, fallback 50 MiB) to ownerDid.
-    const summaryBeforeOwner = await getVaultSummary(agent).catch(() => null);
-    const heldForAud = summaryBeforeOwner?.serviceTokensByAudience[descriptor.audience];
-    if (pendingOwnerEndpoints.has(endpoint)) {
-      try {
-        onStatus?.('Completing cloud storage registration...');
-        await ensureRegistrationForDids(agent, [endpoint], [ownerDid], {
-          serverInfoByEndpoint: {
-            [endpoint]: { registrationRequirements: ['blind-token-v1'], blindToken: descriptor } as never,
-          },
-          signal,
-        });
-      } catch (err) {
-        errors.push({
-          endpoint,
-          did: ownerDid,
-          message: err instanceof Error ? err.message : 'Failed to complete pending registration',
-        });
-      }
-    } else if (heldForAud && heldForAud.count > 0) {
-      try {
-        onStatus?.('Applying cloud storage lease...');
-        const redeemed = await redeemStorageTokenForDid(agent, {
-          did: ownerDid,
-          endpoint,
-          descriptor,
-          fetchFn,
-          signal,
-        });
-        appliedOwner.push({
-          endpoint,
-          did: ownerDid,
-          unit: redeemed.unit,
-          grantedBytes: redeemed.grantedBytes,
-        });
-      } catch (err) {
-        errors.push({
-          endpoint,
-          did: ownerDid,
-          message: err instanceof Error ? err.message : 'Failed to apply storage lease',
-        });
+    // 1. Primary profile (`ownerDid`, strictly !== `agentDid`): strictly 1 GiB unit.
+    // Never fall back to consuming a 50 MiB sync token for the primary profile.
+    if (primaryOwnerDid) {
+      if (pendingOwnerEndpoints.has(endpoint)) {
+        try {
+          onStatus?.('Completing cloud storage registration...');
+          await ensureRegistrationForDids(agent, [endpoint], [primaryOwnerDid], {
+            serverInfoByEndpoint: {
+              [endpoint]: { registrationRequirements: ['blind-token-v1'], blindToken: descriptor } as never,
+            },
+            preferredStorageUnit: STORAGE_UNIT_1GB_1YR,
+            strictStorageUnit: true,
+            signal,
+          });
+          appliedOwner.push({
+            endpoint,
+            did: primaryOwnerDid,
+            unit: STORAGE_UNIT_1GB_1YR,
+            grantedBytes: getUnitBytesForDescriptor(descriptor, STORAGE_UNIT_1GB_1YR),
+          });
+        } catch (err) {
+          errors.push({
+            endpoint,
+            did: primaryOwnerDid,
+            message: err instanceof Error ? err.message : 'Failed to complete pending registration',
+          });
+        }
+      } else {
+        const summaryBeforeOwner = await getVaultSummary(agent).catch(() => null);
+        const owner1GbCount = getHeldUnitCount(summaryBeforeOwner, descriptor.audience, STORAGE_UNIT_1GB_1YR);
+        if (owner1GbCount > 0) {
+          try {
+            onStatus?.('Applying cloud storage lease...');
+            const redeemed = await redeemStorageTokenForDid(agent, {
+              did: primaryOwnerDid,
+              endpoint,
+              descriptor,
+              preferredUnit: STORAGE_UNIT_1GB_1YR,
+              strictUnit: true,
+              fetchFn,
+              signal,
+            });
+            appliedOwner.push({
+              endpoint,
+              did: primaryOwnerDid,
+              unit: redeemed.unit,
+              grantedBytes: redeemed.grantedBytes,
+            });
+          } catch (err) {
+            errors.push({
+              endpoint,
+              did: primaryOwnerDid,
+              message: err instanceof Error ? err.message : 'Failed to apply storage lease',
+            });
+          }
+        }
       }
     }
 
-    // 2. Apply companion 50 MiB sync storage token to agentDid if still held.
-    if (agentDid && agentDid !== ownerDid && !pendingAgentEndpoints.has(endpoint)) {
-      const summaryBeforeAgent = await getVaultSummary(agent).catch(() => null);
-      const syncCount = summaryBeforeAgent?.serviceTokensByUnit[descriptor.audience]?.[STORAGE_UNIT_50MB_1YR] ?? 0;
-      if (syncCount > 0) {
+    // 2. Sync identity (`agentDid`): strictly 50 MiB sync unit (both pending and held).
+    if (agentDid) {
+      if (pendingAgentEndpoints.has(endpoint)) {
         try {
-          const redeemed = await redeemStorageTokenForDid(agent, {
-            did: agentDid,
-            endpoint,
-            descriptor,
-            preferredUnit: STORAGE_UNIT_50MB_1YR,
-            strictUnit: true,
-            fetchFn,
+          onStatus?.('Completing sync storage registration...');
+          await ensureRegistrationForDids(agent, [endpoint], [agentDid], {
+            serverInfoByEndpoint: {
+              [endpoint]: { registrationRequirements: ['blind-token-v1'], blindToken: descriptor } as never,
+            },
+            preferredStorageUnit: STORAGE_UNIT_50MB_1YR,
+            strictStorageUnit: true,
             signal,
           });
           appliedAgent.push({
             endpoint,
             did: agentDid,
-            unit: redeemed.unit,
-            grantedBytes: redeemed.grantedBytes,
+            unit: STORAGE_UNIT_50MB_1YR,
+            grantedBytes: getUnitBytesForDescriptor(descriptor, STORAGE_UNIT_50MB_1YR),
           });
         } catch (err) {
           errors.push({
             endpoint,
             did: agentDid,
-            message: err instanceof Error ? err.message : 'Failed to apply sync storage lease',
+            message: err instanceof Error ? err.message : 'Failed to complete pending sync registration',
           });
+        }
+      } else {
+        const summaryBeforeAgent = await getVaultSummary(agent).catch(() => null);
+        const syncCount = getHeldUnitCount(summaryBeforeAgent, descriptor.audience, STORAGE_UNIT_50MB_1YR);
+        if (syncCount > 0) {
+          try {
+            const redeemed = await redeemStorageTokenForDid(agent, {
+              did: agentDid,
+              endpoint,
+              descriptor,
+              preferredUnit: STORAGE_UNIT_50MB_1YR,
+              strictUnit: true,
+              fetchFn,
+              signal,
+            });
+            appliedAgent.push({
+              endpoint,
+              did: agentDid,
+              unit: redeemed.unit,
+              grantedBytes: redeemed.grantedBytes,
+            });
+          } catch (err) {
+            errors.push({
+              endpoint,
+              did: agentDid,
+              message: err instanceof Error ? err.message : 'Failed to apply sync storage lease',
+            });
+          }
         }
       }
     }
   }
 
-  if (appliedOwner.length > 0) {
-    await agent.sync?.refreshIdentityRouting?.(ownerDid).catch(() => {});
+  if (appliedOwner.length > 0 && primaryOwnerDid) {
+    await agent.sync?.refreshIdentityRouting?.(primaryOwnerDid).catch(() => {});
   }
   if (appliedAgent.length > 0 && agentDid) {
     await agent.sync?.refreshIdentityRouting?.(agentDid).catch(() => {});
@@ -590,12 +809,18 @@ export async function applyHeldStorageTokensToExistingWallet(
   return { appliedOwner, appliedAgent, errors };
 }
 
-/** Imports an already-claimed starter storage bundle and applies leases for an existing unlocked wallet. */
+/**
+ * Phase 1 (durable vault import + optional confirmation) followed by Phase 2
+ * (apply DWN leases) for an already-claimed starter storage bundle on an existing
+ * unlocked wallet.
+ */
 export async function applyStarterClaimToExistingWallet(
   agent: EnboxAgent,
   params: {
-    claim: StarterStorageClaimResult;
-    ownerDid: string;
+    claim: StarterStorageClaimResult | OpenerStarterStorageClaimResult;
+    ownerDid?: string;
+    openerOrigin?: string;
+    onAfterDurableImport?: () => Promise<boolean | void> | boolean | void;
     dwnEndpoints?: readonly string[];
     descriptorsByEndpoint?: Readonly<Record<string, ServerBlindTokenDescriptor>>;
     fetchFn?: typeof fetch;
@@ -604,13 +829,22 @@ export async function applyStarterClaimToExistingWallet(
   },
 ): Promise<{
   imported: Awaited<ReturnType<typeof importDwnStorageTokens>>;
+  confirmed: boolean;
   applied: ApplyExistingWalletStorageResult;
 }> {
-  params.onStatus?.('Importing cloud storage tokens...');
-  const imported = await importDwnStorageTokens(agent, {
-    tokens: params.claim.tokens,
-    mintUrl: params.claim.mintUrl || DEFAULT_MINT_URL,
+  const openerRequestId = 'requestId' in params.claim && typeof params.claim.requestId === 'string'
+    ? params.claim.requestId
+    : undefined;
+  const onAfterDurableImport = params.onAfterDurableImport
+    ?? (params.openerOrigin && openerRequestId
+      ? () => confirmOpenerStarterStorage(params.openerOrigin!, openerRequestId)
+      : undefined);
+
+  const { imported, confirmed } = await importStarterClaimToVault(agent, {
+    claim: params.claim,
     fetchFn: params.fetchFn,
+    onStatus: params.onStatus,
+    onAfterDurableImport,
   });
   const applied = await applyHeldStorageTokensToExistingWallet(agent, {
     ownerDid: params.ownerDid,
@@ -620,15 +854,19 @@ export async function applyStarterClaimToExistingWallet(
     signal: params.signal,
     onStatus: params.onStatus,
   });
-  return { imported, applied };
+  return { imported, confirmed, applied };
 }
 
-/** Claims a `?st=<handoffId>` handoff, imports tokens into `vault.serviceTokens`, and applies leases on an existing unlocked wallet. */
+/**
+ * Claims a `?st=<handoffId>` handoff, durably imports tokens into `vault.serviceTokens`,
+ * confirms with the relay ONLY after durable vault save, and then applies leases on an
+ * existing unlocked wallet.
+ */
 export async function claimAndApplyStarterStorageForExistingWallet(
   agent: EnboxAgent,
   params: {
     handoffToken: string;
-    ownerDid: string;
+    ownerDid?: string;
     dwnEndpoints?: readonly string[];
     descriptorsByEndpoint?: Readonly<Record<string, ServerBlindTokenDescriptor>>;
     fetchFn?: typeof fetch;
@@ -638,12 +876,15 @@ export async function claimAndApplyStarterStorageForExistingWallet(
 ): Promise<{
   claim: StarterStorageClaimResult;
   imported: Awaited<ReturnType<typeof importDwnStorageTokens>>;
+  confirmed: boolean;
   applied: ApplyExistingWalletStorageResult;
 }> {
-  params.onStatus?.('Claiming cloud storage handoff...');
-  const claim = await claimRemoteStarterStorage(params.handoffToken, params.fetchFn);
-  const { imported, applied } = await applyStarterClaimToExistingWallet(agent, {
-    claim,
+  const { claim, imported, confirmed } = await claimAndImportRemoteStarterStorage(agent, {
+    handoffToken: params.handoffToken,
+    fetchFn: params.fetchFn,
+    onStatus: params.onStatus,
+  });
+  const applied = await applyHeldStorageTokensToExistingWallet(agent, {
     ownerDid: params.ownerDid,
     dwnEndpoints: params.dwnEndpoints,
     descriptorsByEndpoint: params.descriptorsByEndpoint,
@@ -651,7 +892,7 @@ export async function claimAndApplyStarterStorageForExistingWallet(
     signal: params.signal,
     onStatus: params.onStatus,
   });
-  return { claim, imported, applied };
+  return { claim, imported, confirmed, applied };
 }
 
 /**
@@ -769,7 +1010,7 @@ export function claimOpenerStarterStorage(
   blindTokenEndpoints: number,
   timeoutMs = 20_000,
   signal?: AbortSignal,
-): Promise<StarterStorageClaimResult> {
+): Promise<OpenerStarterStorageClaimResult> {
   if (signal?.aborted) {
     return Promise.reject(new Error('Starter storage claim was cancelled.'));
   }
@@ -820,7 +1061,7 @@ export function claimOpenerStarterStorage(
       if (data.type !== 'enbox:starter-storage-tokens') return;
       cleanup();
       try {
-        resolve(parseStarterClaimPayload(data));
+        resolve({ ...parseStarterClaimPayload(data), requestId });
       } catch (err) {
         reject(err instanceof Error ? err : new Error('No valid DWN storage tokens were received from the app.'));
       }
@@ -842,6 +1083,37 @@ export function claimOpenerStarterStorage(
       reject(err instanceof Error ? err : new Error('Failed to request starter storage tokens.'));
     }
   });
+}
+
+/**
+ * Notifies the opener app that the claimed DWN storage tokens have been durably
+ * imported into the encrypted wallet vault. Fails soft if the opener is gone.
+ */
+export function confirmOpenerStarterStorage(
+  targetOrigin: string,
+  requestId: string,
+): boolean {
+  if (
+    typeof window === 'undefined'
+    || !window.opener
+    || !targetOrigin
+    || !isValidTargetOrigin(targetOrigin)
+    || !requestId
+  ) {
+    return false;
+  }
+  try {
+    window.opener.postMessage(
+      {
+        type: 'enbox:starter-storage-confirmed',
+        requestId,
+      },
+      targetOrigin,
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function probeRemoteStarterStorage(
@@ -904,4 +1176,34 @@ export async function claimRemoteStarterStorage(
   }
   const data = await response.json() as Record<string, unknown> | null;
   return parseStarterClaimPayload(data);
+}
+
+/**
+ * Confirms durable vault import for a `?st=<handoffId>` handoff with the relay.
+ * Retries once on transient network or 5xx/408/429 responses and fails soft so
+ * a post-save confirmation hiccup never rolls back saved vault tokens.
+ */
+export async function confirmRemoteStarterStorage(
+  token: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<boolean> {
+  const parsed = parseStarterHandoffToken(token);
+  if (!parsed) return false;
+  const url = `${parsed.apiBase}/api/onboarding/storage-handoff/${encodeURIComponent(parsed.handoffId)}/confirm`;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await fetchFn(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (response.ok) return true;
+      if (response.status < 500 && response.status !== 408 && response.status !== 429) {
+        return false;
+      }
+    } catch {
+      // Retry once on transient network failure, then fail soft.
+    }
+  }
+  return false;
 }
