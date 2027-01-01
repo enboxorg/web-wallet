@@ -16,10 +16,8 @@ import {
 import {
   BLIND_TOKENS_SECRET_KEY,
   claimAndStoreInvite,
-  countAvailableTokensForEndpoint,
   getPendingInviteRedemption,
   getVaultSummary,
-  hasTokensForEndpoint,
   importDwnStorageTokens,
   loadBlindTokenVault,
   PENDING_INVITE_REPLAY_WINDOW_MS,
@@ -27,6 +25,14 @@ import {
   redeemStorageTokenForDid,
   saveBlindTokenVault,
 } from '../blind-token-vault';
+
+async function countAudienceTokens(
+  agent: Parameters<typeof getVaultSummary>[0],
+  audience: string,
+): Promise<number> {
+  const summary = await getVaultSummary(agent);
+  return summary.serviceTokensByAudience[audience]?.count ?? 0;
+}
 
 function createMemorySecretAgent() {
   const store = new Map<string, Uint8Array>();
@@ -123,11 +129,11 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
     backend = await makeBackendMock();
   }, 30_000);
 
-  it('returns false from hasTokensForEndpoint when agent.secrets is absent', async () => {
+  it('returns an empty summary from getVaultSummary when agent.secrets is absent', async () => {
     const bareAgent = { agentDid: { uri: 'did:dht:agent' } };
-    expect(
-      await hasTokensForEndpoint(bareAgent, backend.eastDescriptor),
-    ).toBe(false);
+    const summary = await getVaultSummary(bareAgent);
+    expect(summary.totalServiceTokenCount).toBe(0);
+    expect(summary.serviceTokensByAudience).toEqual({});
   });
 
   it('claims a 4-token dwn-storage-1gb-1yr invite in 1 RT, prefers 1gb for ownerDid and 50mb for agentDid, retains on 503, and clears 409', async () => {
@@ -197,7 +203,7 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
     expect(claimed.addedCount).toBe(4);
     expect(claimed.summary.totalServiceTokenCount).toBe(4);
     expect(agent._store.has(BLIND_TOKENS_SECRET_KEY)).toBe(true);
-    expect(await countAvailableTokensForEndpoint(agent, eastDescriptor)).toBe(2);
+    expect(await countAudienceTokens(agent, eastDescriptor.audience)).toBe(2);
 
     // Pending invite redemption state must be wiped atomically after saving unblinded tokens.
     const savedVault = await loadBlindTokenVault(agent);
@@ -213,7 +219,7 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
       }),
     ).rejects.toThrow(/503/);
     expect(seenKids[0]).toBe('dwn-cf-east:storage-1gb-1yr:2026-Q4');
-    expect(await countAvailableTokensForEndpoint(agent, eastDescriptor)).toBe(2);
+    expect(await countAudienceTokens(agent, eastDescriptor.audience)).toBe(2);
 
     // Retry succeeds on 200 OK with storage-1gb-1yr and removes only the spent 1gb token.
     dwnMode = 'ok';
@@ -225,7 +231,7 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
     });
     expect(ownerRes.unit).toBe(STORAGE_UNIT_1GB_1YR);
     expect(ownerRes.grantedBytes).toBe(1024 ** 3);
-    expect(await countAvailableTokensForEndpoint(agent, eastDescriptor)).toBe(1);
+    expect(await countAudienceTokens(agent, eastDescriptor.audience)).toBe(1);
 
     // Remaining token is storage-50mb-1yr -> 409 removes dead token cleanly.
     dwnMode = 'conflict409';
@@ -239,7 +245,7 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
         fetchFn: fetchMock as unknown as typeof fetch,
       }),
     ).rejects.toThrow(/409/);
-    expect(await countAvailableTokensForEndpoint(agent, eastDescriptor)).toBe(0);
+    expect(await countAudienceTokens(agent, eastDescriptor.audience)).toBe(0);
   }, 30_000);
 
   it('persists PreparedBlindState inside encrypted vault across dropped redeem and replays identical outputs on retry', async () => {
@@ -341,7 +347,7 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
     const signToken = async (aud: string, unit: string) => {
       const kid = formatKeyId(aud, unit, '2026-Q4');
       const kp = rsaKeys.get(kid)!;
-      const msg = crypto.getRandomValues(new Uint8Array(32));
+      const msg = suite.prepare(crypto.getRandomValues(new Uint8Array(32)));
       const blindReq = await suite.blind(kp.publicKey, msg);
       const blindSig = await suite.blindSign(kp.privateKey, blindReq.blindedMsg);
       const sig = await suite.finalize(kp.publicKey, msg, blindSig, blindReq.inv);
@@ -566,7 +572,7 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
     // Importing typed v2 DWN storage tokens writes to v2 namespace and succeeds.
     const kid = formatKeyId('dwn-cf-east', STORAGE_UNIT_1GB_1YR, '2026-Q4');
     const kp = rsaKeys.get(kid)!;
-    const msg = crypto.getRandomValues(new Uint8Array(32));
+    const msg = suite.prepare(crypto.getRandomValues(new Uint8Array(32)));
     const blindReq = await suite.blind(kp.publicKey, msg);
     const blindSig = await suite.blindSign(kp.privateKey, blindReq.blindedMsg);
     const sig = await suite.finalize(kp.publicKey, msg, blindSig, blindReq.inv);
@@ -714,7 +720,7 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
         fetchFn: fetchMock as unknown as typeof fetch,
       }),
     ).rejects.toMatchObject({ status: 409, code: 'TokenReservationPending' });
-    expect(await countAvailableTokensForEndpoint(agent, backend.eastDescriptor)).toBe(2);
+    expect(await countAudienceTokens(agent, backend.eastDescriptor.audience)).toBe(2);
 
     // Retry immediately succeeds once reservation clears.
     mode = 'ok';
@@ -725,7 +731,7 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
       fetchFn: fetchMock as unknown as typeof fetch,
     });
     expect(retried.grantedBytes).toBe(1024 ** 3);
-    expect(await countAvailableTokensForEndpoint(agent, backend.eastDescriptor)).toBe(1);
+    expect(await countAudienceTokens(agent, backend.eastDescriptor.audience)).toBe(1);
 
     // 409 TokenAlreadySpent deletes the spent token cleanly.
     mode = 'spent';
@@ -737,7 +743,7 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
         fetchFn: fetchMock as unknown as typeof fetch,
       }),
     ).rejects.toMatchObject({ status: 409, code: 'TokenAlreadySpent' });
-    expect(await countAvailableTokensForEndpoint(agent, backend.eastDescriptor)).toBe(0);
+    expect(await countAudienceTokens(agent, backend.eastDescriptor.audience)).toBe(0);
   });
 
   it('clears pendingInviteRedemptions on definitive 4xx rejection and prunes expired >5m batches on claimAndStoreInvite load', async () => {
@@ -808,5 +814,218 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
       }),
     ).rejects.toThrow(/invalid, exhausted, or expired/i);
     expect((await loadBlindTokenVault(agent)).pendingInviteRedemptions).toBeUndefined();
+  });
+
+  it('rejects untrusted mintUrl, forged RSABSSA signatures, and failed JWKS fetches without modifying vault.mintUrl or serviceTokens', async () => {
+    const agent = createMemorySecretAgent();
+    const { config, suite, rsaKeys } = backend;
+    const kid = formatKeyId('dwn-cf-east', STORAGE_UNIT_1GB_1YR, '2026-Q4');
+    const kp = rsaKeys.get(kid)!;
+
+    const makeValidToken = async () => {
+      const msg = suite.prepare(crypto.getRandomValues(new Uint8Array(32)));
+      const { blindedMsg, inv } = await suite.blind(kp.publicKey, msg);
+      const blindSig = await suite.blindSign(kp.privateKey, blindedMsg);
+      const sig = await suite.finalize(kp.publicKey, msg, blindSig, inv);
+      return { kid, msg: toBase64Url(msg), sig: toBase64Url(sig) };
+    };
+
+    const validToken = await makeValidToken();
+
+    // 1. Untrusted mintUrl rejected BEFORE fetch or vault write; vault.mintUrl stays DEFAULT_MINT_URL.
+    const spyFetch = vi.fn(async () => new Response(JSON.stringify(config), { status: 200 }));
+    await expect(
+      importDwnStorageTokens(agent, {
+        tokens: [validToken],
+        mintUrl: 'https://attacker-mint.example',
+        fetchFn: spyFetch as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/Untrusted storage mint URL/i);
+    expect(spyFetch).not.toHaveBeenCalled();
+    expect(agent._store.has(BLIND_TOKENS_SECRET_KEY)).toBe(false);
+    expect((await loadBlindTokenVault(agent)).mintUrl).toBe('https://mint.enbox.id');
+
+    // 2. Failed Mint JWKS fetch fails closed (never persists unverified tokens).
+    const failFetch = vi.fn(async () => new Response('upstream error', { status: 503 }));
+    await expect(
+      importDwnStorageTokens(agent, {
+        tokens: [validToken],
+        mintUrl: 'https://mint.enbox.id',
+        fetchFn: failFetch as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/503/);
+    expect(agent._store.has(BLIND_TOKENS_SECRET_KEY)).toBe(false);
+
+    // 3. Forged / invalid RSABSSA signature rejected (even when paired with a valid token in the same batch).
+    const badSig = fromBase64Url(validToken.sig);
+    badSig[0] = (badSig[0]! ^ 0xff) & 0xff;
+    const forgedToken = { ...validToken, sig: toBase64Url(badSig) };
+    const okConfigFetch = vi.fn(async () => new Response(JSON.stringify(config), { status: 200 }));
+    await expect(
+      importDwnStorageTokens(agent, {
+        tokens: [validToken, forgedToken],
+        mintUrl: 'https://mint.enbox.id',
+        fetchFn: okConfigFetch as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/InvalidSignature/);
+    expect(agent._store.has(BLIND_TOKENS_SECRET_KEY)).toBe(false);
+
+    // 4. Expired redeemBefore rejected before writing to vault.
+    await expect(
+      importDwnStorageTokens(agent, {
+        tokens: [validToken],
+        mintUrl: 'https://mint.enbox.id',
+        fetchFn: okConfigFetch as unknown as typeof fetch,
+        nowMs: Date.parse('2029-01-01T00:00:00.000Z'),
+      }),
+    ).rejects.toThrow(/TokenExpired/);
+    expect(agent._store.has(BLIND_TOKENS_SECRET_KEY)).toBe(false);
+
+    // 5. Missing kid in cached JWKS triggers a single no-store refresh and succeeds once key is present.
+    const seenCaches: Array<RequestCache | undefined> = [];
+    const staleThenFreshFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seenCaches.push(init?.cache);
+      if (init?.cache === 'no-store') {
+        return new Response(JSON.stringify(config), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ ...config, keys: config.keys.filter((k) => k.kid !== kid) }),
+        { status: 200 },
+      );
+    });
+    const refreshed = await importDwnStorageTokens(agent, {
+      tokens: [validToken],
+      mintUrl: 'https://mint.enbox.id',
+      fetchFn: staleThenFreshFetch as unknown as typeof fetch,
+      nowMs: Date.parse('2026-11-01T00:00:00.000Z'),
+    });
+    expect(seenCaches).toEqual([undefined, 'no-store']);
+    expect(refreshed.addedCount).toBe(1);
+    expect((await loadBlindTokenVault(agent)).mintUrl).toBe('https://mint.enbox.id');
+
+    // 6. Explicit caller-supplied trustedMintUrls allows a verified custom mint issuer and still rejects others.
+    const customAgent = createMemorySecretAgent();
+    const customConfig: MintConfigDocument = { ...config, issuer: 'https://custom-mint.example' };
+    const customFetch = vi.fn(async () => new Response(JSON.stringify(customConfig), { status: 200 }));
+    const customImported = await importDwnStorageTokens(customAgent, {
+      tokens: [validToken],
+      mintUrl: 'https://custom-mint.example',
+      trustedMintUrls: ['https://custom-mint.example'],
+      fetchFn: customFetch as unknown as typeof fetch,
+      nowMs: Date.parse('2026-11-01T00:00:00.000Z'),
+    });
+    expect(customImported.addedCount).toBe(1);
+    expect((await loadBlindTokenVault(customAgent)).mintUrl).toBe('https://custom-mint.example');
+  }, 30_000);
+
+  it('drops permanently rejected tokens (400/403/409 TokenAlreadySpent) and automatically falls through to the next valid held token', async () => {
+    const agent = createMemorySecretAgent();
+    await saveBlindTokenVault(agent, {
+      version: 2,
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokens: {
+        'dwn-cf-east': [
+          {
+            kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4',
+            msg: 'bad-sig-msg',
+            sig: 'bad-sig',
+            addedAt: '2026-11-23T00:00:00.000Z',
+          },
+          {
+            kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4',
+            msg: 'expired-key-msg',
+            sig: 'expired-key-sig',
+            addedAt: '2026-11-23T00:00:00.000Z',
+          },
+          {
+            kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4',
+            msg: 'already-spent-msg',
+            sig: 'spent-sig',
+            addedAt: '2026-11-23T00:00:00.000Z',
+          },
+          {
+            kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4',
+            msg: 'good-token-msg',
+            sig: 'good-sig',
+            addedAt: '2026-11-23T00:00:00.000Z',
+          },
+        ],
+      },
+    });
+
+    const attemptedMsgs: string[] = [];
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { blindTokens: Array<{ msg: string }> };
+      const msg = body.blindTokens[0]!.msg;
+      attemptedMsgs.push(msg);
+      if (msg === 'bad-sig-msg') {
+        return new Response(JSON.stringify({ code: 'InvalidSignature', message: 'Signature invalid' }), { status: 400 });
+      }
+      if (msg === 'expired-key-msg') {
+        return new Response(JSON.stringify({ code: 'TokenExpired', message: 'Key expired' }), { status: 403 });
+      }
+      if (msg === 'already-spent-msg') {
+        return new Response(JSON.stringify({ code: 'TokenAlreadySpent', message: 'Already spent' }), { status: 409 });
+      }
+      return new Response(JSON.stringify({ success: true, grantedBytes: 1024 ** 3 }), { status: 200 });
+    });
+
+    const result = await redeemStorageTokenForDid(agent, {
+      did: 'did:dht:alice',
+      endpoint: 'https://cf-east.dwn.enbox.id',
+      descriptor: backend.eastDescriptor,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(result.grantedBytes).toBe(1024 ** 3);
+    expect(attemptedMsgs).toEqual(['bad-sig-msg', 'expired-key-msg', 'already-spent-msg', 'good-token-msg']);
+    expect(await countAudienceTokens(agent, backend.eastDescriptor.audience)).toBe(0);
+
+    // Transient 503 and 409 TokenReservationPending preserve tokens and do NOT fall through.
+    await saveBlindTokenVault(agent, {
+      version: 2,
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokens: {
+        'dwn-cf-east': [
+          {
+            kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4',
+            msg: 'token-1',
+            sig: 'sig-1',
+            addedAt: '2026-11-23T00:00:00.000Z',
+          },
+          {
+            kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4',
+            msg: 'token-2',
+            sig: 'sig-2',
+            addedAt: '2026-11-23T00:00:00.000Z',
+          },
+        ],
+      },
+    });
+    const fetch503 = vi.fn(async () => new Response('unavailable', { status: 503 }));
+    await expect(
+      redeemStorageTokenForDid(agent, {
+        did: 'did:dht:alice',
+        endpoint: 'https://cf-east.dwn.enbox.id',
+        descriptor: backend.eastDescriptor,
+        fetchFn: fetch503 as unknown as typeof fetch,
+      }),
+    ).rejects.toMatchObject({ status: 503 });
+    expect(fetch503).toHaveBeenCalledTimes(1);
+    expect(await countAudienceTokens(agent, backend.eastDescriptor.audience)).toBe(2);
+
+    const fetchPending = vi.fn(async () =>
+      new Response(JSON.stringify({ code: 'TokenReservationPending', message: 'reserved' }), { status: 409 }),
+    );
+    await expect(
+      redeemStorageTokenForDid(agent, {
+        did: 'did:dht:alice',
+        endpoint: 'https://cf-east.dwn.enbox.id',
+        descriptor: backend.eastDescriptor,
+        fetchFn: fetchPending as unknown as typeof fetch,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'TokenReservationPending' });
+    expect(fetchPending).toHaveBeenCalledTimes(1);
+    expect(await countAudienceTokens(agent, backend.eastDescriptor.audience)).toBe(2);
   });
 });

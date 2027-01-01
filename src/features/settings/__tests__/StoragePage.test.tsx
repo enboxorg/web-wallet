@@ -1,5 +1,8 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { screen, waitFor, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { BrowserRouter } from 'react-router';
 import { renderWithProviders } from '@/test-utils';
 import { NON_DWN_INVITE_MESSAGE, NonDwnInviteError, STORAGE_UNIT_1GB_1YR, STORAGE_UNIT_50MB_1YR } from '@/lib/blind-tokens';
 
@@ -765,5 +768,102 @@ describe('StoragePage', () => {
     renderWithProviders(<StoragePage />);
     expect(await screen.findByText(/West \/info temporarily unreachable/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /apply to all nodes/i })).toBeEnabled();
+  });
+
+  it('keeps the ?st= handoff card dismissed cleanly under BrowserRouter after claiming AND after dismissing without flashing expired/claimed', async () => {
+    const handoffAvailability = {
+      handoffId: 'browserrouter1234',
+      apiBase: 'https://private-api.briand.app',
+      mintUrl: 'https://mint.enbox.id',
+      grants: sample4Grants,
+      tokenCount: 4,
+      summary: {
+        dwnGrants: sample4Grants,
+        nonDwnAudiences: [],
+        hasNonDwnGrants: false,
+        audiences: ['dwn-cf-east', 'dwn-cf-west'],
+        nodeCount: 2,
+        totalTokenCount: 4,
+        primaryBytesPerNode: 1024 ** 3,
+        syncBytesPerNode: 50 * 1024 * 1024,
+        durationLabel: '1 year',
+        shortBadge: '1 GiB/yr',
+        detailSummary: '1 GiB + 50 MiB sync per node (1 year)',
+      },
+      expiresAt: '2027-12-01T00:00:00.000Z',
+    };
+
+    const renderInBrowserRouter = (url: string) => {
+      window.history.pushState({}, '', url);
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, gcTime: 0 } },
+      });
+      const user = userEvent.setup();
+      const { unmount } = render(
+        <QueryClientProvider client={queryClient}>
+          <BrowserRouter>
+            <StoragePage />
+          </BrowserRouter>
+        </QueryClientProvider>,
+      );
+      return { unmount, user };
+    };
+
+    try {
+      // 1. Claim under BrowserRouter: relay returns null on any subsequent probe (already claimed).
+      // Card MUST stay gone with zero "expired or was already claimed" flash and only 1 probe call!
+      mocks.probeRemoteStarterStorage
+        .mockResolvedValueOnce(handoffAvailability)
+        .mockResolvedValue(null);
+      mocks.claimAndApplyStarterStorageForExistingWallet.mockResolvedValue({
+        claim: { mintUrl: 'https://mint.enbox.id', tokens: [] },
+        imported: { addedCount: 4, addedByAudience: { 'dwn-cf-east': 2, 'dwn-cf-west': 2 }, summary: {} as any },
+        confirmed: true,
+        applied: {
+          appliedOwner: [
+            { endpoint: 'https://cf-east.dwn.enbox.id', did: 'did:dht:alice00000000000000000000000000', unit: STORAGE_UNIT_1GB_1YR, grantedBytes: 1024 ** 3 },
+          ],
+          appliedAgent: [],
+          errors: [],
+        },
+      });
+
+      const { user: claimUser, unmount: unmountClaim } = renderInBrowserRouter('/settings/storage?st=browserrouter1234');
+      expect(await screen.findByText('Incoming cloud storage')).toBeInTheDocument();
+      await claimUser.click(screen.getByRole('button', { name: /claim & apply storage/i }));
+
+      await waitFor(() => {
+        expect(screen.queryByText('Incoming cloud storage')).not.toBeInTheDocument();
+      });
+      await waitFor(() => {
+        expect(window.location.search).toBe('');
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(screen.queryByText('Incoming cloud storage')).not.toBeInTheDocument();
+      expect(screen.queryByText(/expired or was already claimed/i)).not.toBeInTheDocument();
+      expect(mocks.probeRemoteStarterStorage).toHaveBeenCalledTimes(1);
+      unmountClaim();
+
+      // 2. Dismiss under BrowserRouter: card MUST stay dismissed cleanly and never reappear!
+      mocks.probeRemoteStarterStorage.mockReset();
+      mocks.probeRemoteStarterStorage.mockResolvedValue(handoffAvailability);
+
+      const { user: dismissUser, unmount: unmountDismiss } = renderInBrowserRouter('/settings/storage?st=browserrouter5678');
+      expect(await screen.findByText('Incoming cloud storage')).toBeInTheDocument();
+      await dismissUser.click(screen.getByRole('button', { name: /^dismiss$/i }));
+
+      await waitFor(() => {
+        expect(screen.queryByText('Incoming cloud storage')).not.toBeInTheDocument();
+      });
+      await waitFor(() => {
+        expect(window.location.search).toBe('');
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(screen.queryByText('Incoming cloud storage')).not.toBeInTheDocument();
+      expect(mocks.probeRemoteStarterStorage).toHaveBeenCalledTimes(1);
+      unmountDismiss();
+    } finally {
+      window.history.replaceState({}, '', '/');
+    }
   });
 });

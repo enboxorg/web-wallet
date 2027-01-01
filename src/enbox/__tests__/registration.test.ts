@@ -16,7 +16,14 @@ import {
   makeNetworkPolicy,
   NetworkPolicy,
 } from '../effect/network-policy';
-import { countAvailableTokensForEndpoint } from '../blind-token-vault';
+import { getVaultSummary } from '../blind-token-vault';
+
+async function countAudienceTokens(
+  agent: Parameters<typeof getVaultSummary>[0],
+  audience: string,
+): Promise<number> {
+  return (await getVaultSummary(agent)).serviceTokensByAudience[audience]?.count ?? 0;
+}
 import { runEnboxPromise } from '../effect/runtime';
 import {
   RegistrationTokenStore,
@@ -772,7 +779,7 @@ describe('ensureRegistrationEffect', () => {
 
     expect(quotaCount).toBe(1);
     expect(postCount).toBe(1);
-    expect(await countAvailableTokensForEndpoint(agent, descriptor)).toBe(1);
+    expect(await countAudienceTokens(agent, descriptor.audience)).toBe(1);
   });
 
   it('serializes distinct ToS hashes for PoW and provider-auth without coalescing failures and fails fast when ToS hash is missing', async () => {
@@ -1032,7 +1039,7 @@ describe('ensureRegistrationEffect', () => {
 
   it('persists pending registration tokens across reload, reconciles lost 502 to 0 remaining tokens, retries 503 with same token, handles 409 reservation, and enforces bounded paid timeout', async () => {
     const { clearEndpointBlindTokenCache } = await import('@/lib/blind-tokens');
-    const { BLIND_TOKENS_SECRET_KEY, getVaultSummary } = await import('../blind-token-vault');
+    const { BLIND_TOKENS_SECRET_KEY } = await import('../blind-token-vault');
     clearEndpointBlindTokenCache();
 
     const endpoint = 'https://cf-reconcile.example';
@@ -1087,14 +1094,14 @@ describe('ensureRegistrationEffect', () => {
       try {
         await expect(runWithAgentAndStore(agent1, createTokenStore(), [endpoint], ['did:dht:alice'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [] })).rejects.toThrow();
         const reloadedAgent = attachSecrets(map);
-        expect(await countAvailableTokensForEndpoint(reloadedAgent, descriptor)).toBe(0);
+        expect(await countAudienceTokens(reloadedAgent, descriptor.audience)).toBe(0);
         expect((await getVaultSummary(reloadedAgent)).totalServiceTokenCount).toBe(0);
 
         quotaUnavailableAfterPost = false;
         await expect(runWithAgentAndStore(reloadedAgent, createTokenStore(), [endpoint], ['did:dht:alice'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [] }))
           .resolves.toEqual({ failed: 0, succeeded: 1 });
         expect(postCount).toBe(1);
-        expect(await countAvailableTokensForEndpoint(reloadedAgent, descriptor)).toBe(0);
+        expect(await countAudienceTokens(reloadedAgent, descriptor.audience)).toBe(0);
       } finally { vi.unstubAllGlobals(); }
     }
 
@@ -1130,7 +1137,7 @@ describe('ensureRegistrationEffect', () => {
           .resolves.toEqual({ failed: 0, succeeded: 1 });
         expect(postedMsgs).toHaveLength(3);
         expect(postedMsgs[2]).toBe(postedMsgs[0]);
-        expect(await countAvailableTokensForEndpoint(agent, descriptor)).toBe(0);
+        expect(await countAudienceTokens(agent, descriptor.audience)).toBe(0);
       } finally { vi.unstubAllGlobals(); }
     }
 
@@ -1150,7 +1157,7 @@ describe('ensureRegistrationEffect', () => {
       }));
       try {
         await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:alice'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [] })).rejects.toThrow();
-        expect(await countAvailableTokensForEndpoint(agent, descriptor)).toBe(0);
+        expect(await countAudienceTokens(agent, descriptor.audience)).toBe(0);
         expect((await getVaultSummary(agent)).totalServiceTokenCount).toBe(0);
       } finally { vi.unstubAllGlobals(); }
     }
@@ -1179,7 +1186,7 @@ describe('ensureRegistrationEffect', () => {
         })).rejects.toThrow();
         expect(sawAbortSignal).toBe(true);
         expect(postCount).toBe(1);
-        expect(await countAvailableTokensForEndpoint(agent, descriptor)).toBe(0);
+        expect(await countAudienceTokens(agent, descriptor.audience)).toBe(0);
       } finally { vi.unstubAllGlobals(); }
     }
 
@@ -1219,7 +1226,44 @@ describe('ensureRegistrationEffect', () => {
           quotaRetryDelaysMs: [], registrationRetryDelaysMs: [],
         })).resolves.toEqual({ failed: 0, succeeded: 1 });
         expect(postCount).toBe(3);
-        expect(await countAvailableTokensForEndpoint(agent, descriptor)).toBe(1);
+        expect(await countAudienceTokens(agent, descriptor.audience)).toBe(1);
+      } finally { vi.unstubAllGlobals(); }
+    }
+
+    // 5. Permanently rejected first token (400 InvalidSignature / 409 TokenAlreadySpent) is dropped and registration automatically succeeds with the next valid token.
+    {
+      const map = makeSecretStore(3);
+      const agent = attachSecrets(map);
+      const postedMsgs: string[] = [];
+      let registered = false;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === `${endpoint}/registration/quota`) {
+          return new Response(JSON.stringify(registered
+            ? { did: 'did:dht:alice', registered: true, suspended: false, quotaEnforced: true, storage: { usedBytes: 0, limitBytes: 1024 ** 3, remainingBytes: 1024 ** 3, messageCount: 0, maxMessages: 0 }, leases: [] }
+            : { did: 'did:dht:alice', registered: false, suspended: false }), { status: 200 });
+        }
+        if (url === `${endpoint}/registration`) {
+          const body = JSON.parse(String(init?.body)) as { blindTokens: Array<{ msg: string }> };
+          const msg = body.blindTokens[0]!.msg;
+          postedMsgs.push(msg);
+          if (msg === 'bT0') {
+            return new Response(JSON.stringify({ code: 'InvalidSignature', message: 'Invalid signature' }), { status: 400 });
+          }
+          if (msg === 'bT1') {
+            return new Response(JSON.stringify({ code: 'TokenAlreadySpent', message: 'Already spent' }), { status: 409 });
+          }
+          registered = true;
+          return new Response(JSON.stringify({ success: true, grantedBytes: 1024 ** 3 }), { status: 200 });
+        }
+        return new Response('missing', { status: 404 });
+      }));
+      try {
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:alice'], {
+          quotaRetryDelaysMs: [], registrationRetryDelaysMs: [],
+        })).resolves.toEqual({ failed: 0, succeeded: 1 });
+        expect(postedMsgs).toEqual(['bT0', 'bT1', 'bT2']);
+        expect(await countAudienceTokens(agent, descriptor.audience)).toBe(0);
       } finally { vi.unstubAllGlobals(); }
     }
   });

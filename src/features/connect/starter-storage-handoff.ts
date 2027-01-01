@@ -1,6 +1,7 @@
 import type { ServerInfo } from '@enbox/dwn-clients';
 
 import {
+  assertTrustedMintUrl,
   type BlindToken,
   DEFAULT_MINT_URL,
   fetchEndpointBlindTokenInfo,
@@ -12,6 +13,7 @@ import {
   type InvitePreview,
   isDwnAudience,
   isPrimaryProfileDid,
+  isTrustedMintUrl,
   NonDwnInviteError,
   normalizeInviteGrants,
   parseKeyId,
@@ -124,10 +126,14 @@ function isAllowedStarterHandoffApiOrigin(origin: string): boolean {
   return false;
 }
 
-export function parseStarterClaimPayload(data: Record<string, unknown> | null | undefined): StarterStorageClaimResult {
-  const mintUrl = typeof data?.mintUrl === 'string' && data.mintUrl.trim()
+export function parseStarterClaimPayload(
+  data: Record<string, unknown> | null | undefined,
+  options?: { trustedMintUrls?: readonly string[] },
+): StarterStorageClaimResult {
+  const rawMintUrl = typeof data?.mintUrl === 'string' && data.mintUrl.trim()
     ? data.mintUrl.trim()
     : DEFAULT_MINT_URL;
+  const mintUrl = assertTrustedMintUrl(rawMintUrl, options?.trustedMintUrls);
   const rawTokens = Array.isArray(data?.tokens) ? data.tokens : [];
 
   const validTokens: BlindToken[] = [];
@@ -138,6 +144,7 @@ export function parseStarterClaimPayload(data: Record<string, unknown> | null | 
     if (
       parsed &&
       isDwnAudience(parsed.aud) &&
+      getStorageUnitBytes(parsed.unit) > 0 &&
       typeof t.msg === 'string' &&
       t.msg.length > 0 &&
       typeof t.sig === 'string' &&
@@ -528,6 +535,7 @@ export async function importStarterClaimToVault(
   agent: EnboxAgent,
   params: {
     claim: StarterStorageClaimResult;
+    trustedMintUrls?: readonly string[];
     fetchFn?: typeof fetch;
     onStatus?: (message: string) => void;
     onAfterDurableImport?: () => Promise<boolean | void> | boolean | void;
@@ -540,6 +548,7 @@ export async function importStarterClaimToVault(
   const imported = await importDwnStorageTokens(agent, {
     tokens: params.claim.tokens,
     mintUrl: params.claim.mintUrl || DEFAULT_MINT_URL,
+    ...(params.trustedMintUrls ? { trustedMintUrls: params.trustedMintUrls } : {}),
     fetchFn: params.fetchFn,
   });
 
@@ -613,13 +622,14 @@ export async function applyOnboardingStorageFunding(params: {
   dwnEndpoints: string[];
   blindEndpoints?: readonly string[];
   funding: OnboardingStorageFundingInput;
+  trustedMintUrls?: readonly string[];
   serverInfoByEndpoint?: Record<string, ServerInfo>;
   acceptedTermsHashesByEndpoint?: Record<string, string>;
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
   onStatus?: (message: string) => void;
 }): Promise<OnboardingStorageFundingResult> {
-  const { agent, blindEndpoints, funding, onStatus, signal, fetchFn } = params;
+  const { agent, blindEndpoints, funding, trustedMintUrls, onStatus, signal, fetchFn } = params;
 
   if (funding.source === 'tokens') {
     // Always persist already-claimed DWN storage tokens into the vault (and confirm
@@ -627,6 +637,7 @@ export async function applyOnboardingStorageFunding(params: {
     // are never discarded.
     await importStarterClaimToVault(agent, {
       claim: funding.claim,
+      ...(trustedMintUrls ? { trustedMintUrls } : {}),
       fetchFn,
       onStatus,
       onAfterDurableImport: funding.onAfterDurableImport,
@@ -1006,8 +1017,15 @@ export function probeOpenerStarterStorage(
         resolve(null);
         return;
       }
+      const rawMintUrl = typeof data.mintUrl === 'string' && data.mintUrl.trim()
+        ? data.mintUrl.trim()
+        : undefined;
+      if (rawMintUrl && !isTrustedMintUrl(rawMintUrl)) {
+        resolve(null);
+        return;
+      }
       resolve({
-        ...(typeof data.mintUrl === 'string' && data.mintUrl.trim() ? { mintUrl: data.mintUrl.trim() } : {}),
+        ...(rawMintUrl ? { mintUrl: assertTrustedMintUrl(rawMintUrl) } : {}),
         grants,
         summary: summarizeStorageGrants(grants),
       });
@@ -1160,9 +1178,11 @@ export async function probeRemoteStarterStorage(
     const grants = normalizeInviteGrants(data.grants);
     if (grants.length === 0 || findNonDwnAudiences(grants).length > 0) return null;
     const summary = summarizeStorageGrants(grants);
-    const mintUrl = typeof data.mintUrl === 'string' && data.mintUrl.trim()
+    const rawMintUrl = typeof data.mintUrl === 'string' && data.mintUrl.trim()
       ? data.mintUrl.trim()
       : DEFAULT_MINT_URL;
+    if (!isTrustedMintUrl(rawMintUrl)) return null;
+    const mintUrl = assertTrustedMintUrl(rawMintUrl);
     const tokenCount = typeof data.tokenCount === 'number' && Number.isInteger(data.tokenCount) && data.tokenCount > 0
       ? data.tokenCount
       : summary.totalTokenCount;

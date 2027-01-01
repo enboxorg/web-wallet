@@ -13,6 +13,7 @@ import {
   detectBlindTokenEndpoints,
   formatIncompleteStorageLeaseWarning,
   isMatchingValidInvitePreview,
+  parseStarterClaimPayload,
   parseStarterHandoffToken,
   probeOpenerStarterStorage,
   probeRemoteStarterStorage,
@@ -990,5 +991,68 @@ describe('starter-storage-handoff', () => {
       preferredUnit: STORAGE_UNIT_50MB_1YR,
       strictUnit: true,
     }));
+  });
+
+  it('rejects untrusted mintUrl in parseStarterClaimPayload, opener probe/claim, and remote probe', async () => {
+    expect(() =>
+      parseStarterClaimPayload({
+        mintUrl: 'https://evil-mint.example',
+        tokens: sample4Tokens,
+      }),
+    ).toThrow(/Untrusted storage mint URL/i);
+
+    const untrustedOpener = {
+      postMessage: vi.fn((payload: { requestId: string; type: string }) => {
+        if (payload.type === 'enbox:check-starter-storage') {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'https://evil.example',
+              source: window.opener,
+              data: {
+                type: 'enbox:starter-storage-available',
+                requestId: payload.requestId,
+                mintUrl: 'https://evil-mint.example',
+                grants: sample4Grants,
+              },
+            }),
+          );
+        } else if (payload.type === 'enbox:claim-starter-storage') {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              origin: 'https://evil.example',
+              source: window.opener,
+              data: {
+                type: 'enbox:starter-storage-tokens',
+                requestId: payload.requestId,
+                mintUrl: 'https://evil-mint.example',
+                tokens: sample4Tokens,
+              },
+            }),
+          );
+        }
+      }),
+    };
+    Object.defineProperty(window, 'opener', {
+      configurable: true,
+      writable: true,
+      value: untrustedOpener,
+    });
+
+    expect(await probeOpenerStarterStorage('https://evil.example', 2, 500)).toBeNull();
+    await expect(claimOpenerStarterStorage('https://evil.example', 2, 500)).rejects.toThrow(/Untrusted storage mint URL/i);
+
+    const badRemoteFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          available: true,
+          claimed: false,
+          mintUrl: 'https://evil-mint.example',
+          tokenCount: 4,
+          grants: sample4Grants,
+        }),
+        { status: 200 },
+      ),
+    );
+    expect(await probeRemoteStarterStorage('abcdefghijklmnop', badRemoteFetch as unknown as typeof fetch)).toBeNull();
   });
 });

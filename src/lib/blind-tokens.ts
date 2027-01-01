@@ -3,6 +3,8 @@ import { RSABSSA } from '@cloudflare/blindrsa-ts';
 export const DEFAULT_MINT_URL = 'https://mint.enbox.id';
 export const RSA_MODULUS_BYTES = 256;
 export const RAW_TOKEN_BYTES = 32;
+export const PREPARED_MSG_BYTES = 64;
+export const RSA_PSS_SALT_LENGTH = 48;
 export const KID_REGEX = /^([a-z0-9-]+):([a-z0-9-]+):(\d{4}-Q[1-4])$/;
 export const STORAGE_UNIT_1GB_1YR = 'storage-1gb-1yr';
 export const STORAGE_UNIT_50MB_1YR = 'storage-50mb-1yr';
@@ -236,16 +238,6 @@ export class NonDwnInviteError extends Error {
   }
 }
 
-export class UnsupportedStorageUnitError extends Error {
-  readonly audience: string;
-
-  constructor(audience: string) {
-    super(`No active storage unit found for ${audience}`);
-    this.name = 'UnsupportedStorageUnitError';
-    this.audience = audience;
-  }
-}
-
 const LOCAL_SERVICE_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 const KNOWN_STORAGE_UNIT_BYTES: Record<string, number> = {
@@ -338,6 +330,48 @@ export function isTokenReservationPendingError(error: unknown): boolean {
   }
   return error.code === 'TokenReservationPending'
     || (!isTokenAlreadySpentError(error) && /reserv/i.test(error.detail));
+}
+
+const PERMANENT_TOKEN_REJECTION_CODES = new Set([
+  'InvalidSignature',
+  'TokenExpired',
+  'UnknownKeyId',
+  'InvalidKeyId',
+  'MalformedToken',
+  'InvalidAudience',
+  'InvalidUnit',
+  'InvalidToken',
+  'InvalidBlindToken',
+  'ExpiredToken',
+  'UnknownKey',
+]);
+
+const PERMANENT_TOKEN_REJECTION_DETAIL_REGEX =
+  /invalid\s+signature|signature\s+verification\s+failed|token\s+expired|signing\s+key.*expired|unknown\s+key|signing\s+key.*not\s+found|malformed\s+token|invalid\s+key\s+id|invalid\s+(token|audience|unit)|token\s+(msg|sig)\s+must\s+be/i;
+
+/**
+ * Classifies errors where a submitted blind storage token itself is permanently
+ * unusable (invalid signature, expired key, unknown key, malformed token, or
+ * definitive `409 TokenAlreadySpent`) and should be removed from the vault.
+ *
+ * NEVER returns true for transient `5xx`, `429`, `408`, network errors,
+ * `409 TokenReservationPending`, or non-token client errors (e.g. `InvalidDid`,
+ * `TenantSuspended`).
+ */
+export function isPermanentTokenRejectionError(error: unknown): boolean {
+  if (!(error instanceof BlindTokenHttpError)) {
+    return false;
+  }
+  if (error.status === 409) {
+    return isTokenAlreadySpentError(error);
+  }
+  if (error.status === 400 || error.status === 401 || error.status === 403) {
+    if (error.code) {
+      return PERMANENT_TOKEN_REJECTION_CODES.has(error.code);
+    }
+    return PERMANENT_TOKEN_REJECTION_DETAIL_REGEX.test(error.detail);
+  }
+  return false;
 }
 
 export function isPendingInviteRedemptionExpired(
@@ -630,6 +664,69 @@ export function isMintAcceptedByDescriptor(
   });
 }
 
+export function getTrustedMintUrlsFromDescriptors(
+  descriptors?: Readonly<Record<string, ServerBlindTokenDescriptor>> | readonly ServerBlindTokenDescriptor[],
+): string[] {
+  const urls = new Set<string>();
+  const list = !descriptors
+    ? []
+    : Array.isArray(descriptors)
+      ? descriptors
+      : Object.values(descriptors);
+  for (const desc of list) {
+    for (const issuerUrl of desc.issuerUrls ?? []) {
+      try {
+        urls.add(validateBlindTokenServiceUrl(issuerUrl, 'Mint URL'));
+      } catch {
+        // Ignore invalid issuer URLs
+      }
+    }
+  }
+  return urls.size > 0 ? [...urls] : [DEFAULT_MINT_URL];
+}
+
+function normalizeTrustedMintAllowlist(trustedMintUrls?: readonly string[]): string[] {
+  const source = trustedMintUrls && trustedMintUrls.length > 0
+    ? trustedMintUrls
+    : [DEFAULT_MINT_URL];
+  const normalized = new Set<string>();
+  for (const entry of source) {
+    if (typeof entry !== 'string' || !entry.trim()) continue;
+    normalized.add(validateBlindTokenServiceUrl(entry, 'Trusted Mint URL'));
+  }
+  if (normalized.size === 0) {
+    normalized.add(validateBlindTokenServiceUrl(DEFAULT_MINT_URL, 'Mint URL'));
+  }
+  return [...normalized];
+}
+
+export function isTrustedMintUrl(
+  candidateMintUrl: string,
+  trustedMintUrls?: readonly string[],
+): boolean {
+  try {
+    const normalizedCandidate = validateBlindTokenServiceUrl(candidateMintUrl, 'Mint URL');
+    const allowlist = normalizeTrustedMintAllowlist(trustedMintUrls);
+    return allowlist.includes(normalizedCandidate);
+  } catch {
+    return false;
+  }
+}
+
+export function assertTrustedMintUrl(
+  candidateMintUrl: string,
+  trustedMintUrls?: readonly string[],
+): string {
+  const normalizedCandidate = validateBlindTokenServiceUrl(candidateMintUrl, 'Mint URL');
+  const allowlist = normalizeTrustedMintAllowlist(trustedMintUrls);
+  if (!allowlist.includes(normalizedCandidate)) {
+    throw new Error(
+      `Untrusted storage mint URL (${normalizedCandidate}). Only configured trusted mint issuers are allowed.`,
+    );
+  }
+  return normalizedCandidate;
+}
+
 export function resolveMintUrl(issuerUrls?: readonly string[], preferred?: string): string {
   const normalizedIssuers = (issuerUrls ?? [])
     .map((u) => u.trim())
@@ -788,6 +885,160 @@ export async function finalizeBlindToken(
     msg: toBase64Url(state.preparedMsg),
     sig: toBase64Url(sig),
   };
+}
+
+export type BlindTokenVerificationResult =
+  | { valid: true; jwk: BlindIssuerJwk; parsedKid: ParsedKeyId }
+  | { valid: false; code: string; reason: string };
+
+/**
+ * Cryptographically verifies an unblinded Mint v2 RSABSSA token against a
+ * trusted Mint config JWKS using WebCrypto RSA-PSS SHA-384 (`saltLength: 48`),
+ * enforcing key ID format, DWN audience/unit validity, key metadata matching,
+ * and `redeemBefore` expiry.
+ */
+export async function verifyBlindTokenSignature(
+  token: BlindToken,
+  config: MintConfigDocument,
+  options?: {
+    requireDwnAudience?: boolean;
+    nowMs?: number;
+    keyCache?: Map<string, CryptoKey>;
+  },
+): Promise<BlindTokenVerificationResult> {
+  if (
+    !token
+    || typeof token.kid !== 'string'
+    || typeof token.msg !== 'string'
+    || typeof token.sig !== 'string'
+    || !token.kid
+    || !token.msg
+    || !token.sig
+  ) {
+    return { valid: false, code: 'MalformedToken', reason: 'Token must contain kid, msg, and sig strings' };
+  }
+
+  const parsedKid = parseKeyId(token.kid);
+  if (!parsedKid) {
+    return { valid: false, code: 'InvalidKeyId', reason: `Invalid key ID format: ${token.kid}` };
+  }
+
+  const requireDwnAudience = options?.requireDwnAudience ?? true;
+  if (requireDwnAudience) {
+    if (!isDwnAudience(parsedKid.aud)) {
+      return {
+        valid: false,
+        code: 'InvalidAudience',
+        reason: `Token audience ${parsedKid.aud} is not a DWN storage audience`,
+      };
+    }
+    if (getStorageUnitBytes(parsedKid.unit) <= 0) {
+      return {
+        valid: false,
+        code: 'InvalidUnit',
+        reason: `Token unit ${parsedKid.unit} is not a valid DWN storage unit`,
+      };
+    }
+  }
+
+  let msgBytes: Uint8Array;
+  let sigBytes: Uint8Array;
+  try {
+    msgBytes = fromBase64Url(token.msg);
+    sigBytes = fromBase64Url(token.sig);
+  } catch (err) {
+    return {
+      valid: false,
+      code: 'MalformedToken',
+      reason: err instanceof Error ? err.message : 'Invalid base64url token encoding',
+    };
+  }
+
+  if (msgBytes.byteLength !== PREPARED_MSG_BYTES) {
+    return {
+      valid: false,
+      code: 'MalformedToken',
+      reason: `Token msg must be ${PREPARED_MSG_BYTES} bytes, received ${msgBytes.byteLength}`,
+    };
+  }
+  if (sigBytes.byteLength !== RSA_MODULUS_BYTES) {
+    return {
+      valid: false,
+      code: 'MalformedToken',
+      reason: `Token sig must be ${RSA_MODULUS_BYTES} bytes, received ${sigBytes.byteLength}`,
+    };
+  }
+
+  const jwk = config.keys.find((entry) => entry.kid === parsedKid.kid);
+  if (!jwk) {
+    return {
+      valid: false,
+      code: 'UnknownKeyId',
+      reason: `Signing key ${parsedKid.kid} was not found in trusted mint JWKS`,
+    };
+  }
+
+  if (
+    jwk.kty !== 'RSA'
+    || jwk.alg !== 'PS384'
+    || jwk.use !== 'sig'
+    || jwk.kid !== parsedKid.kid
+    || jwk.aud !== parsedKid.aud
+    || jwk.unit !== parsedKid.unit
+    || jwk.epoch !== parsedKid.epoch
+  ) {
+    return {
+      valid: false,
+      code: 'InvalidIssuerKey',
+      reason: `Issuer JWK metadata mismatch for ${parsedKid.kid}`,
+    };
+  }
+
+  const redeemBeforeMs = Date.parse(jwk.redeemBefore);
+  const nowMs = options?.nowMs ?? Date.now();
+  if (!Number.isFinite(redeemBeforeMs) || nowMs >= redeemBeforeMs) {
+    return {
+      valid: false,
+      code: 'TokenExpired',
+      reason: `Signing key ${parsedKid.kid} expired on ${jwk.redeemBefore}`,
+    };
+  }
+
+  let publicKey = options?.keyCache?.get(jwk.kid);
+  if (!publicKey) {
+    try {
+      publicKey = await importPublicIssuerKey(jwk);
+      options?.keyCache?.set(jwk.kid, publicKey);
+    } catch {
+      return {
+        valid: false,
+        code: 'InvalidIssuerKey',
+        reason: `Failed to import RSA public key for ${parsedKid.kid}`,
+      };
+    }
+  }
+
+  let verified = false;
+  try {
+    verified = await crypto.subtle.verify(
+      { name: 'RSA-PSS', saltLength: RSA_PSS_SALT_LENGTH },
+      publicKey,
+      sigBytes.slice().buffer,
+      msgBytes.slice().buffer,
+    );
+  } catch {
+    verified = false;
+  }
+
+  if (!verified) {
+    return {
+      valid: false,
+      code: 'InvalidSignature',
+      reason: `Blind RSA signature verification failed for ${parsedKid.kid}`,
+    };
+  }
+
+  return { valid: true, jwk, parsedKid };
 }
 
 function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -1257,39 +1508,6 @@ export async function claimTypedInvite(params: {
 
     throw err;
   }
-}
-
-/**
- * Selects the preferred or highest-capacity storage lease unit supported by both
- * the DWN endpoint and an active signing key on the mint.
- */
-export function chooseStorageUnit(
-  config: MintConfigDocument,
-  descriptor: ServerBlindTokenDescriptor,
-  preferredUnit?: string,
-): { unitSpec: StorageLeaseUnitSpec } {
-  const candidates = descriptor.units
-    .filter((unitSpec) =>
-      config.keys.some(
-        (k) =>
-          k.aud === descriptor.audience &&
-          k.unit === unitSpec.unit &&
-          k.epoch === config.currentEpoch &&
-          k.active,
-      ),
-    )
-    .sort((a, b) => b.bytes - a.bytes);
-
-  if (preferredUnit) {
-    const exact = candidates.find((u) => u.unit === preferredUnit);
-    if (exact) return { unitSpec: exact };
-  }
-
-  const selected = candidates[0];
-  if (!selected) {
-    throw new UnsupportedStorageUnitError(descriptor.audience);
-  }
-  return { unitSpec: selected };
 }
 
 export interface EndpointBlindTokenInfo {

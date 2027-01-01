@@ -2336,4 +2336,60 @@ describe('DWebConnectPage', () => {
     expect(claimCalls).toBe(1);
     expect(mocks.approvePopupConnectRequest).toHaveBeenCalledTimes(1);
   });
+
+  it('rejects untrusted mintUrl supplied by a popup opener without calling importDwnStorageTokens or posting confirmation', async () => {
+    const sample2Grants = [
+      { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 },
+      { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', count: 1 },
+    ];
+    const confirmedCalls: unknown[] = [];
+    const openerMock = {
+      postMessage: vi.fn((data: Record<string, unknown>) => {
+        if (data.type === 'enbox:check-starter-storage') {
+          queueMicrotask(() => {
+            window.dispatchEvent(new MessageEvent('message', {
+              source: openerMock as unknown as MessageEventSource,
+              origin: 'https://app.example',
+              data: {
+                type: 'enbox:starter-storage-available',
+                requestId: data.requestId,
+                mintUrl: 'https://mint.enbox.id',
+                grants: sample2Grants,
+              },
+            }));
+          });
+        } else if (data.type === 'enbox:claim-starter-storage') {
+          queueMicrotask(() => {
+            window.dispatchEvent(new MessageEvent('message', {
+              source: openerMock as unknown as MessageEventSource,
+              origin: 'https://app.example',
+              data: {
+                type: 'enbox:starter-storage-tokens',
+                requestId: data.requestId,
+                mintUrl: 'https://attacker-mint.example',
+                tokens: [
+                  { kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'forged-msg', sig: 'forged-sig' },
+                ],
+              },
+            }));
+          });
+        } else if (data.type === 'enbox:starter-storage-confirmed') {
+          confirmedCalls.push(data);
+        }
+      }),
+    };
+    Object.defineProperty(window, 'opener', { configurable: true, value: openerMock });
+
+    render(<DWebConnectPage />);
+    expect(await screen.findByText('Cloud storage ready to add')).toBeInTheDocument();
+
+    const approveBtn = screen.getByRole('button', { name: /approve/i });
+    await waitFor(() => expect(approveBtn).toBeEnabled());
+    fireEvent.click(approveBtn);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Untrusted storage mint URL/i);
+    expect(mocks.importDwnStorageTokens).not.toHaveBeenCalled();
+    expect(confirmedCalls).toHaveLength(0);
+    expect(mocks.approvePopupConnectRequest).not.toHaveBeenCalled();
+  });
 });

@@ -32,6 +32,8 @@ import {
   type DwnQuotaResponse,
   fetchEndpointBlindTokenInfo,
   fetchEndpointQuota,
+  InsufficientStorageTokensError,
+  isPermanentTokenRejectionError,
   isTokenAlreadySpentError,
   postBlindTokenRegistration,
   preferredStorageUnitForDid,
@@ -297,30 +299,100 @@ async function executeBlindTokenRegistration(
       dwnEndpoint, descriptor.registrationUrl, '/registration', 'registrationUrl',
     );
     const deadline = createTimeoutSignal(paidTimeoutMs, options?.signal);
-    let prepared: Awaited<ReturnType<typeof prepareRegistrationAttemptTokens>> | undefined;
     try {
-      prepared = await prepareRegistrationAttemptTokens(agent, {
-        did,
-        endpoint: dwnEndpoint,
-        descriptor,
-        preferredUnit,
-        strictUnit,
-      });
-      const blindTokens = prepared.tokens.map(({ kid, msg, sig }) => ({ kid, msg, sig }));
-      let hadAmbiguousAttempt = false;
+      const seenTokenKeys = new Set<string>();
+      let lastPermanentError: unknown = null;
 
-      for (let attempt = 0; attempt <= postRetryDelaysMs.length; attempt += 1) {
+      while (!deadline.signal.aborted) {
+        let prepared: Awaited<ReturnType<typeof prepareRegistrationAttemptTokens>>;
         try {
-          await postBlindTokenRegistration({ registrationUrl, did, blindTokens, signal: deadline.signal });
-          await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
-          return;
-        } catch (error) {
-          // Timeout after submission is always ambiguous — never repeat payment after timeout.
-          if (deadline.signal.aborted) {
-            prepared.releaseInFlight();
-            throw error;
+          prepared = await prepareRegistrationAttemptTokens(agent, {
+            did,
+            endpoint: dwnEndpoint,
+            descriptor,
+            preferredUnit,
+            strictUnit,
+          });
+        } catch (prepError) {
+          if (lastPermanentError && prepError instanceof InsufficientStorageTokensError) {
+            throw lastPermanentError;
           }
-          if (error instanceof BlindTokenHttpError && error.status === 409) {
+          throw prepError;
+        }
+
+        const batchKey = prepared.tokens.map((t) => `${t.kid}:${t.msg}`).join('|');
+        if (seenTokenKeys.has(batchKey)) {
+          prepared.releaseInFlight();
+          if (lastPermanentError) throw lastPermanentError;
+          throw new InsufficientStorageTokensError(
+            `Storage tokens are required to register with ${dwnEndpoint}.`,
+            descriptor.audience,
+          );
+        }
+        seenTokenKeys.add(batchKey);
+
+        const blindTokens = prepared.tokens.map(({ kid, msg, sig }) => ({ kid, msg, sig }));
+        let hadAmbiguousAttempt = false;
+        let retryWithNextToken = false;
+
+        for (let attempt = 0; attempt <= postRetryDelaysMs.length; attempt += 1) {
+          try {
+            await postBlindTokenRegistration({ registrationUrl, did, blindTokens, signal: deadline.signal });
+            await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
+            return;
+          } catch (error) {
+            // Timeout after submission is always ambiguous — never repeat payment after timeout.
+            if (deadline.signal.aborted) {
+              prepared.releaseInFlight();
+              throw error;
+            }
+            if (error instanceof BlindTokenHttpError && error.status === 409) {
+              const reconciled = await checkBlindTokenTenantStatus({
+                agent, endpoint: dwnEndpoint, did, descriptor,
+                timeoutMs: quotaTimeoutMs, retryDelaysMs: [], signal: deadline.signal,
+              });
+              if (reconciled.state === 'registered') {
+                await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
+                return;
+              }
+              if (reconciled.state === 'unregistered' && isTokenAlreadySpentError(error)) {
+                await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
+                lastPermanentError = error;
+                retryWithNextToken = true;
+                break;
+              }
+              // Temporary cf-dwn reservation (TokenReservationPending) or unknown quota: preserve pending record for safe retry.
+              prepared.releaseInFlight();
+              throw new Error(`Storage token is temporarily reserved or unresolved on ${dwnEndpoint}: ${error.detail}. Retry shortly.`);
+            }
+            if (isPermanentTokenRejectionError(error)) {
+              if (hadAmbiguousAttempt) {
+                const reconciled = await checkBlindTokenTenantStatus({
+                  agent, endpoint: dwnEndpoint, did, descriptor,
+                  timeoutMs: quotaTimeoutMs, retryDelaysMs: [], signal: deadline.signal,
+                });
+                if (reconciled.state === 'registered') {
+                  await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
+                  return;
+                }
+                if (reconciled.state !== 'unregistered') {
+                  prepared.releaseInFlight();
+                  throw error;
+                }
+              }
+              await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
+              lastPermanentError = error;
+              retryWithNextToken = true;
+              break;
+            }
+            if (!isTransientBlindTokenError(error)) {
+              if (!hadAmbiguousAttempt) await finalizePendingRegistration(agent, did, dwnEndpoint, 'release');
+              else prepared.releaseInFlight();
+              throw error;
+            }
+
+            hadAmbiguousAttempt = true;
+            // Reconcile read-only quota before resending the exact same token.
             const reconciled = await checkBlindTokenTenantStatus({
               agent, endpoint: dwnEndpoint, did, descriptor,
               timeoutMs: quotaTimeoutMs, retryDelaysMs: [], signal: deadline.signal,
@@ -329,42 +401,26 @@ async function executeBlindTokenRegistration(
               await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
               return;
             }
-            if (reconciled.state === 'unregistered' && isTokenAlreadySpentError(error)) {
-              await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
-              throw error;
+            if (reconciled.state === 'suspended') {
+              prepared.releaseInFlight();
+              throw new Error(`Account is suspended on ${dwnEndpoint}.`);
             }
-            // Temporary cf-dwn reservation (TokenReservationPending) or unknown quota: preserve pending record for safe retry.
+            if (attempt < postRetryDelaysMs.length && !deadline.signal.aborted) {
+              await sleepAbortable(postRetryDelaysMs[attempt]!, deadline.signal);
+              if (!deadline.signal.aborted) continue;
+            }
             prepared.releaseInFlight();
-            throw new Error(`Storage token is temporarily reserved or unresolved on ${dwnEndpoint}: ${error.detail}. Retry shortly.`);
-          }
-          if (!isTransientBlindTokenError(error)) {
-            if (!hadAmbiguousAttempt) await finalizePendingRegistration(agent, did, dwnEndpoint, 'release');
-            else prepared.releaseInFlight();
             throw error;
           }
+        }
 
-          hadAmbiguousAttempt = true;
-          // Reconcile read-only quota before resending the exact same token.
-          const reconciled = await checkBlindTokenTenantStatus({
-            agent, endpoint: dwnEndpoint, did, descriptor,
-            timeoutMs: quotaTimeoutMs, retryDelaysMs: [], signal: deadline.signal,
-          });
-          if (reconciled.state === 'registered') {
-            await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
-            return;
-          }
-          if (reconciled.state === 'suspended') {
-            prepared.releaseInFlight();
-            throw new Error(`Account is suspended on ${dwnEndpoint}.`);
-          }
-          if (attempt < postRetryDelaysMs.length && !deadline.signal.aborted) {
-            await sleepAbortable(postRetryDelaysMs[attempt]!, deadline.signal);
-            if (!deadline.signal.aborted) continue;
-          }
-          prepared.releaseInFlight();
-          throw error;
+        if (!retryWithNextToken) {
+          return;
         }
       }
+
+      if (lastPermanentError) throw lastPermanentError;
+      throwIfRegistrationAborted(deadline.signal);
     } finally {
       deadline.cleanup();
     }

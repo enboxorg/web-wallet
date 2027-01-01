@@ -2,9 +2,9 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { RSABSSA } from '@cloudflare/blindrsa-ts';
 
 import {
+  assertTrustedMintUrl,
   BlindTokenHttpError,
   buildDidPopHeader,
-  chooseStorageUnit,
   claimTypedInvite,
   fetchEndpointBlindTokenInfo,
   fetchEndpointQuota,
@@ -12,9 +12,12 @@ import {
   formatKeyId,
   fromBase64Url,
   getHeldTokenCountForDid,
+  getTrustedMintUrlsFromDescriptors,
+  isPermanentTokenRejectionError,
   isPrimaryProfileDid,
   isTokenAlreadySpentError,
   isTokenReservationPendingError,
+  isTrustedMintUrl,
   type MintConfigDocument,
   NON_DWN_INVITE_MESSAGE,
   NonDwnInviteError,
@@ -30,7 +33,7 @@ import {
   STORAGE_UNIT_50MB_1YR,
   summarizeStorageGrants,
   toBase64Url,
-  UnsupportedStorageUnitError,
+  verifyBlindTokenSignature,
 } from '../blind-tokens';
 
 async function makeMintFixture(epoch = '2026-Q4') {
@@ -428,31 +431,108 @@ describe('blind-tokens (Mint v2)', () => {
     expect(String(fetchMock.mock.calls[0]![0])).toContain('/v1/invites/info');
   });
 
-  it('chooses the highest-capacity matching storage unit (1gb over 50mb) and throws UnsupportedStorageUnitError when none match', () => {
-    const { config } = fixtureQ4;
-    const descriptor: ServerBlindTokenDescriptor = {
-      audience: 'dwn-cf-east',
-      issuerUrls: ['https://mint.enbox.id'],
-      units: [
-        { unit: STORAGE_UNIT_50MB_1YR, bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
-        { unit: STORAGE_UNIT_1GB_1YR, bytes: 1024 ** 3, durationSeconds: 31_536_000 },
-      ],
-      registrationUrl: 'https://cf-east.dwn.enbox.id/registration',
-      quotaUrl: 'https://cf-east.dwn.enbox.id/registration/quota',
+  it('enforces trusted Mint allowlist and verifies RSABSSA RSA-PSS SHA-384 token signatures', async () => {
+    // Default trusted Mint allowlist strictly matches DEFAULT_MINT_URL (normalized origin).
+    expect(isTrustedMintUrl('https://mint.enbox.id')).toBe(true);
+    expect(isTrustedMintUrl('https://MINT.ENBOX.ID/')).toBe(true);
+    expect(isTrustedMintUrl('https://mint.enbox.id:443/')).toBe(true);
+    expect(isTrustedMintUrl('https://evil-mint.example')).toBe(false);
+    expect(isTrustedMintUrl('https://mint.enbox.id/injected-path')).toBe(false);
+    expect(isTrustedMintUrl('http://mint.enbox.id')).toBe(false);
+    expect(() => assertTrustedMintUrl('https://evil-mint.example')).toThrow(/Untrusted storage mint URL/i);
+
+    const customDescriptor: ServerBlindTokenDescriptor = {
+      audience: 'dwn-custom',
+      issuerUrls: ['https://custom-mint.example/'],
+      units: [{ unit: STORAGE_UNIT_1GB_1YR, bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
+      registrationUrl: 'https://custom.dwn.example/registration',
+      quotaUrl: 'https://custom.dwn.example/registration/quota',
     };
+    const trustedFromDesc = getTrustedMintUrlsFromDescriptors([customDescriptor]);
+    expect(trustedFromDesc).toEqual(['https://custom-mint.example']);
+    expect(assertTrustedMintUrl('https://custom-mint.example/', trustedFromDesc)).toBe('https://custom-mint.example');
+    expect(() => assertTrustedMintUrl('https://evil-mint.example', trustedFromDesc)).toThrow(/Untrusted storage mint URL/i);
 
-    expect(chooseStorageUnit(config, descriptor).unitSpec.unit).toBe(STORAGE_UNIT_1GB_1YR);
-    expect(chooseStorageUnit(config, descriptor, STORAGE_UNIT_50MB_1YR).unitSpec.unit).toBe(STORAGE_UNIT_50MB_1YR);
+    // Genuine RSABSSA token verifies cleanly via WebCrypto RSA-PSS SHA-384 (saltLength: 48).
+    const suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
+    const kid = formatKeyId('dwn-cf-east', STORAGE_UNIT_1GB_1YR, '2026-Q4');
+    const kp = fixtureQ4.rsaKeys.get(kid)!;
+    const preparedMsg = suite.prepare(crypto.getRandomValues(new Uint8Array(32)));
+    const { blindedMsg, inv } = await suite.blind(kp.publicKey, preparedMsg);
+    const blindSig = await suite.blindSign(kp.privateKey, blindedMsg);
+    const sig = await suite.finalize(kp.publicKey, preparedMsg, blindSig, inv);
+    const validToken = { kid, msg: toBase64Url(preparedMsg), sig: toBase64Url(sig) };
 
-    expect(() =>
-      chooseStorageUnit(config, {
-        audience: 'dwn-unknown',
-        issuerUrls: ['https://mint.enbox.id'],
-        units: [{ unit: STORAGE_UNIT_50MB_1YR, bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
-        registrationUrl: 'https://unknown.example/registration',
-        quotaUrl: 'https://unknown.example/registration/quota',
-      }),
-    ).toThrow(UnsupportedStorageUnitError);
+    const validRes = await verifyBlindTokenSignature(validToken, fixtureQ4.config, {
+      nowMs: Date.parse('2026-11-01T00:00:00.000Z'),
+    });
+    expect(validRes.valid).toBe(true);
+
+    // Tampered signature rejected.
+    const badSigBytes = sig.slice();
+    badSigBytes[0] = (badSigBytes[0]! ^ 0xff) & 0xff;
+    const forgedSig = await verifyBlindTokenSignature(
+      { ...validToken, sig: toBase64Url(badSigBytes) },
+      fixtureQ4.config,
+      { nowMs: Date.parse('2026-11-01T00:00:00.000Z') },
+    );
+    expect(forgedSig).toMatchObject({ valid: false, code: 'InvalidSignature' });
+
+    // Tampered message rejected.
+    const badMsgBytes = preparedMsg.slice();
+    badMsgBytes[0] = (badMsgBytes[0]! ^ 0xff) & 0xff;
+    const forgedMsg = await verifyBlindTokenSignature(
+      { ...validToken, msg: toBase64Url(badMsgBytes) },
+      fixtureQ4.config,
+      { nowMs: Date.parse('2026-11-01T00:00:00.000Z') },
+    );
+    expect(forgedMsg).toMatchObject({ valid: false, code: 'InvalidSignature' });
+
+    // Expired redeemBefore rejected.
+    const expired = await verifyBlindTokenSignature(validToken, fixtureQ4.config, {
+      nowMs: Date.parse('2029-01-01T00:00:00.000Z'),
+    });
+    expect(expired).toMatchObject({ valid: false, code: 'TokenExpired' });
+
+    // Unknown kid rejected.
+    const unknownKid = await verifyBlindTokenSignature(
+      { ...validToken, kid: formatKeyId('dwn-cf-east', STORAGE_UNIT_1GB_1YR, '2027-Q1') },
+      fixtureQ4.config,
+      { nowMs: Date.parse('2026-11-01T00:00:00.000Z') },
+    );
+    expect(unknownKid).toMatchObject({ valid: false, code: 'UnknownKeyId' });
+
+    // Non-DWN audience rejected.
+    const nonDwn = await verifyBlindTokenSignature(
+      { ...validToken, kid: formatKeyId('briand', 'plan-13w', '2026-Q4') },
+      fixtureQ4.config,
+      { nowMs: Date.parse('2026-11-01T00:00:00.000Z') },
+    );
+    expect(nonDwn).toMatchObject({ valid: false, code: 'InvalidAudience' });
+
+    // Malformed byte lengths rejected.
+    const shortMsg = await verifyBlindTokenSignature(
+      { ...validToken, msg: toBase64Url(new Uint8Array(32)) },
+      fixtureQ4.config,
+    );
+    expect(shortMsg).toMatchObject({ valid: false, code: 'MalformedToken' });
+  });
+
+  it('classifies permanent token rejection errors without misclassifying transient or non-token errors', () => {
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('bad sig', { status: 400, code: 'InvalidSignature', detail: 'bad sig' }))).toBe(true);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('expired', { status: 401, code: 'TokenExpired', detail: 'expired' }))).toBe(true);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('unknown key', { status: 403, code: 'UnknownKeyId', detail: 'unknown key' }))).toBe(true);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('malformed', { status: 400, code: 'MalformedToken', detail: 'malformed' }))).toBe(true);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('detail only', { status: 400, detail: 'Blind RSA signature verification failed' }))).toBe(true);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('spent', { status: 409, code: 'TokenAlreadySpent', detail: 'Token already spent' }))).toBe(true);
+
+    // Must NEVER drop tokens on transient errors, reservation pending, or non-token client errors.
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('reserved', { status: 409, code: 'TokenReservationPending', detail: 'reserved' }))).toBe(false);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('upstream', { status: 503, code: 'IssuerUnavailable', detail: 'down' }))).toBe(false);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('rate limit', { status: 429, detail: 'slow down' }))).toBe(false);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('bad did', { status: 400, code: 'InvalidDid', detail: 'Missing or invalid did' }))).toBe(false);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('suspended', { status: 403, code: 'TenantSuspended', detail: 'suspended' }))).toBe(false);
+    expect(isPermanentTokenRejectionError(new Error('network reset'))).toBe(false);
   });
 
   it('builds valid DID-PoP Authorization headers and fetches endpoint quota and /info', async () => {

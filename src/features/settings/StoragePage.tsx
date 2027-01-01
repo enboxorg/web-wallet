@@ -214,6 +214,7 @@ export default function StoragePage() {
   const mountedRef = useRef(true);
   const endpointGenRef = useRef(0);
   const prevDidRef = useRef(selectedDid);
+  const handledHandoffTokensRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -223,7 +224,11 @@ export default function StoragePage() {
   }, []);
 
   useEffect(() => {
-    if (urlHandoffToken && urlHandoffToken !== handoffToken) {
+    if (
+      urlHandoffToken
+      && urlHandoffToken !== handoffToken
+      && !handledHandoffTokensRef.current.has(urlHandoffToken)
+    ) {
       setHandoffToken(urlHandoffToken);
     }
   }, [urlHandoffToken, handoffToken]);
@@ -266,6 +271,17 @@ export default function StoragePage() {
     next.delete('st');
     setSearchParams(next, { replace: true });
   }, [searchParams, setSearchParams]);
+
+  const dismissHandoff = useCallback((tokenToDismiss: string | null) => {
+    if (tokenToDismiss) {
+      handledHandoffTokensRef.current.add(tokenToDismiss);
+    }
+    setHandoffToken(null);
+    setRemoteHandoff(null);
+    setHandoffUnavailable(false);
+    setHandoffError(null);
+    clearHandoffQueryParam();
+  }, [clearHandoffQueryParam]);
 
   const loadVault = useCallback(async () => {
     setVaultLoading(true);
@@ -395,20 +411,19 @@ export default function StoragePage() {
   }, [endpointStates]);
 
   async function handleClaimHandoff() {
-    if (!handoffToken || !identitiesReady || (!primaryProfileDid && !agentDidUri)) return;
+    const activeToken = handoffToken;
+    if (!activeToken || !identitiesReady || (!primaryProfileDid && !agentDidUri)) return;
     setHandoffClaiming(true);
     setHandoffError(null);
     try {
       const result = await claimAndApplyStarterStorageForExistingWallet(agent, {
-        handoffToken,
+        handoffToken: activeToken,
         ownerDid: primaryProfileDid || undefined,
         dwnEndpoints: bundleEndpoints,
         ...(agentBundleEndpoints.length > 0 ? { agentDwnEndpoints: agentBundleEndpoints } : {}),
         descriptorsByEndpoint,
       });
-      setHandoffToken(null);
-      setRemoteHandoff(null);
-      clearHandoffQueryParam();
+      dismissHandoff(activeToken);
       await loadVault();
       refreshAllEndpoints(false);
 
@@ -759,11 +774,7 @@ export default function StoragePage() {
               variant="ghost"
               size="sm"
               disabled={handoffClaiming}
-              onClick={() => {
-                setHandoffToken(null);
-                setRemoteHandoff(null);
-                clearHandoffQueryParam();
-              }}
+              onClick={() => dismissHandoff(handoffToken)}
             >
               Dismiss
             </Button>

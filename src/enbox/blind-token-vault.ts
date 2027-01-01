@@ -1,4 +1,5 @@
 import {
+  assertTrustedMintUrl,
   type BlindToken,
   claimTypedInvite,
   DEFAULT_MINT_URL,
@@ -12,7 +13,7 @@ import {
   type InviteGrantItem,
   isDwnAudience,
   isPendingInviteRedemptionExpired,
-  isTokenAlreadySpentError,
+  isPermanentTokenRejectionError,
   type MintConfigDocument,
   normalizeBaseUrl,
   normalizeInviteGrants,
@@ -27,6 +28,7 @@ import {
   type SerializedPreparedBlindState,
   type ServerBlindTokenDescriptor,
   validateBlindTokenServiceUrl,
+  verifyBlindTokenSignature,
 } from '@/lib/blind-tokens';
 
 import { normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
@@ -504,54 +506,19 @@ export function selectBestHeldToken(
   return eligible[0] ?? null;
 }
 
-export async function countAvailableTokensForEndpoint(
-  agent: BlindTokenVaultAgent | null | undefined,
-  descriptor?: ServerBlindTokenDescriptor,
-  nowMs: number = Date.now(),
-): Promise<number> {
-  if (!agent || !hasEncryptedSecrets(agent) || !descriptor) {
-    return 0;
-  }
-
-  try {
-    const vault = await loadBlindTokenVault(agent);
-    const inFlight = getInFlightSet(agent);
-    const pendingIds = getPendingTokenIds(vault);
-    const supportedUnits = new Set(descriptor.units.map((u) => u.unit));
-    const heldService = vault.serviceTokens[descriptor.audience] ?? [];
-    let total = 0;
-
-    for (const token of heldService) {
-      const key = tokenIdentityKey(token);
-      if (isTokenExpired(token, nowMs) || inFlight.has(key) || pendingIds.has(key)) {
-        continue;
-      }
-      const parsed = parseKeyId(token.kid);
-      if (parsed !== null && (supportedUnits.size === 0 || supportedUnits.has(parsed.unit))) {
-        total += 1;
-      }
-    }
-
-    return total;
-  } catch {
-    return 0;
-  }
-}
-
-export async function hasTokensForEndpoint(
-  agent: BlindTokenVaultAgent | null | undefined,
-  descriptor?: ServerBlindTokenDescriptor,
-  nowMs: number = Date.now(),
-): Promise<boolean> {
-  return (await countAvailableTokensForEndpoint(agent, descriptor, nowMs)) > 0;
-}
-
 export async function importDwnStorageTokens(
   agent: BlindTokenVaultAgent,
   params: {
     tokens: readonly BlindToken[];
     mintUrl?: string;
+    /**
+     * Explicit allowlist of trusted Mint issuer URLs (e.g. derived from verified
+     * DWN endpoint descriptors). Defaults strictly to `[DEFAULT_MINT_URL]`.
+     */
+    trustedMintUrls?: readonly string[];
     fetchFn?: typeof fetch;
+    signal?: AbortSignal;
+    nowMs?: number;
   },
 ): Promise<{
   addedCount: number;
@@ -566,41 +533,75 @@ export async function importDwnStorageTokens(
   }
   for (const tok of params.tokens) {
     const parsed = parseKeyId(tok?.kid ?? '');
-    if (!parsed || !isDwnAudience(parsed.aud) || typeof tok.msg !== 'string' || !tok.msg || typeof tok.sig !== 'string' || !tok.sig) {
+    if (
+      !parsed
+      || !isDwnAudience(parsed.aud)
+      || getStorageUnitBytes(parsed.unit) <= 0
+      || typeof tok.msg !== 'string'
+      || !tok.msg
+      || typeof tok.sig !== 'string'
+      || !tok.sig
+    ) {
       throw new Error('Received an invalid DWN storage token');
     }
   }
 
   return withVaultLock(agent, async () => {
     const vault = await loadBlindTokenVault(agent);
-    const mintUrl = resolveMintUrl(undefined, params.mintUrl || vault.mintUrl);
+    const candidateMintUrl = params.mintUrl?.trim() ? params.mintUrl : vault.mintUrl;
+    const mintUrl = assertTrustedMintUrl(candidateMintUrl, params.trustedMintUrls);
     const hasExistingTokens = Object.values(vault.serviceTokens).some((list) => list.length > 0);
     if (
       hasExistingTokens &&
       validateBlindTokenServiceUrl(vault.mintUrl, 'Mint URL') !== mintUrl
     ) {
-      // Only guard mint mismatch if caller explicitly supplied a different mintUrl.
-      if (params.mintUrl) {
+      throw new Error(
+        `Held storage tokens belong to ${vault.mintUrl}, not ${mintUrl}. Spend or clear existing tokens before switching mints.`,
+      );
+    }
+
+    const fetchTrustedMintConfig = async (cache?: RequestCache): Promise<MintConfigDocument> => {
+      const fetched = await fetchMintConfig(
+        mintUrl,
+        params.fetchFn,
+        params.signal,
+        cache ? { cache } : undefined,
+      );
+      if (validateBlindTokenServiceUrl(fetched.issuer, 'Mint config issuer') !== mintUrl) {
         throw new Error(
-          `Held storage tokens belong to ${vault.mintUrl}, not ${mintUrl}. Spend or clear existing tokens before switching mints.`,
+          `Mint config issuer (${fetched.issuer}) does not match trusted mint (${mintUrl}).`,
+        );
+      }
+      return fetched;
+    };
+
+    let config = await fetchTrustedMintConfig();
+    if (params.tokens.some((tok) => !config.keys.some((k) => k.kid === tok.kid))) {
+      config = await fetchTrustedMintConfig('no-store');
+    }
+
+    const nowMs = params.nowMs ?? Date.now();
+    const keyCache = new Map<string, CryptoKey>();
+    for (const tok of params.tokens) {
+      const verification = await verifyBlindTokenSignature(tok, config, {
+        requireDwnAudience: true,
+        nowMs,
+        keyCache,
+      });
+      if (!verification.valid) {
+        throw new Error(
+          `Refused to import unverified DWN storage token (${verification.code}): ${verification.reason}`,
         );
       }
     }
 
-    let config: MintConfigDocument | null = null;
-    try {
-      config = await fetchMintConfig(mintUrl, params.fetchFn);
-    } catch {
-      // Persist already-claimed DWN tokens even if mint metadata is temporarily unreachable.
-    }
-
-    const enriched = enrichTokensWithConfig(params.tokens, config);
+    const enriched = enrichTokensWithConfig(params.tokens, config, new Date(nowMs).toISOString());
     const { updated, addedCount, addedByAudience } = mergeServiceTokensIntoVault(vault, enriched, mintUrl);
     await saveBlindTokenVault(agent, updated);
     return {
       addedCount,
       addedByAudience,
-      summary: summarizeBlindTokenVault(updated),
+      summary: summarizeBlindTokenVault(updated, nowMs),
     };
   });
 }
@@ -958,55 +959,71 @@ export async function redeemStorageTokenForDid(
   );
   const fetchFn = params.fetchFn ?? fetch;
   const inFlight = getInFlightSet(agent);
+  const triedKeys = new Set<string>();
+  let lastPermanentError: unknown = null;
 
-  const chosen = await withVaultLock(agent, async () => {
-    const vault = await loadBlindTokenVault(agent);
-    const pendingIds = getPendingTokenIds(vault);
-    const excluded = new Set<string>([...inFlight, ...pendingIds]);
-    const bucket = vault.serviceTokens[params.descriptor.audience] ?? [];
-    const preferredUnit = params.preferredUnit ?? preferredStorageUnitForDid(params.did, agent.agentDid?.uri);
-    const strictUnit = params.strictUnit ?? true;
-    const match = selectBestHeldToken(bucket, params.descriptor, {
-      preferredUnit,
-      strictUnit,
-      nowMs,
-      excludedKeys: excluded,
+  while (true) {
+    const chosen = await withVaultLock(agent, async () => {
+      const vault = await loadBlindTokenVault(agent);
+      const pendingIds = getPendingTokenIds(vault);
+      const excluded = new Set<string>([...inFlight, ...pendingIds, ...triedKeys]);
+      const bucket = vault.serviceTokens[params.descriptor.audience] ?? [];
+      const preferredUnit = params.preferredUnit ?? preferredStorageUnitForDid(params.did, agent.agentDid?.uri);
+      const strictUnit = params.strictUnit ?? true;
+      const match = selectBestHeldToken(bucket, params.descriptor, {
+        preferredUnit,
+        strictUnit,
+        nowMs,
+        excludedKeys: excluded,
+      });
+      if (!match) {
+        return null;
+      }
+      const key = tokenIdentityKey(match.token);
+      inFlight.add(key);
+      triedKeys.add(key);
+      return match;
     });
-    if (!match) {
+
+    if (!chosen) {
+      if (lastPermanentError) {
+        throw lastPermanentError;
+      }
       throw new InsufficientStorageTokensError(
         `No matching storage token held for ${normalized}. Redeem a storage invite first.`,
         params.descriptor.audience,
       );
     }
-    inFlight.add(tokenIdentityKey(match.token));
-    return match;
-  });
 
-  try {
-    const registration = await postBlindTokenRegistration({
-      registrationUrl,
-      did: params.did,
-      blindTokens: [{ kid: chosen.token.kid, msg: chosen.token.msg, sig: chosen.token.sig }],
-      fetchFn,
-      signal: params.signal,
-    });
+    try {
+      const registration = await postBlindTokenRegistration({
+        registrationUrl,
+        did: params.did,
+        blindTokens: [{ kid: chosen.token.kid, msg: chosen.token.msg, sig: chosen.token.sig }],
+        fetchFn,
+        signal: params.signal,
+      });
 
-    await markServiceTokensSpent(agent, params.descriptor.audience, [chosen.token]);
-
-    return {
-      registration,
-      unit: chosen.unit,
-      grantedBytes: registration.grantedBytes ?? chosen.bytes,
-      durationSeconds: chosen.durationSeconds,
-    };
-  } catch (error) {
-    // Only discard already-spent service tokens on definitive 409 TokenAlreadySpent.
-    // Temporary 409 TokenReservationPending and 5xx/network failures retain the token for safe retry.
-    if (isTokenAlreadySpentError(error)) {
       await markServiceTokensSpent(agent, params.descriptor.audience, [chosen.token]);
-    } else {
+
+      return {
+        registration,
+        unit: chosen.unit,
+        grantedBytes: registration.grantedBytes ?? chosen.bytes,
+        durationSeconds: chosen.durationSeconds,
+      };
+    } catch (error) {
+      // Drop permanently rejected tokens (invalid signature, expired/unknown key,
+      // malformed token, or definitive 409 TokenAlreadySpent) and try the next
+      // eligible held token. Transient 5xx/429/network errors and temporary
+      // 409 TokenReservationPending retain the token for safe retry.
+      if (isPermanentTokenRejectionError(error)) {
+        await markServiceTokensSpent(agent, params.descriptor.audience, [chosen.token]);
+        lastPermanentError = error;
+        continue;
+      }
       inFlight.delete(tokenIdentityKey(chosen.token));
+      throw error;
     }
-    throw error;
   }
 }
