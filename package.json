@@ -16,7 +16,7 @@
   "dependencies": {
     "@cloudflare/blindrsa-ts": "0.4.6",
     "@enbox/agent": "0.8.62",
-    "@enbox/browser": "0.3.102",
+    "@enbox/browser": "0.3.103",
     "@enbox/connect": "0.1.36",
     "@enbox/crypto": "0.1.15",
     "@enbox/dids": "0.1.18",
