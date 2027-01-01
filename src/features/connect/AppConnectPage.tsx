@@ -1047,7 +1047,9 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
           throw err;
         }
       }
-      if (abortController.signal.aborted) {
+      // Once single-use starter credits have been claimed, finish creating the
+      // vault and importing them into the vault before honoring cancellation.
+      if (!remoteClaim && abortController.signal.aborted) {
         throw new DOMException('Registration cancelled.', 'AbortError');
       }
 
@@ -1058,7 +1060,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       if (recoveryPhrase) {
         setBackupPhrase(recoveryPhrase);
       }
-      if (abortController.signal.aborted) {
+      if (!remoteClaim && abortController.signal.aborted) {
         throw new DOMException('Registration cancelled.', 'AbortError');
       }
 
@@ -1449,7 +1451,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
             detail={statusMessage === POW_REGISTRATION_STATUS
               ? POW_PROGRESS_DETAIL
               : slowAuthHint ? SLOW_APPROVAL_HINT : undefined}
-            action={canCancelOnboarding ? (
+            action={canCancelOnboarding && statusMessage === POW_REGISTRATION_STATUS ? (
               <Button variant="secondary" size="sm" onClick={handleCancelOnboarding}>
                 Cancel
               </Button>

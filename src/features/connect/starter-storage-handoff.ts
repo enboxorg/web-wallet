@@ -303,20 +303,33 @@ export async function applyOnboardingStorageFunding(params: {
   signal?: AbortSignal;
   onStatus?: (message: string) => void;
 }): Promise<number | undefined> {
-  const { agent, blindEndpointsCount, funding, onStatus } = params;
+  const { agent, blindEndpointsCount, funding, onStatus, signal } = params;
   const creditsPerRound = Math.max(1, params.creditsPerBlockRound ?? Math.max(1, blindEndpointsCount));
   let totalBlocksPerEndpoint: number | undefined;
 
   if (funding.source === 'tokens') {
+    // Always persist already-claimed starter tokens into the vault before
+    // honoring cancellation so single-use starter credits are never discarded.
     onStatus?.('Adding storage credits...');
     const imported = await importMintCredits(agent, { tokens: funding.claim.tokens, mintUrl: funding.claim.mintUrl || DEFAULT_MINT_URL });
     totalBlocksPerEndpoint = (imported?.addedCredits ?? 0) > 0 && blindEndpointsCount > 0
       ? Math.min(funding.claim.blocksPerEndpoint, computeInitialStorageBlocks(imported.addedCredits, creditsPerRound))
       : funding.claim.blocksPerEndpoint;
+    if (signal?.aborted) {
+      throw new DOMException('Registration cancelled.', 'AbortError');
+    }
   } else if (funding.source === 'invite' && blindEndpointsCount > 0) {
+    if (signal?.aborted) {
+      throw new DOMException('Registration cancelled.', 'AbortError');
+    }
     onStatus?.('Redeeming storage invite...');
     const redeemed = await claimAndStoreInvite(agent, { mintUrl: DEFAULT_MINT_URL, inviteCode: funding.inviteCode });
     totalBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, creditsPerRound);
+    if (signal?.aborted) {
+      throw new DOMException('Registration cancelled.', 'AbortError');
+    }
+  } else if (signal?.aborted) {
+    throw new DOMException('Registration cancelled.', 'AbortError');
   }
 
   return registerAgentDidForOnboarding({ ...params, totalBlocksPerEndpoint });

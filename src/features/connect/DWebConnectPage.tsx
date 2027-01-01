@@ -526,9 +526,9 @@ export default function DWebConnectPage() {
       } else if (funding.source === 'manual') {
         storageFunding = { source: 'invite', inviteCode: funding.inviteCode };
       }
-      if (abortController.signal.aborted) {
-        throw new DOMException('Registration cancelled.', 'AbortError');
-      }
+      // Do not abort between claimOpenerStarterCredits and applyOnboardingStorageFunding:
+      // applyOnboardingStorageFunding persists any claimed tokens into the vault
+      // first, then honors abortController.signal before tenant registration.
 
       const storageBlocksPerEndpoint = await applyOnboardingStorageFunding({
         agent: liveAgent, dwnEndpoints: targetEndpoints,
@@ -792,7 +792,7 @@ export default function DWebConnectPage() {
           detail={statusMessage === POW_REGISTRATION_STATUS
             ? POW_PROGRESS_DETAIL
             : slowConnectHint ? SLOW_APPROVAL_HINT : undefined}
-          action={canCancelOnboarding ? (
+          action={canCancelOnboarding && statusMessage === POW_REGISTRATION_STATUS ? (
             <Button variant="secondary" size="sm" onClick={handleCancelOnboarding}>
               Cancel
             </Button>

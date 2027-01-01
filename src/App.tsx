@@ -99,6 +99,11 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
   const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
   const autoStartedRef = useRef(false);
   const autoAbortRef = useRef<AbortController | null>(null);
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
+  const dwnEndpointsRef = useRef(dwnEndpoints);
+  dwnEndpointsRef.current = dwnEndpoints;
+  const dwnEndpointsKey = dwnEndpoints.join('\0');
   const pendingAutoInitRef = useRef<{
     storageBlocksPerEndpoint: number | undefined;
     pendingCtx: ReturnType<typeof consumePendingRegistrationContext>;
@@ -143,11 +148,11 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
       signal: abortController.signal,
       onStatus: setAutoStatusMessage,
     };
-    autoCreateIdentity(agent, dwnEndpoints, opts)
+    autoCreateIdentity(agent, dwnEndpointsRef.current, opts)
       .then(() => {
         if (!active) return;
         queryClient.invalidateQueries({ queryKey: queryKeys.identities.all });
-        onDone();
+        onDoneRef.current();
       })
       .catch((err) => {
         if (!active) return;
@@ -171,7 +176,7 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
       abortController.abort(new DOMException('Registration cancelled.', 'AbortError'));
       if (autoAbortRef.current === abortController) autoAbortRef.current = null;
     };
-  }, [autoMode, agent, dwnEndpoints, onDone]);
+  }, [autoMode, agent, dwnEndpointsKey]);
 
   const handleCreate = useCallback(
     async (params: { displayName: string; avatar: Blob; hero: Blob }) => {
@@ -208,7 +213,7 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
       <Loader
         message={autoStatusMessage}
         detail={autoStatusMessage === POW_REGISTRATION_STATUS ? POW_PROGRESS_DETAIL : undefined}
-        action={(
+        action={autoStatusMessage === POW_REGISTRATION_STATUS ? (
           <Button
             variant="secondary"
             size="sm"
@@ -216,7 +221,7 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
           >
             Cancel
           </Button>
-        )}
+        ) : undefined}
         fullScreen
       />
     );
@@ -445,6 +450,10 @@ function AuthGate() {
     }
   }, [unlock]);
 
+  const handleFirstIdentityDone = useCallback(() => {
+    setIdentitySkipped(true);
+  }, []);
+
   const handleRestore = useCallback(
     async (phrase: string, pin: string, options?: WalletRestoreOptions) => {
       setAuthUiError(null);
@@ -585,7 +594,7 @@ function AuthGate() {
       <Loader
         message={setupFinalizingMessage}
         detail={setupFinalizingMessage === POW_REGISTRATION_STATUS ? POW_PROGRESS_DETAIL : undefined}
-        action={(
+        action={setupFinalizingMessage === POW_REGISTRATION_STATUS ? (
           <Button
             variant="secondary"
             size="sm"
@@ -593,7 +602,7 @@ function AuthGate() {
           >
             Cancel
           </Button>
-        )}
+        ) : undefined}
         fullScreen
       />
     );
@@ -625,7 +634,7 @@ function AuthGate() {
           <WalletBackgroundServices identities={identities} adoptDwnEndpoints={adoptDwnEndpoints} />
         )}
         <FirstIdentityGate
-          onDone={() => setIdentitySkipped(true)}
+          onDone={handleFirstIdentityDone}
         />
       </>
     );

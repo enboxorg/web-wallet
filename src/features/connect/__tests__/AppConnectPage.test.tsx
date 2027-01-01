@@ -2477,4 +2477,110 @@ describe('AppConnectPage', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('hides Cancel during relay starter-credit claim and vault creation, and still imports claimed tokens if aborted mid-claim', async () => {
+    mocks.authState.firstTime = true;
+    mocks.identities = [];
+    useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+    mocks.fetchConnectRequest.mockResolvedValue(connectRequest);
+    mocks.createPasskeyVault.mockReset();
+    mocks.createPasskeyVault.mockImplementation(
+      async (activate: (password: string) => Promise<void>) => activate('wrapped-vault-password'),
+    );
+    const agentWithRegistration = {
+      ...mocks.agent,
+      agentDid: { uri: 'did:dht:agent' },
+      rpc: { getServerInfo: vi.fn() },
+      sync: { refreshIdentityRouting: vi.fn(async () => {}) },
+    };
+    mocks.connectVault.mockImplementation(async () => {
+      useAuthStore.setState({ agent: agentWithRegistration as never, firstTime: false });
+      return 'recovery phrase words';
+    });
+    mocks.importMintCredits.mockResolvedValue({ addedCredits: 2 });
+
+    let releaseClaim!: (response: Response) => void;
+    const claimPromise = new Promise<Response>((resolve) => {
+      releaseClaim = resolve;
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === 'https://dwn.example/info') {
+        return new Response(
+          JSON.stringify({
+            registrationRequirements: ['blind-token-v1'],
+            blindToken: {
+              audience: 'dwn-example',
+              issuerUrls: ['https://mint.enbox.id'],
+              units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
+        return new Response(JSON.stringify({
+          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+          mintDenominations: [{ unit: 'c1', credits: 1 }],
+          tariffs: [{ aud: 'dwn-example', unit: 'storage-50mb-1yr', credits: 1 }],
+          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-example:storage-50mb-1yr:2026-Q4', aud: 'dwn-example', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
+        }), { status: 200 });
+      }
+      if (url === 'https://api.briand.app/api/onboarding/storage-handoff/handoffToken123456' && (!init?.method || init.method === 'GET')) {
+        return new Response(
+          JSON.stringify({
+            available: true,
+            claimed: false,
+            credits: 4,
+            blocksPerEndpoint: 2,
+            storageMbPerNode: 100,
+            expiresAt: '2026-12-01T00:00:00.000Z',
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === 'https://api.briand.app/api/onboarding/storage-handoff/handoffToken123456/claim' && init?.method === 'POST') {
+        return claimPromise;
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    try {
+      setPageUrl(`?st=handoffToken123456${DEEP_LINK_FRAGMENT}`);
+      const view = renderWithProviders(<AppConnectPage standalone />, {
+        initialRoute: `/connect/app?st=handoffToken123456${DEEP_LINK_FRAGMENT}`,
+      });
+
+      expect(await screen.findByText('Starter cloud storage ready')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /create wallet & connect/i }));
+
+      // During starter-credit claim / vault creation, Cancel must NOT be offered.
+      expect(await screen.findByText('Creating your wallet...')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
+
+      // Even if unmount aborts onboarding while the single-use claim is in flight,
+      // resolving the claim MUST still create the vault and import the claimed tokens.
+      view.unmount();
+      releaseClaim(new Response(
+        JSON.stringify({
+          mintUrl: 'https://mint.enbox.id',
+          blocksPerEndpoint: 2,
+          tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
+        }),
+        { status: 200 },
+      ));
+
+      await waitFor(() => {
+        expect(mocks.importMintCredits).toHaveBeenCalledWith(agentWithRegistration, {
+          tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
+          mintUrl: 'https://mint.enbox.id',
+        });
+      });
+      expect(mocks.ensureRegistrationForDids).not.toHaveBeenCalled();
+      expect(mocks.autoCreateIdentity).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

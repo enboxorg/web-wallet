@@ -494,21 +494,35 @@ describe('App auth restore flow', () => {
     }
   });
 
-  it('aborts in-flight auto-profile setup when FirstIdentityGate unmounts', async () => {
-    let observedSignal: AbortSignal | undefined;
+  it('does not abort or restart auto-profile setup on ordinary parent rerender, and aborts on real unmount', async () => {
+    const observedSignals: Array<AbortSignal | undefined> = [];
     mocks.authState.unlocked = true;
     mocks.authState.agent = { agentDid: { uri: 'did:dht:agent' } } as never;
     mocks.autoCreateIdentity.mockImplementation((_agent, _eps, opts?: { signal?: AbortSignal }) => {
-      observedSignal = opts?.signal;
+      observedSignals.push(opts?.signal);
       return new Promise(() => {});
     });
     markJustOnboarded();
 
     const view = renderApp();
-    await waitFor(() => expect(mocks.autoCreateIdentity).toHaveBeenCalledOnce());
-    expect(observedSignal?.aborted).toBe(false);
+    await waitFor(() => expect(mocks.autoCreateIdentity).toHaveBeenCalledTimes(1));
+    expect(observedSignals[0]?.aborted).toBe(false);
+    // Cancel is hidden during non-PoW profile setup.
+    expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
 
+    // Ordinary parent rerender (including a fresh array instance with identical endpoints)
+    // must NOT abort or restart the in-flight autoCreateIdentity attempt.
+    mocks.authState.dwnEndpoints = ['https://wallet-default.example/dwn'];
+    view.rerender(
+      <MemoryRouter initialEntries={['/']}>
+        <App />
+      </MemoryRouter>,
+    );
+    expect(mocks.autoCreateIdentity).toHaveBeenCalledTimes(1);
+    expect(observedSignals[0]?.aborted).toBe(false);
+
+    // Real unmount aborts the in-flight setup signal cleanly.
     view.unmount();
-    expect(observedSignal?.aborted).toBe(true);
+    expect(observedSignals[0]?.aborted).toBe(true);
   });
 });
