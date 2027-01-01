@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/Button';
 import { Loader } from '@/components/ui/Loader';
 import { NetworkOptionsDisclosure } from '@/components/ui/DwnEndpointEditor';
 import { TermsOfServiceBox } from '@/components/ui/TermsOfServiceBox';
+import { getOnboardingDecisionHint } from '@/components/connect/onboarding-hint';
 import { StarterStorageOnboardingSection } from '@/components/connect/StarterStorageInviteBox';
 import {
   ConsentBrandBar,
@@ -82,11 +83,13 @@ import type { InvitePreview } from '@/lib/blind-tokens';
 import {
   applyOnboardingStorageFunding,
   claimOpenerStarterCredits,
+  isMatchingValidInvitePreview,
   probeOpenerStarterCredits,
   validateStarterInviteCode,
   type OpenerStarterAvailability,
 } from './starter-storage-handoff';
 import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
+import { hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
 
 type Phase = 'waiting' | 'request' | 'connecting' | 'done' | 'error' | 'not-popup';
 
@@ -861,6 +864,8 @@ export default function DWebConnectPage() {
                     {!creditBlock && (
                       <StarterStorageOnboardingSection
                         blindEndpointCount={blindEndpoints.length}
+                        creditEndpoints={blindEndpoints}
+                        inConnectFlow
                         requiredCredits={onboardGates.requiredCredits}
                         starterStorageMbPerNode={openerStarter?.storageMbPerNode}
                         appLabel={displayAppName ?? requesterLabel}
@@ -979,12 +984,25 @@ export default function DWebConnectPage() {
                     : authenticationOnly ? 'Sign in' : 'Approve'}
                 </Button>
               )}
-              hint={onboardingSupported && (
-                <>
-                  New to Enbox? This sets up a wallet and profile on this device,
-                  then connects it to {displayAppName ?? requesterLabel}. Nothing else to fill in.
-                </>
-              )}
+              hint={onboardingSupported && (() => {
+                const manualInviteRequired = blindEndpoints.length > 0 && !openerStarter;
+                const hasValidatedInvite = manualInviteRequired
+                  && isMatchingValidInvitePreview(
+                    starterInvitePreview,
+                    starterInviteCode,
+                    onboardGates.requiredCredits,
+                  );
+                return getOnboardingDecisionHint({
+                  intro: `New to Enbox? This sets up a wallet and profile on this device, then connects it to ${displayAppName ?? requesterLabel}.`,
+                  needsInvite: manualInviteRequired && !hasValidatedInvite,
+                  hasValidatedInvite,
+                  needsTerms: onboardGates.unacceptedTerms,
+                  hasAcceptedTerms: onboardGates.termsEndpoints.length > 0 && !onboardGates.unacceptedTerms,
+                  isEnboxCloudCredit: hasEnboxCloudEndpoint(blindEndpoints),
+                  isChecking: onboardGates.isChecking,
+                  hasGateError: Boolean(onboardGateAlert),
+                });
+              })()}
             />
           )}
         </div>

@@ -77,6 +77,23 @@ export const formatEndpointHost = (endpoint: string): string => {
   try { return new URL(endpoint).host; } catch { return endpoint; }
 };
 
+export function isEnboxCloudEndpoint(endpoint: string): boolean {
+  try {
+    const host = new URL(endpoint).hostname.toLowerCase();
+    return host !== 'dev.dwn.enbox.id' && (host === 'dwn.enbox.id' || host.endsWith('.dwn.enbox.id'));
+  } catch {
+    return false;
+  }
+}
+
+export function hasEnboxCloudEndpoint(endpoints: readonly string[]): boolean {
+  return endpoints.some(isEnboxCloudEndpoint);
+}
+
+export function areAllEnboxCloudEndpoints(endpoints: readonly string[]): boolean {
+  return endpoints.length > 0 && endpoints.every(isEnboxCloudEndpoint);
+}
+
 export function createTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal) {
   const controller = new AbortController();
   const onAbort = (): void => controller.abort(externalSignal?.reason);

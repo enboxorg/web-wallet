@@ -201,6 +201,7 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
           <div className="w-full max-w-sm">
             <StarterStorageInviteBox
               blindEndpointCount={creditNeeds.shortfall}
+              creditEndpoints={gates.creditEndpoints}
               inviteCode={inviteCode}
               onInviteCodeChange={setInviteCode}
               preview={invitePreview}

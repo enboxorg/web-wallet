@@ -511,6 +511,30 @@ export default function CreditsPage() {
             <p className="mt-0.5 text-sm text-text-tertiary">
               Mint blind credits without revealing which identity or DWN will later spend them.
             </p>
+            <p className="mt-1.5 text-xs leading-relaxed text-text-tertiary">
+              {(() => {
+                let isEnboxCloudMint = false;
+                try {
+                  const host = new URL(vaultSummary?.mintUrl || DEFAULT_MINT_URL).hostname.toLowerCase();
+                  isEnboxCloudMint = host === 'mint.enbox.id' || host.endsWith('.mint.enbox.id');
+                } catch {
+                  isEnboxCloudMint = false;
+                }
+                return isEnboxCloudMint
+                  ? 'Managed Enbox Cloud storage is invite-only during preview — an invite portal is coming soon.'
+                  : 'Storage credits for this mint require an invite code from its operator.';
+              })()}{' '}
+              For free, no-invite development, use{' '}
+              <a
+                href="https://dev-wallet.enbox.id"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-accent underline underline-offset-2 hover:text-accent/80"
+              >
+                dev-wallet.enbox.id
+              </a>{' '}
+              or point your profile&apos;s DWN endpoints at your own DWN.
+            </p>
           </div>
         </div>
 

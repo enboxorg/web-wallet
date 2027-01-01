@@ -6,6 +6,7 @@ import {
   claimRemoteStarterCredits,
   computeInitialStorageBlocks,
   detectBlindTokenEndpoints,
+  isMatchingValidInvitePreview,
   parseStarterHandoffToken,
   probeOpenerStarterCredits,
   probeRemoteStarterCredits,
@@ -430,7 +431,7 @@ describe('starter-storage-handoff', () => {
       }),
     ).rejects.toThrow(/has 1 credit, but 2 are needed/i);
 
-    const cached = { valid: true, credits: 4, remainingUses: 1, expiresAt: null };
+    const cached = { valid: true, credits: 4, remainingUses: 1, expiresAt: null, checkedCode: 'ENBOX-GOOD' };
     const validated = await validateStarterInviteCode({
       inviteCode: ' ENBOX-GOOD ',
       blindEndpointsCount: 2,
@@ -439,6 +440,41 @@ describe('starter-storage-handoff', () => {
     });
     expect(validated).toEqual({ inviteCode: 'ENBOX-GOOD', preview: cached });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Must NOT reuse a cached preview bound to a different code or missing checkedCode.
+    const invalidFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ valid: false, credits: 0, remainingUses: 0, expiresAt: null }), { status: 200 }),
+    );
+    await expect(
+      validateStarterInviteCode({
+        inviteCode: 'ENBOX-DIFFERENT',
+        blindEndpointsCount: 2,
+        cachedPreview: cached,
+        fetchFn: invalidFetch as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/invalid, already used, or expired/i);
+    expect(invalidFetch).toHaveBeenCalledTimes(1);
+
+    const freshFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ valid: true, credits: 2, remainingUses: 1, expiresAt: null }), { status: 200 }),
+    );
+    const freshValidated = await validateStarterInviteCode({
+      inviteCode: ' ENBOX-FRESH ',
+      blindEndpointsCount: 2,
+      cachedPreview: { valid: true, credits: 4, remainingUses: 1, expiresAt: null },
+      fetchFn: freshFetch as unknown as typeof fetch,
+    });
+    expect(freshFetch).toHaveBeenCalledTimes(1);
+    expect(freshValidated).toEqual({
+      inviteCode: 'ENBOX-FRESH',
+      preview: { valid: true, credits: 2, remainingUses: 1, expiresAt: null, checkedCode: 'ENBOX-FRESH' },
+    });
+
+    expect(isMatchingValidInvitePreview(cached, ' ENBOX-GOOD ', 2)).toBe(true);
+    expect(isMatchingValidInvitePreview(cached, 'ENBOX-OTHER', 2)).toBe(false);
+    expect(isMatchingValidInvitePreview(cached, '   ', 2)).toBe(false);
+    expect(isMatchingValidInvitePreview({ valid: true, credits: 4, remainingUses: 1, expiresAt: null }, 'ENBOX-GOOD', 2)).toBe(false);
+    expect(isMatchingValidInvitePreview(cached, 'ENBOX-GOOD', 5)).toBe(false);
   });
 
   it('uses tariff-aware creditsPerBlockRound when splitting agent vs primary identity blocks', async () => {

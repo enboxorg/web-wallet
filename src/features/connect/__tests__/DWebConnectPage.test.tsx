@@ -60,6 +60,7 @@ const mocks = vi.hoisted(() => {
         metadata: { name: 'Alice' },
       },
     ] as any[],
+    dwnEndpoints: ['https://dwn.example'],
   };
 });
 
@@ -77,7 +78,7 @@ vi.mock('@/enbox/hooks/use-auth', () => ({
     unlock: vi.fn(),
     restore: vi.fn(),
     lock: vi.fn(),
-    dwnEndpoints: ['https://dwn.example'],
+    dwnEndpoints: mocks.dwnEndpoints,
     error: null,
     isLoading: false,
   }),
@@ -1424,6 +1425,177 @@ describe('DWebConnectPage', () => {
     } finally {
       fetchSpy.mockRestore();
       vi.unstubAllEnvs();
+    }
+  });
+
+  it('hides "Nothing else to fill in." when an invite code or ToS acceptance is required and shows it when neither is needed', async () => {
+    mocks.firstTime = true;
+    useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+
+    let mode: 'free' | 'invite' | 'tos' = 'free';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
+        return new Response(JSON.stringify({
+          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+          mintDenominations: [{ unit: 'c1', credits: 1 }],
+          tariffs: [{ aud: 'dwn-example', unit: 'storage-50mb-1yr', credits: 1 }],
+          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-example:storage-50mb-1yr:2026-Q4', aud: 'dwn-example', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
+        }), { status: 200 });
+      }
+      if (url === 'https://mint.enbox.id/v1/invites/info') {
+        return new Response(JSON.stringify({ valid: true, credits: 2, remainingUses: 1, expiresAt: null }), { status: 200 });
+      }
+      if (url.endsWith('/registration/terms-of-service')) {
+        return new Response('Popup node Terms v1', { status: 200 });
+      }
+      if (mode === 'invite') {
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: 'dwn-example', issuerUrls: ['https://mint.enbox.id'],
+            units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+          },
+        }), { status: 200 });
+      }
+      if (mode === 'tos') {
+        return new Response(JSON.stringify({
+          registrationRequirements: ['proof-of-work-sha256-v0', 'terms-of-service'],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 });
+    });
+
+    try {
+      // 1. Free / no requirements -> shows "Nothing else to fill in."
+      const view = render(<DWebConnectPage />);
+      expect(await screen.findByText(/Nothing else to fill in\./i)).toBeInTheDocument();
+      view.unmount();
+
+      // 2. Third-party blind-token node -> generic credit wording (no Enbox Cloud / invite portal / new-tab link).
+      mode = 'invite';
+      const { unmount: unmountThirdParty } = render(<DWebConnectPage />);
+      expect(await screen.findByPlaceholderText(/ENBOX-/i)).toBeInTheDocument();
+      expect(screen.queryByText(/Nothing else to fill in/i)).not.toBeInTheDocument();
+      expect(screen.getByText(/Enter your invite code above to activate storage credits/i)).toBeInTheDocument();
+      expect(screen.getByText(/Storage credits for these nodes require an invite code from their operator/i)).toBeInTheDocument();
+      expect(screen.queryByText(/Enbox Cloud/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/invite portal/i)).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: /dev-wallet/i })).not.toBeInTheDocument();
+      unmountThirdParty();
+
+      // 3. Enbox Cloud blind-token node -> Enbox Cloud + invite portal wording, no new-tab link, and updates hint once validated.
+      mocks.dwnEndpoints = ['https://cf-east.dwn.enbox.id'];
+      const utils = render(<DWebConnectPage />);
+      const inviteInput = await screen.findByPlaceholderText(/ENBOX-/i);
+      expect(screen.queryByText(/Nothing else to fill in/i)).not.toBeInTheDocument();
+      expect(screen.getByText(/Enter your invite code above to activate Enbox Cloud storage/i)).toBeInTheDocument();
+      expect(screen.getByText(/invite portal is coming soon/i)).toBeInTheDocument();
+      expect(screen.getByText(/switch endpoints in Network options or return to the app and choose Enbox Dev/i)).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: /dev-wallet/i })).not.toBeInTheDocument();
+
+      fireEvent.change(inviteInput, { target: { value: 'ENBOX-GOOD-CODE' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+      expect(await screen.findByText(/Everything above is ready — create your wallet to continue\./i)).toBeInTheDocument();
+      expect(screen.queryByText(/Enter your invite code above/i)).not.toBeInTheDocument();
+      utils.unmount();
+      mocks.dwnEndpoints = ['https://dwn.example'];
+
+      // 4. ToS required -> hides "Nothing else to fill in.", and updates hint once accepted.
+      mode = 'tos';
+      render(<DWebConnectPage />);
+      expect(await screen.findByText('Popup node Terms v1')).toBeInTheDocument();
+      expect(screen.queryByText(/Nothing else to fill in/i)).not.toBeInTheDocument();
+      expect(screen.getByText(/Review and accept the node terms above, then create your wallet\./i)).toBeInTheDocument();
+
+      for (const box of screen.getAllByRole('checkbox')) {
+        fireEvent.click(box);
+      }
+      expect(await screen.findByText(/Everything above is ready — create your wallet to continue\./i)).toBeInTheDocument();
+      expect(screen.queryByText(/Review and accept the node terms above/i)).not.toBeInTheDocument();
+    } finally {
+      mocks.dwnEndpoints = ['https://dwn.example'];
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('ignores stale Check responses when invite code is cleared or changed mid-flight and omits 50 MiB claims on third-party nodes', async () => {
+    mocks.firstTime = true;
+    useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+
+    const pendingReleases: Array<() => void> = [];
+    let thirdPartyTariff = false;
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
+        const unit = thirdPartyTariff ? 'storage-120mb-1yr' : 'storage-50mb-1yr';
+        const credits = thirdPartyTariff ? 2 : 1;
+        return new Response(JSON.stringify({
+          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+          mintDenominations: [{ unit: 'c1', credits: 1 }],
+          tariffs: [{ aud: 'dwn-example', unit, credits }],
+          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: `dwn-example:${unit}:2026-Q4`, aud: 'dwn-example', unit, epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
+        }), { status: 200 });
+      }
+      if (url === 'https://mint.enbox.id/v1/invites/info') {
+        if (!thirdPartyTariff) {
+          await new Promise<void>((resolve) => { pendingReleases.push(resolve); });
+        }
+        return new Response(JSON.stringify({ valid: true, credits: 2, remainingUses: 1, expiresAt: null }), { status: 200 });
+      }
+      const unit = thirdPartyTariff ? 'storage-120mb-1yr' : 'storage-50mb-1yr';
+      const bytes = thirdPartyTariff ? 120 * 1024 * 1024 : 50 * 1024 * 1024;
+      return new Response(JSON.stringify({
+        registrationRequirements: ['blind-token-v1'],
+        blindToken: {
+          audience: 'dwn-example', issuerUrls: ['https://mint.enbox.id'],
+          units: [{ unit, bytes, durationSeconds: 31_536_000 }],
+        },
+      }), { status: 200 });
+    });
+
+    try {
+      mocks.dwnEndpoints = ['https://cf-east.dwn.enbox.id'];
+      const view = render(<DWebConnectPage />);
+      const input = await screen.findByPlaceholderText(/ENBOX-/i);
+
+      // (a) Clearing while Check is in flight ignores stale response.
+      fireEvent.change(input, { target: { value: 'ENBOX-OLD' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+      fireEvent.change(input, { target: { value: '' } });
+      await waitFor(() => expect(pendingReleases).toHaveLength(1));
+      pendingReleases[0]!();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(screen.queryByText(/Everything above is ready/i)).not.toBeInTheDocument();
+      expect(screen.getByText(/Enter your invite code above to activate Enbox Cloud storage/i)).toBeInTheDocument();
+
+      // (b) Replacing with a different code while Check is in flight ignores stale response.
+      fireEvent.change(input, { target: { value: 'ENBOX-FIRST' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+      fireEvent.change(input, { target: { value: 'ENBOX-DIFFERENT' } });
+      await waitFor(() => expect(pendingReleases).toHaveLength(2));
+      pendingReleases[1]!();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(screen.queryByText(/Everything above is ready/i)).not.toBeInTheDocument();
+      expect(screen.getByText(/Enter your invite code above to activate Enbox Cloud storage/i)).toBeInTheDocument();
+      view.unmount();
+
+      // (c) 2-credit third-party DWN shows verified credit count/minimum and NO 50 MiB claim.
+      thirdPartyTariff = true;
+      mocks.dwnEndpoints = ['https://paid.example.com'];
+      render(<DWebConnectPage />);
+      const thirdPartyInput = await screen.findByPlaceholderText(/ENBOX-/i);
+      fireEvent.change(thirdPartyInput, { target: { value: 'TEST-2CR-CODE' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+      expect(await screen.findByText('2 credits')).toBeInTheDocument();
+      expect(screen.getByText('These DWN endpoints require storage credits (2 credit min).')).toBeInTheDocument();
+      expect(screen.queryByText(/50 MiB/i)).not.toBeInTheDocument();
+    } finally {
+      mocks.dwnEndpoints = ['https://dwn.example'];
+      fetchSpy.mockRestore();
     }
   });
 });

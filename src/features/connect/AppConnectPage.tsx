@@ -32,6 +32,7 @@ import { Loader } from '@/components/ui/Loader';
 import { ErrorAlert } from '@/components/ui/ErrorAlert';
 import { NetworkOptionsDisclosure } from '@/components/ui/DwnEndpointEditor';
 import { TermsOfServiceBox } from '@/components/ui/TermsOfServiceBox';
+import { getOnboardingDecisionHint } from '@/components/connect/onboarding-hint';
 import { StarterStorageOnboardingSection } from '@/components/connect/StarterStorageInviteBox';
 import {
   PermissionDisplay,
@@ -89,6 +90,7 @@ import {
   isDevWallet,
   normalizeDwnEndpoints,
 } from '@/lib/dwn-endpoints';
+import { hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
 import { sanitizeDisplayText } from '@/lib/display-text';
 import { autoCreateIdentity } from '@/lib/auto-identity';
 import {
@@ -122,6 +124,7 @@ import type { InvitePreview } from '@/lib/blind-tokens';
 import {
   applyOnboardingStorageFunding,
   claimRemoteStarterCredits,
+  isMatchingValidInvitePreview,
   probeRemoteStarterCredits,
   validateStarterInviteCode,
   type RemoteStarterAvailability,
@@ -1540,6 +1543,8 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                     {!creditBlock && (
                       <StarterStorageOnboardingSection
                         blindEndpointCount={blindEndpoints.length}
+                        creditEndpoints={blindEndpoints}
+                        inConnectFlow
                         requiredCredits={onboardGates.requiredCredits}
                         starterStorageMbPerNode={remoteStarter?.storageMbPerNode}
                         appLabel={displayAppName ?? 'app'}
@@ -1658,12 +1663,25 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                     : authenticationOnly ? 'Sign in' : 'Approve'}
                 </Button>
               )}
-              hint={onboardingSupported && (
-                <>
-                  New here? This sets up a wallet and profile on this phone, then
-                  connects it to {displayAppName ?? 'the app'}. Nothing else to fill in.
-                </>
-              )}
+              hint={onboardingSupported && (() => {
+                const manualInviteRequired = blindEndpoints.length > 0 && !remoteStarter;
+                const hasValidatedInvite = manualInviteRequired
+                  && isMatchingValidInvitePreview(
+                    starterInvitePreview,
+                    starterInviteCode,
+                    onboardGates.requiredCredits,
+                  );
+                return getOnboardingDecisionHint({
+                  intro: `New here? This sets up a wallet and profile on this phone, then connects it to ${displayAppName ?? 'the app'}.`,
+                  needsInvite: manualInviteRequired && !hasValidatedInvite,
+                  hasValidatedInvite,
+                  needsTerms: onboardGates.unacceptedTerms,
+                  hasAcceptedTerms: onboardGates.termsEndpoints.length > 0 && !onboardGates.unacceptedTerms,
+                  isEnboxCloudCredit: hasEnboxCloudEndpoint(blindEndpoints),
+                  isChecking: onboardGates.isChecking,
+                  hasGateError: Boolean(onboardGateAlert),
+                });
+              })()}
             />
           )}
         </div>
