@@ -7,7 +7,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Effect, Layer } from 'effect';
 
-import { ensureRegistrationEffect, type RegistrationExecutionOptions } from '../registration';
+import {
+  ensureRegistrationEffect,
+  isRegistrationCancelledError,
+  POW_REGISTRATION_STATUS,
+  type RegistrationExecutionOptions,
+} from '../registration';
 import { runEnboxPromise } from '../effect/runtime';
 import { RegistrationTokenStore, currentAgentLayer } from '../effect/services';
 import type { RegistrationTokenData } from '../types';
@@ -142,5 +147,84 @@ describe('ensureRegistrationEffect with real @enbox/dwn-clients DwnRegistrar', (
 
     expect(postedBody?.providerAuth).toEqual({ registrationToken: 'prov-token-123' });
     expect((postedBody?.registrationData as Record<string, unknown>)?.termsOfServiceHash).toBe(acceptedHash);
+  });
+
+  it('aborts real DwnRegistrar proof-of-work solving immediately on user cancellation and reports PoW status', async () => {
+    const endpoint = 'https://pow-cancel-real.example';
+    let postCount = 0;
+    const statuses: string[] = [];
+    const controller = new AbortController();
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === `${endpoint}/registration/proof-of-work`) {
+        // Cancel shortly after the solver starts working on an impossible hash target.
+        setTimeout(() => controller.abort(new DOMException('Registration cancelled.', 'AbortError')), 15);
+        return new Response(JSON.stringify({
+          challengeNonce: '00112233445566778899aabbccddeeff',
+          maximumAllowedHashValue: '0'.repeat(64),
+        }), { status: 200 });
+      }
+      if (url === `${endpoint}/registration` && init?.method === 'POST') {
+        postCount += 1;
+        return new Response(null, { status: 200 });
+      }
+      return new Response('missing', { status: 404 });
+    }));
+
+    const serverInfo = { registrationRequirements: ['proof-of-work-sha256-v0'] };
+    let caught: unknown;
+    try {
+      await runRealRegistration(serverInfo, endpoint, {
+        serverInfoByEndpoint: { [endpoint]: serverInfo as never },
+        signal: controller.signal,
+        onStatus: (msg) => { statuses.push(msg); },
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(isRegistrationCancelledError(caught)).toBe(true);
+    expect(statuses).toEqual([POW_REGISTRATION_STATUS]);
+    expect(postCount).toBe(0);
+  });
+
+  it('aborts real DwnRegistrar proof-of-work solving when powTimeoutMs expires without retrying', async () => {
+    const endpoint = 'https://pow-timeout-real.example';
+    let challengeFetches = 0;
+    let postCount = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === `${endpoint}/registration/proof-of-work`) {
+        challengeFetches += 1;
+        return new Response(JSON.stringify({
+          challengeNonce: '00112233445566778899aabbccddeeff',
+          maximumAllowedHashValue: '0'.repeat(64),
+        }), { status: 200 });
+      }
+      if (url === `${endpoint}/registration` && init?.method === 'POST') {
+        postCount += 1;
+        return new Response(null, { status: 200 });
+      }
+      return new Response('missing', { status: 404 });
+    }));
+
+    const serverInfo = { registrationRequirements: ['proof-of-work-sha256-v0'] };
+    let caught: unknown;
+    try {
+      await runRealRegistration(serverInfo, endpoint, {
+        serverInfoByEndpoint: { [endpoint]: serverInfo as never },
+        powTimeoutMs: 25,
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(isRegistrationCancelledError(caught)).toBe(false);
+    expect(challengeFetches).toBe(1);
+    expect(postCount).toBe(0);
+    const err = caught as Error & { cause?: { failures?: Array<{ message?: string }> } };
+    expect(err.cause?.failures?.[0]?.message).toMatch(/Proof-of-work registration.*timed out/i);
   });
 });

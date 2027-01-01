@@ -2,7 +2,7 @@
  * Mutation hooks for identity CRUD operations.
  */
 
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useAgent } from './use-agent';
 import { queryKeys } from '../queries/query-keys';
 import {
@@ -43,6 +43,14 @@ function upsertIdentity(existing: unknown, identity: unknown): unknown[] {
   );
 }
 
+export function upsertIdentityInCache(queryClient: QueryClient, identity: unknown): void {
+  queryClient.setQueryData(
+    queryKeys.identities.all,
+    (existing) => upsertIdentity(existing, identity),
+  );
+  void queryClient.invalidateQueries({ queryKey: queryKeys.identities.all });
+}
+
 export function useCreateIdentity() {
   const agent = useAgent();
   const queryClient = useQueryClient();
@@ -50,22 +58,14 @@ export function useCreateIdentity() {
   return useMutation({
     mutationFn: (params: CreateIdentityParams) => createIdentity(agent, params),
     onSuccess: (identity) => {
-      queryClient.setQueryData(
-        queryKeys.identities.all,
-        (existing) => upsertIdentity(existing, identity),
-      );
-      queryClient.invalidateQueries({ queryKey: queryKeys.identities.all });
+      upsertIdentityInCache(queryClient, identity);
     },
     onError: (error) => {
       const publishedIdentity = error instanceof PublishedIdentitySetupError
         ? error.publishedIdentity
         : undefined;
       if (publishedIdentity !== undefined) {
-        queryClient.setQueryData(
-          queryKeys.identities.all,
-          (existing) => upsertIdentity(existing, publishedIdentity),
-        );
-        queryClient.invalidateQueries({ queryKey: queryKeys.identities.all });
+        upsertIdentityInCache(queryClient, publishedIdentity);
       }
     },
   });

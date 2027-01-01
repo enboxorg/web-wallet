@@ -23,6 +23,7 @@ import {
 } from '@/enbox/blind-token-vault';
 import {
   ensureRegistrationForDids,
+  throwIfRegistrationAborted,
   type RegistrationExecutionOptions,
 } from '@/enbox/registration';
 import type { EnboxAgent } from '@/enbox/types';
@@ -249,13 +250,27 @@ export async function registerAgentDidForOnboarding(params: {
   totalBlocksPerEndpoint?: number;
   serverInfoByEndpoint?: Record<string, ServerInfo>;
   acceptedTermsHashesByEndpoint?: Record<string, string>;
+  signal?: AbortSignal;
+  onStatus?: (message: string) => void;
 }): Promise<number | undefined> {
-  const { agent, dwnEndpoints, blindEndpointsCount, blindEndpoints, totalBlocksPerEndpoint, serverInfoByEndpoint, acceptedTermsHashesByEndpoint } = params;
+  const {
+    agent,
+    dwnEndpoints,
+    blindEndpointsCount,
+    blindEndpoints,
+    totalBlocksPerEndpoint,
+    serverInfoByEndpoint,
+    acceptedTermsHashesByEndpoint,
+    signal,
+    onStatus,
+  } = params;
   if (dwnEndpoints.length === 0 || !agent.agentDid?.uri || typeof agent.rpc?.getServerInfo !== 'function') return totalBlocksPerEndpoint;
 
   const baseOptions: RegistrationExecutionOptions = {
     ...(serverInfoByEndpoint ? { serverInfoByEndpoint } : {}),
     ...(acceptedTermsHashesByEndpoint ? { acceptedTermsHashesByEndpoint } : {}),
+    ...(signal ? { signal } : {}),
+    ...(onStatus ? { onStatus } : {}),
   };
   const register = async (eps: string[], extra?: RegistrationExecutionOptions) => {
     const opts = { ...baseOptions, ...extra };
@@ -286,22 +301,30 @@ export async function applyOnboardingStorageFunding(params: {
   funding: OnboardingStorageFundingInput;
   serverInfoByEndpoint?: Record<string, ServerInfo>;
   acceptedTermsHashesByEndpoint?: Record<string, string>;
+  signal?: AbortSignal;
   onStatus?: (message: string) => void;
 }): Promise<number | undefined> {
-  const { agent, blindEndpointsCount, funding, onStatus } = params;
+  const { agent, blindEndpointsCount, funding, onStatus, signal } = params;
   const creditsPerRound = Math.max(1, params.creditsPerBlockRound ?? Math.max(1, blindEndpointsCount));
   let totalBlocksPerEndpoint: number | undefined;
 
   if (funding.source === 'tokens') {
+    // Always persist already-claimed starter tokens into the vault before
+    // honoring cancellation so single-use starter credits are never discarded.
     onStatus?.('Adding storage credits...');
     const imported = await importMintCredits(agent, { tokens: funding.claim.tokens, mintUrl: funding.claim.mintUrl || DEFAULT_MINT_URL });
     totalBlocksPerEndpoint = (imported?.addedCredits ?? 0) > 0 && blindEndpointsCount > 0
       ? Math.min(funding.claim.blocksPerEndpoint, computeInitialStorageBlocks(imported.addedCredits, creditsPerRound))
       : funding.claim.blocksPerEndpoint;
+    throwIfRegistrationAborted(signal);
   } else if (funding.source === 'invite' && blindEndpointsCount > 0) {
+    throwIfRegistrationAborted(signal);
     onStatus?.('Redeeming storage invite...');
     const redeemed = await claimAndStoreInvite(agent, { mintUrl: DEFAULT_MINT_URL, inviteCode: funding.inviteCode });
     totalBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, creditsPerRound);
+    throwIfRegistrationAborted(signal);
+  } else {
+    throwIfRegistrationAborted(signal);
   }
 
   return registerAgentDidForOnboarding({ ...params, totalBlocksPerEndpoint });

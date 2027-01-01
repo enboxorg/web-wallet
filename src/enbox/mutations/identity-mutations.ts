@@ -24,7 +24,11 @@ import {
 import type { EnboxAgent } from '../types';
 import { installModulesEffect } from '../modules';
 import { ensureIdentitySyncOptionsEffect } from '../identity-sync';
-import { ensureRegistrationEffect, type RegistrationExecutionOptions } from '../registration';
+import {
+  createRegistrationAbortError,
+  ensureRegistrationEffect,
+  type RegistrationExecutionOptions,
+} from '../registration';
 import { getVaultSummary } from '../blind-token-vault';
 import { fetchEndpointBlindTokenInfo, type MintConfigDocument, type ServerBlindTokenDescriptor } from '@/lib/blind-tokens';
 import {
@@ -228,6 +232,8 @@ export interface CreateIdentityParams {
   storageBlocksPerEndpoint?: number;
   serverInfoByEndpoint?: Record<string, ServerInfo>;
   acceptedTermsHashesByEndpoint?: Record<string, string>;
+  signal?: AbortSignal;
+  onStatus?: (message: string) => void;
 }
 
 /** Validate gates (supported method, ToS hash, valid blindToken, credits) before identity.create. */
@@ -352,6 +358,9 @@ export function createIdentityEffect(params: CreateIdentityParams) {
       catch : sdkError('identity.validateDwnEndpoints'),
     });
     const resolvedServerInfo = yield* preflightIdentityCreationGatesEffect(dwnEndpoints, params);
+    if (params.signal?.aborted) {
+      return yield* Effect.fail(createRegistrationAbortError());
+    }
     // 1. Create the DID + identity
     const identity = yield* Effect.tryPromise({
       try: () =>
@@ -405,10 +414,13 @@ export function createIdentityEffect(params: CreateIdentityParams) {
         ...(params.acceptedTermsHashesByEndpoint
           ? { acceptedTermsHashesByEndpoint: params.acceptedTermsHashesByEndpoint }
           : {}),
+        ...(params.signal ? { signal: params.signal } : {}),
+        ...(params.onStatus ? { onStatus: params.onStatus } : {}),
       };
       yield* Object.keys(regOptions).length > 0
         ? ensureRegistrationEffect(dwnEndpoints, [did], regOptions)
         : ensureRegistrationEffect(dwnEndpoints, [did]);
+      params.onStatus?.('Setting up your profile...');
 
       // 3. Install modules locally before writing records. Remote propagation
       //    is handled by sync through replicated admission dependencies.

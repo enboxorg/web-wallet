@@ -94,15 +94,41 @@ export function areAllEnboxCloudEndpoints(endpoints: readonly string[]): boolean
   return endpoints.length > 0 && endpoints.every(isEnboxCloudEndpoint);
 }
 
-export function createTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal) {
+export function createTimeoutSignal(timeoutMs: number, ...externalSignals: Array<AbortSignal | undefined>) {
   const controller = new AbortController();
-  const onAbort = (): void => controller.abort(externalSignal?.reason);
-  if (externalSignal?.aborted) controller.abort(externalSignal.reason);
-  else externalSignal?.addEventListener('abort', onAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(new DOMException(`Timed out after ${timeoutMs}ms`, 'TimeoutError')), timeoutMs);
+  const alreadyAborted = externalSignals.find((signal) => signal?.aborted);
+  if (alreadyAborted) {
+    controller.abort(alreadyAborted.reason);
+    return {
+      signal: controller.signal,
+      didTimeout: () => false,
+      cleanup: () => {},
+    };
+  }
+
+  let timedOut = false;
+  const listeners: Array<{ signal: AbortSignal; handler: () => void }> = [];
+  for (const signal of externalSignals) {
+    if (!signal) continue;
+    const handler = (): void => { controller.abort(signal.reason); };
+    signal.addEventListener('abort', handler, { once: true });
+    listeners.push({ signal, handler });
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException(`Timed out after ${timeoutMs}ms`, 'TimeoutError'));
+  }, timeoutMs);
+
   return {
     signal: controller.signal,
-    cleanup: () => { clearTimeout(timer); externalSignal?.removeEventListener('abort', onAbort); },
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      for (const { signal, handler } of listeners) {
+        signal.removeEventListener('abort', handler);
+      }
+    },
   };
 }
 

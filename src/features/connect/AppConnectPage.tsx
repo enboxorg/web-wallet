@@ -81,7 +81,8 @@ import { useAuth } from '@/enbox/hooks/use-auth';
 import { useAuthStore } from '@/stores/auth-store';
 import { useBackupSeedStore } from '@/stores/backup-seed-store';
 import { useIdentities } from '@/enbox/hooks/use-identities';
-import { queryKeys } from '@/enbox/queries/query-keys';
+import { upsertIdentityInCache } from '@/enbox/hooks/use-identity-mutations';
+import { PublishedIdentitySetupError } from '@/enbox/mutations/identity-mutations';
 import { useAllPermissions } from '@/enbox/hooks/use-all-permissions';
 import { runEnboxPromise } from '@/enbox/effect/runtime';
 import { publishWalletEvent } from '@/enbox/effect/wallet-events';
@@ -117,9 +118,16 @@ import { claimConnectDecision, requireConnectApprovalContext, resetConnectDecisi
 import { getConnectErrorMessage } from './connect-error';
 import {
   formatConnectApprovalPhase,
+  POW_PROGRESS_DETAIL,
   SLOW_APPROVAL_HINT,
   useSlowOperationHint,
 } from './connect-progress';
+import {
+  createRegistrationAbortError,
+  isRegistrationCancelledError,
+  POW_REGISTRATION_STATUS,
+  throwIfRegistrationAborted,
+} from '@/enbox/registration';
 import type { InvitePreview } from '@/lib/blind-tokens';
 import {
   applyOnboardingStorageFunding,
@@ -210,6 +218,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   const [onboardPinError, setOnboardPinError] = useState<string | null>(null);
   const [onboardError, setOnboardError] = useState<string | null>(null);
   const [onboardBusy, setOnboardBusy] = useState(false);
+  const onboardAbortRef = useRef<AbortController | null>(null);
   const [starterHandoffToken, setStarterHandoffToken] = useState<string | undefined>(() => getDeepLinkStarterToken());
   const [remoteStarter, setRemoteStarter] = useState<RemoteStarterAvailability | null>(null);
   const [remoteProbeCheckedToken, setRemoteProbeCheckedToken] = useState<string | null>(null);
@@ -225,6 +234,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       // from changing an unmounted or manually dismissed ceremony.
       mountedRef.current = false;
       relayCompletionIdRef.current += 1;
+      onboardAbortRef.current?.abort(createRegistrationAbortError());
     };
   }, []);
 
@@ -1021,66 +1031,92 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     funding: AppOnboardingFunding,
   ) {
     const targetEndpoints = normalizeDwnEndpoints(funding.endpoints);
+    const abortController = new AbortController();
+    onboardAbortRef.current = abortController;
     setPhase('authorizing');
     setStatusMessage('Creating your wallet...');
 
-    let remoteClaim: Awaited<ReturnType<typeof claimRemoteStarterCredits>> | undefined;
-    if (funding.source === 'remote') {
-      try {
-        remoteClaim = await claimRemoteStarterCredits(funding.token);
-      } catch (err) {
-        setRemoteStarter(null);
-        setStarterHandoffToken(undefined);
-        throw err;
+    let approvalDid: string;
+    try {
+      let remoteClaim: Awaited<ReturnType<typeof claimRemoteStarterCredits>> | undefined;
+      if (funding.source === 'remote') {
+        try {
+          remoteClaim = await claimRemoteStarterCredits(funding.token);
+        } catch (err) {
+          setRemoteStarter(null);
+          setStarterHandoffToken(undefined);
+          throw err;
+        }
+      }
+      // Once single-use starter credits have been claimed, finish creating the
+      // vault and importing them into the vault before honoring cancellation.
+      if (!remoteClaim) throwIfRegistrationAborted(abortController.signal);
+
+      const recoveryPhrase = await connectVault(vaultPassword, targetEndpoints);
+      if (!viaPasskey) {
+        markPinAuthMethod();
+      }
+      if (recoveryPhrase) {
+        setBackupPhrase(recoveryPhrase);
+      }
+      if (!remoteClaim) throwIfRegistrationAborted(abortController.signal);
+
+      const liveAgent = useAuthStore.getState().agent;
+      if (!liveAgent) {
+        throw new Error('Wallet was created but could not be unlocked.');
+      }
+
+      const storageBlocksPerEndpoint = await applyOnboardingStorageFunding({
+        agent: liveAgent, dwnEndpoints: targetEndpoints,
+        blindEndpointsCount: funding.blindEndpointsCount, blindEndpoints: funding.blindEndpoints,
+        creditsPerBlockRound: funding.creditsPerBlockRound,
+        funding: remoteClaim
+          ? { source: 'tokens', claim: remoteClaim }
+          : funding.source === 'manual' ? { source: 'invite', inviteCode: funding.inviteCode } : { source: 'none' },
+        ...funding.registrationOptions,
+        signal: abortController.signal,
+        onStatus: setStatusMessage,
+      });
+      throwIfRegistrationAborted(abortController.signal);
+
+      setStatusMessage('Setting up your profile...');
+      const identityOpts = {
+        ...(storageBlocksPerEndpoint ? { storageBlocksPerEndpoint } : {}),
+        ...funding.registrationOptions,
+        signal: abortController.signal,
+        onStatus: setStatusMessage,
+      };
+      const identity = await autoCreateIdentity(liveAgent, targetEndpoints, identityOpts);
+      throwIfRegistrationAborted(abortController.signal);
+      approvalDid = identity.did.uri;
+      // Standalone onboarding runs without <WalletBackgroundServices>, so update
+      // the identities cache immediately to prevent AuthGate from reading a stale
+      // empty [] and redirecting into FirstIdentityGate after the ceremony.
+      upsertIdentityInCache(queryClient, identity);
+      setSelectedDid(approvalDid);
+    } finally {
+      if (onboardAbortRef.current === abortController) {
+        onboardAbortRef.current = null;
       }
     }
-
-    const recoveryPhrase = await connectVault(vaultPassword, targetEndpoints);
-    if (!viaPasskey) {
-      markPinAuthMethod();
-    }
-    if (recoveryPhrase) {
-      setBackupPhrase(recoveryPhrase);
-    }
-
-    const liveAgent = useAuthStore.getState().agent;
-    if (!liveAgent) {
-      throw new Error('Wallet was created but could not be unlocked.');
-    }
-
-    const storageBlocksPerEndpoint = await applyOnboardingStorageFunding({
-      agent: liveAgent, dwnEndpoints: targetEndpoints,
-      blindEndpointsCount: funding.blindEndpointsCount, blindEndpoints: funding.blindEndpoints,
-      creditsPerBlockRound: funding.creditsPerBlockRound,
-      funding: remoteClaim
-        ? { source: 'tokens', claim: remoteClaim }
-        : funding.source === 'manual' ? { source: 'invite', inviteCode: funding.inviteCode } : { source: 'none' },
-      ...funding.registrationOptions, onStatus: setStatusMessage,
-    });
-
-    setStatusMessage('Setting up your profile...');
-    const identityOpts = { ...(storageBlocksPerEndpoint ? { storageBlocksPerEndpoint } : {}), ...funding.registrationOptions };
-    const identity = Object.keys(identityOpts).length > 0
-      ? await autoCreateIdentity(liveAgent, targetEndpoints, identityOpts)
-      : await autoCreateIdentity(liveAgent, targetEndpoints);
-    const approvalDid = identity.did.uri;
-    // Standalone onboarding runs without <WalletBackgroundServices>, so update
-    // the identities cache immediately to prevent AuthGate from reading a stale
-    // empty [] and redirecting into FirstIdentityGate after the ceremony.
-    queryClient.setQueryData<unknown[]>(queryKeys.identities.all, (prev) => {
-      const existing = Array.isArray(prev) ? prev : [];
-      return existing.some((entry: any) => entry?.did?.uri === approvalDid)
-        ? existing
-        : [...existing, identity];
-    });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.identities.all });
-    setSelectedDid(approvalDid);
 
     if (connectionRequest?.reply.mode === 'redirect') {
       await handleRedirectApprove(approvalDid);
       return;
     }
     handleBeginVerification(approvalDid);
+  }
+
+  function handleCancelOnboarding() {
+    onboardAbortRef.current?.abort(createRegistrationAbortError());
+  }
+
+  function recordPublishedIdentityOnError(err: unknown): boolean {
+    if (!(err instanceof PublishedIdentitySetupError) || !err.publishedIdentity) return false;
+    upsertIdentityInCache(queryClient, err.publishedIdentity);
+    const publishedDid = (err.publishedIdentity as { did?: { uri?: string } }).did?.uri;
+    if (publishedDid) setSelectedDid(publishedDid);
+    return true;
   }
 
   async function handleCreateWalletAndConnect() {
@@ -1097,6 +1133,15 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       setStatusMessage('Authorizing...');
       if (isPasskeyVaultUnsupportedError(err)) {
         setOnboardStep('pin-create');
+        return;
+      }
+      const savedLocally = recordPublishedIdentityOnError(err);
+      if (isRegistrationCancelledError(err)) {
+        setOnboardError(
+          savedLocally
+            ? 'Server verification cancelled. Your profile was saved locally — finish server registration from wallet settings before connecting.'
+            : useAuthStore.getState().agent ? 'Server verification cancelled.' : null,
+        );
         return;
       }
       const message = getConnectErrorMessage(err, 'Failed to create wallet');
@@ -1125,6 +1170,17 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     } catch (err) {
       setPhase('request');
       setStatusMessage('Authorizing...');
+      const savedLocally = recordPublishedIdentityOnError(err);
+      if (isRegistrationCancelledError(err)) {
+        setOnboardError(
+          savedLocally
+            ? 'Server verification cancelled. Your profile was saved locally — finish server registration from wallet settings before connecting.'
+            : useAuthStore.getState().agent ? 'Server verification cancelled.' : null,
+        );
+        setOnboardStep('idle');
+        setOnboardPin('');
+        return;
+      }
       setOnboardError(getConnectErrorMessage(err, 'Failed to create wallet'));
       setOnboardStep('pin-create');
       setOnboardPin('');
@@ -1392,7 +1448,14 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
         <div className={`animate-[fadeIn_0.3s_ease-out] px-6 lg:px-0 flex flex-col justify-center ${standalone ? 'flex-1 pb-24' : 'min-h-[55vh]'}`}>
           <Loader
             message={statusMessage}
-            detail={slowAuthHint ? SLOW_APPROVAL_HINT : undefined}
+            detail={statusMessage === POW_REGISTRATION_STATUS
+              ? POW_PROGRESS_DETAIL
+              : slowAuthHint ? SLOW_APPROVAL_HINT : undefined}
+            action={statusMessage === POW_REGISTRATION_STATUS ? (
+              <Button variant="secondary" size="sm" onClick={handleCancelOnboarding}>
+                Cancel
+              </Button>
+            ) : undefined}
           />
         </div>
       )}
@@ -1574,9 +1637,13 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
                     disabled={expectedAuthenticationDid !== undefined}
                     onChange={setSelectedDid}
                   />
+                ) : !needsOnboarding && (identities?.length ?? 0) === 0 ? (
+                  <ConsentNotice tone="warning">
+                    No profiles here yet. Create a profile first, then try again.
+                  </ConsentNotice>
                 ) : (
                   <ConsentNotice tone="warning">
-                    None of your profiles are supported by this app's request.
+                    None of your profiles are supported by this app&apos;s request.
                   </ConsentNotice>
                 )}
 

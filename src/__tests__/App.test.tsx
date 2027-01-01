@@ -7,6 +7,9 @@ import { MemoryRouter } from 'react-router';
 import App from '../App';
 import type { WalletRestoreOptions } from '@/enbox/types';
 import { markJustOnboarded } from '@/lib/auto-identity';
+import { PublishedIdentitySetupError } from '@/enbox/mutations/identity-mutations';
+import { POW_REGISTRATION_STATUS } from '@/enbox/registration';
+import { POW_PROGRESS_DETAIL } from '@/features/connect/connect-progress';
 import { useAuthStore } from '@/stores/auth-store';
 
 const mocks = vi.hoisted(() => ({
@@ -68,7 +71,8 @@ vi.mock('@/enbox/hooks/use-sync-query-invalidation', () => ({
   useSyncQueryInvalidation: mocks.useSyncQueryInvalidation,
 }));
 
-vi.mock('@/enbox/hooks/use-identity-mutations', () => ({
+vi.mock('@/enbox/hooks/use-identity-mutations', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/enbox/hooks/use-identity-mutations')>(),
   useCreateIdentity: () => ({ mutateAsync: mocks.createIdentity }),
 }));
 
@@ -442,5 +446,117 @@ describe('App auth restore flow', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('shows PoW verification progress and lets the user cancel during standalone wallet setup', async () => {
+    const user = userEvent.setup();
+    const mockAgent = { agentDid: { uri: 'did:dht:agent' } } as never;
+    let observedSignal: AbortSignal | undefined;
+
+    mocks.authState.firstTime = true;
+    mocks.authState.dwnEndpoints = ['https://tos.example'];
+    mocks.connect.mockImplementation(async () => {
+      mocks.authState.unlocked = true;
+      mocks.authState.firstTime = false;
+      mocks.authState.agent = mockAgent;
+      useAuthStore.setState({ agent: mockAgent });
+      return 'seed phrase';
+    });
+    mocks.applyOnboardingStorageFunding.mockImplementation((params: {
+      signal?: AbortSignal;
+      onStatus?: (message: string) => void;
+    }) => {
+      observedSignal = params.signal;
+      params.onStatus?.(POW_REGISTRATION_STATUS);
+      return new Promise<undefined>((_resolve, reject) => {
+        params.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Registration cancelled.', 'AbortError'));
+        }, { once: true });
+      });
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 }),
+    );
+    try {
+      renderApp();
+      await user.click(screen.getByRole('button', { name: 'Complete ToS setup' }));
+
+      expect(await screen.findByText(POW_REGISTRATION_STATUS)).toBeInTheDocument();
+      expect(screen.getByText(POW_PROGRESS_DETAIL)).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Cancel' }));
+
+      expect(observedSignal?.aborted).toBe(true);
+      // Cancelling clears auto-identity onboarding and drops cleanly into interactive profile setup.
+      expect(await screen.findByRole('button', { name: 'Create first identity' })).toBeInTheDocument();
+      expect(mocks.autoCreateIdentity).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('does not abort or restart auto-profile setup on ordinary parent rerender, and aborts on real unmount', async () => {
+    const observedSignals: Array<AbortSignal | undefined> = [];
+    mocks.authState.unlocked = true;
+    mocks.authState.agent = { agentDid: { uri: 'did:dht:agent' } } as never;
+    mocks.autoCreateIdentity.mockImplementation((_agent, _eps, opts?: { signal?: AbortSignal }) => {
+      observedSignals.push(opts?.signal);
+      return new Promise(() => {});
+    });
+    markJustOnboarded();
+
+    const view = renderApp();
+    await waitFor(() => expect(mocks.autoCreateIdentity).toHaveBeenCalledTimes(1));
+    expect(observedSignals[0]?.aborted).toBe(false);
+    // Cancel is hidden during non-PoW profile setup.
+    expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
+
+    // Ordinary parent rerender (including a fresh array instance with identical endpoints)
+    // must NOT abort or restart the in-flight autoCreateIdentity attempt.
+    mocks.authState.dwnEndpoints = ['https://wallet-default.example/dwn'];
+    view.rerender(
+      <MemoryRouter initialEntries={['/']}>
+        <App />
+      </MemoryRouter>,
+    );
+    expect(mocks.autoCreateIdentity).toHaveBeenCalledTimes(1);
+    expect(observedSignals[0]?.aborted).toBe(false);
+
+    // Real unmount aborts the in-flight setup signal cleanly.
+    view.unmount();
+    expect(observedSignals[0]?.aborted).toBe(true);
+  });
+
+  it('preserves a published identity when PoW is cancelled during FirstIdentityGate auto-setup instead of prompting duplicate profile creation', async () => {
+    const user = userEvent.setup();
+    const publishedIdentity = { did: { uri: 'did:dht:published-profile' }, metadata: { name: 'Sunny Fox' } };
+    mocks.authState.unlocked = true;
+    mocks.authState.agent = { agentDid: { uri: 'did:dht:agent' } } as never;
+    mocks.autoCreateIdentity.mockImplementation((_agent, _eps, opts?: {
+      signal?: AbortSignal;
+      onStatus?: (message: string) => void;
+    }) => {
+      opts?.onStatus?.(POW_REGISTRATION_STATUS);
+      return new Promise((_resolve, reject) => {
+        opts?.signal?.addEventListener('abort', () => {
+          reject(new PublishedIdentitySetupError(
+            publishedIdentity,
+            new DOMException('Registration cancelled.', 'AbortError'),
+          ));
+        }, { once: true });
+      });
+    });
+    markJustOnboarded();
+
+    renderApp();
+    expect(await screen.findByText(POW_REGISTRATION_STATUS)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    // Leaves FirstIdentityGate without showing the duplicate-profile creation button.
+    await waitFor(() => {
+      expect(screen.queryByText(POW_REGISTRATION_STATUS)).not.toBeInTheDocument();
+    });
+    expect(screen.queryByRole('button', { name: 'Create first identity' })).not.toBeInTheDocument();
   });
 });

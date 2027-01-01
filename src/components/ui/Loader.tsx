@@ -1,3 +1,5 @@
+import type { ReactNode } from 'react';
+
 import { EnboxMark } from '@/components/brand/Brand';
 import { cn } from '@/lib/utils';
 
@@ -5,12 +7,14 @@ interface LoaderProps {
   message?: string;
   /** Optional calm secondary hint shown below the primary status message. */
   detail?: string;
+  /** Optional action control shown below the status text (e.g. a Cancel button). */
+  action?: ReactNode;
   className?: string;
   /** Fill the entire viewport (used for top-level loading states). */
   fullScreen?: boolean;
 }
 
-export function Loader({ message, detail, className, fullScreen }: LoaderProps) {
+export function Loader({ message, detail, action, className, fullScreen }: LoaderProps) {
   return (
     <div
       className={cn(
@@ -43,6 +47,9 @@ export function Loader({ message, detail, className, fullScreen }: LoaderProps) 
       )}
       {detail && (
         <p className="max-w-xs text-center text-xs leading-relaxed text-text-tertiary">{detail}</p>
+      )}
+      {action && (
+        <div className="pt-1">{action}</div>
       )}
     </div>
   );

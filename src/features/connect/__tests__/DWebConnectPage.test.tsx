@@ -1,10 +1,14 @@
 import { StrictMode } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Effect } from 'effect';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import DWebConnectPage from '../DWebConnectPage';
-import { SLOW_APPROVAL_HINT } from '../connect-progress';
+import { POW_PROGRESS_DETAIL, SLOW_APPROVAL_HINT } from '../connect-progress';
+import { PublishedIdentitySetupError } from '@/enbox/mutations/identity-mutations';
+import { queryKeys } from '@/enbox/queries/query-keys';
+import { POW_REGISTRATION_STATUS } from '@/enbox/registration';
 import { useAuthStore } from '@/stores/auth-store';
 
 /** The wallet approves for 7 days unless the owner picks another duration. */
@@ -36,6 +40,7 @@ const mocks = vi.hoisted(() => {
     autoCreateIdentity: vi.fn(),
     createPasskeyVault: vi.fn(),
     ensureRegistrationForDids: vi.fn(),
+    importMintCredits: vi.fn(),
     approvePopupConnectRequest: vi.fn(),
     applyCrossDeviceGrants: vi.fn(),
     createTransport: vi.fn(),
@@ -97,6 +102,11 @@ vi.mock('@/lib/passkeys', async (importOriginal) => ({
 vi.mock('@/enbox/registration', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/enbox/registration')>(),
   ensureRegistrationForDids: mocks.ensureRegistrationForDids,
+}));
+
+vi.mock('@/enbox/blind-token-vault', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/enbox/blind-token-vault')>(),
+  importMintCredits: mocks.importMintCredits,
 }));
 
 vi.mock('@/enbox/hooks/use-identities', () => ({
@@ -1595,6 +1605,239 @@ describe('DWebConnectPage', () => {
       expect(screen.queryByText(/50 MiB/i)).not.toBeInTheDocument();
     } finally {
       mocks.dwnEndpoints = ['https://dwn.example'];
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('shows proof-of-work progress copy instead of the slow-storage hint and lets the user cancel', async () => {
+    mocks.firstTime = true;
+    useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+    mocks.createPasskeyVault.mockImplementation(
+      async (activate: (password: string) => Promise<void>) => activate('wrapped-vault-password'),
+    );
+    mocks.connectVault.mockImplementation(async () => {
+      useAuthStore.setState({ agent: mocks.agent as never, firstTime: false });
+      return 'recovery phrase words';
+    });
+
+    let observedSignal: AbortSignal | undefined;
+    mocks.ensureRegistrationForDids.mockImplementation((_agent, _eps, _dids, options) => {
+      observedSignal = options?.signal;
+      options?.onStatus?.(POW_REGISTRATION_STATUS);
+      return new Promise<void>((_resolve, reject) => {
+        options?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Registration cancelled.', 'AbortError'));
+        }, { once: true });
+      });
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ registrationRequirements: ['proof-of-work-sha256-v0'] }), { status: 200 }),
+    );
+    try {
+      render(<DWebConnectPage />);
+      const createBtn = await screen.findByRole('button', { name: /create wallet & connect/i });
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+      await waitFor(() => expect(createBtn).toBeEnabled());
+
+      vi.useFakeTimers();
+      try {
+        fireEvent.click(createBtn);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+
+        expect(screen.getByText(POW_REGISTRATION_STATUS)).toBeInTheDocument();
+        expect(screen.getByText(POW_PROGRESS_DETAIL)).toBeInTheDocument();
+
+        // Even past the 5s slow-storage threshold, PoW shows active PoW copy rather than "waiting on your storage server".
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(6_000);
+        });
+        expect(screen.queryByText(SLOW_APPROVAL_HINT)).not.toBeInTheDocument();
+        expect(screen.getByText(POW_PROGRESS_DETAIL)).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+
+        expect(observedSignal?.aborted).toBe(true);
+        expect(screen.getByText('Server verification cancelled.')).toBeInTheDocument();
+        expect(mocks.autoCreateIdentity).not.toHaveBeenCalled();
+        expect(mocks.approvePopupConnectRequest).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('hides Cancel during popup vault creation and opener credit claim, and still imports claimed tokens if aborted mid-claim', async () => {
+    mocks.firstTime = true;
+    useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+    mocks.createPasskeyVault.mockReset();
+    mocks.createPasskeyVault.mockImplementation(
+      async (activate: (password: string) => Promise<void>) => activate('wrapped-vault-password'),
+    );
+    let releaseVault!: () => void;
+    mocks.connectVault.mockImplementation(async () => {
+      await new Promise<void>((resolve) => { releaseVault = resolve; });
+      useAuthStore.setState({ agent: mocks.agent as never, firstTime: false });
+      return 'recovery phrase words';
+    });
+    mocks.importMintCredits.mockResolvedValue({ addedCredits: 2 });
+
+    let claimRequestId: string | undefined;
+    const openerMock = {
+      postMessage: vi.fn((data: Record<string, unknown>) => {
+        if (data.type === 'enbox:check-starter-storage-credits') {
+          queueMicrotask(() => {
+            window.dispatchEvent(new MessageEvent('message', {
+              source: openerMock as unknown as MessageEventSource,
+              origin: 'https://app.example',
+              data: {
+                type: 'enbox:starter-storage-credits-available',
+                requestId: data.requestId,
+                credits: 4,
+                blocksPerEndpoint: 2,
+                storageMbPerNode: 100,
+              },
+            }));
+          });
+        } else if (data.type === 'enbox:claim-starter-storage-credits') {
+          claimRequestId = String(data.requestId);
+        }
+      }),
+    };
+    Object.defineProperty(window, 'opener', {
+      configurable: true,
+      value: openerMock,
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === 'https://dwn.example/info') {
+        return new Response(
+          JSON.stringify({
+            registrationRequirements: ['blind-token-v1'],
+            blindToken: {
+              audience: 'dwn-example',
+              issuerUrls: ['https://mint.enbox.id'],
+              units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
+        return new Response(JSON.stringify({
+          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+          mintDenominations: [{ unit: 'c1', credits: 1 }],
+          tariffs: [{ aud: 'dwn-example', unit: 'storage-50mb-1yr', credits: 1 }],
+          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-example:storage-50mb-1yr:2026-Q4', aud: 'dwn-example', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
+        }), { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    try {
+      const view = render(<DWebConnectPage />);
+      expect(await screen.findByText('Starter cloud storage ready')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /create wallet & connect/i }));
+
+      // During vault creation, Cancel must NOT be offered.
+      expect(await screen.findByText('Creating your wallet...')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
+
+      releaseVault();
+
+      // During opener credit claim, Cancel must NOT be offered.
+      expect(await screen.findByText('Adding storage credits...')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
+      await waitFor(() => expect(claimRequestId).toBeDefined());
+
+      // Even if unmount aborts onboarding while the opener claim is in flight,
+      // once the opener delivers starter credits they MUST still be imported into the vault.
+      view.unmount();
+      window.dispatchEvent(new MessageEvent('message', {
+        source: openerMock as unknown as MessageEventSource,
+        origin: 'https://app.example',
+        data: {
+          type: 'enbox:starter-storage-credits',
+          requestId: claimRequestId,
+          mintUrl: 'https://mint.enbox.id',
+          blocksPerEndpoint: 2,
+          tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
+        },
+      }));
+
+      await waitFor(() => {
+        expect(mocks.importMintCredits).toHaveBeenCalledWith(mocks.agent, {
+          tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
+          mintUrl: 'https://mint.enbox.id',
+        });
+      });
+      expect(mocks.ensureRegistrationForDids).not.toHaveBeenCalled();
+      expect(mocks.autoCreateIdentity).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('upserts a published identity into the identities cache when PoW is cancelled during popup autoCreateIdentity', async () => {
+    const publishedIdentity = { did: { uri: 'did:dht:published-popup' }, metadata: { name: 'Cedar Wren' } };
+    mocks.firstTime = true;
+    useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+    mocks.createPasskeyVault.mockReset();
+    mocks.createPasskeyVault.mockImplementation(
+      async (activate: (password: string) => Promise<void>) => activate('wrapped-vault-password'),
+    );
+    mocks.connectVault.mockImplementation(async () => {
+      useAuthStore.setState({ agent: mocks.agent as never, firstTime: false });
+      return 'recovery phrase words';
+    });
+    mocks.ensureRegistrationForDids.mockResolvedValue(undefined);
+    mocks.autoCreateIdentity.mockImplementation((_agent, _eps, opts?: {
+      signal?: AbortSignal;
+      onStatus?: (message: string) => void;
+    }) => {
+      opts?.onStatus?.(POW_REGISTRATION_STATUS);
+      return new Promise((_resolve, reject) => {
+        opts?.signal?.addEventListener('abort', () => {
+          reject(new PublishedIdentitySetupError(
+            publishedIdentity,
+            new DOMException('Registration cancelled.', 'AbortError'),
+          ));
+        }, { once: true });
+      });
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ registrationRequirements: ['proof-of-work-sha256-v0'] }), { status: 200 }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(queryKeys.identities.all, []);
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <DWebConnectPage />
+        </QueryClientProvider>,
+      );
+      const createBtn = await screen.findByRole('button', { name: /create wallet & connect/i });
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+      await waitFor(() => expect(createBtn).toBeEnabled());
+
+      fireEvent.click(createBtn);
+      expect(await screen.findByText(POW_REGISTRATION_STATUS)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(await screen.findByText(/Your profile was saved locally/i)).toBeInTheDocument();
+      expect(queryClient.getQueryData(queryKeys.identities.all)).toEqual([publishedIdentity]);
+    } finally {
       fetchSpy.mockRestore();
     }
   });

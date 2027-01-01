@@ -12,8 +12,6 @@
   <a href="https://github.com/enboxorg/web-wallet/actions/workflows/ci.yml"><img src="https://github.com/enboxorg/web-wallet/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://wallet.enbox.id"><img src="https://img.shields.io/badge/wallet-live-brightgreen" alt="Live Wallet"></a>
   <a href="https://github.com/enboxorg/web-wallet/blob/main/LICENSE"><img src="https://img.shields.io/github/license/enboxorg/web-wallet" alt="License"></a>
-  <img src="https://img.shields.io/badge/tests-509-blue" alt="Tests">
-  <img src="https://img.shields.io/badge/coverage-26%25-yellow" alt="Coverage">
 </p>
 
 <p align="center">
@@ -69,7 +67,7 @@ wallet builds known to support it.
 
 | Layer | Technology |
 |-------|-----------|
-| UI | [Tailwind CSS v4](https://tailwindcss.com/) + [@enbox/ui](https://github.com/enboxorg/design) design tokens |
+| UI | [Tailwind CSS v4](https://tailwindcss.com/) + CSS design tokens |
 | Framework | [React 18](https://react.dev/) + [TypeScript 5](https://www.typescriptlang.org/) |
 | Effects | [Effect 3](https://effect.website/) for Enbox/DWN side effects, typed failures, and service layers |
 | Client State | [Zustand 5](https://zustand.docs.pmnd.rs/) |
@@ -118,17 +116,17 @@ The wallet uses a comprehensive testing pyramid:
 ```
          /\
         /  \      E2E — Playwright + real Chromium
-       / 26 \     Real browser, real CSS, accessibility audits
+       /E2E \     Real browser, real CSS, accessibility audits
       /------\
      /        \
-    /   509    \  Unit/Integration — Vitest + Testing Library
-   /            \ Components, hooks, stores, user flows
+    /  Unit &  \  Unit/Integration — Vitest + Testing Library
+   / Integration\ Components, hooks, stores, user flows
   /______________\
 ```
 
-### Unit & Integration Tests (509 tests; 499 passing, 10 skipped)
+### Unit & Integration Tests
 
-Run with [Vitest](https://vitest.dev/) + [happy-dom](https://github.com/nicedayfor/happy-dom) + [Testing Library](https://testing-library.com/):
+Run with [Vitest](https://vitest.dev/) + [happy-dom](https://github.com/capricorn86/happy-dom) + [Testing Library](https://testing-library.com/):
 
 - **Pure logic**: identity generators, module names, constants, query keys
 - **UI components**: Button, Dialog, Tabs, PinInput, Avatar, Card, etc.
@@ -142,7 +140,7 @@ bun run test:watch        # Watch mode
 bun run test:coverage     # With v8 coverage report
 ```
 
-### E2E Tests (26 tests)
+### E2E Tests
 
 Run with [Playwright](https://playwright.dev/) in real Chromium at desktop and mobile viewports:
 
@@ -161,18 +159,18 @@ npx playwright test --ui          # Interactive mode
 
 Coverage is enforced in CI via thresholds and reported as PR comments via [vitest-coverage-report-action](https://github.com/davelosert/vitest-coverage-report-action):
 
-| Metric | Threshold | Current |
-|--------|-----------|---------|
-| Statements | 25% | ~26% |
-| Branches | 29% | ~31% |
-| Functions | 30% | ~32% |
-| Lines | 25% | ~27% |
+| Metric | Threshold |
+|--------|-----------|
+| Statements | 25% |
+| Branches | 29% |
+| Functions | 30% |
+| Lines | 25% |
 
 ## Project Structure
 
 ```
 src/
-  app.css                   # Tailwind v4 + @enbox/ui design tokens (dark + light)
+  app.css                   # Tailwind v4 + CSS design tokens (dark + light)
   App.tsx                   # Auth gate + routing + provider hierarchy
   main.tsx                  # Entry point + PWA service worker
   routes.tsx                # Lazy-loaded route definitions
@@ -211,7 +209,7 @@ src/
 
 ### Effect Integration
 
-This fork keeps React, TanStack Query, and Zustand at the UI boundary, but moves Enbox SDK and DWN side effects into Effect programs. Public async functions remain available for existing hooks, while `*Effect` variants provide a future extraction path for an Enbox/Effect helper package.
+The wallet keeps React, TanStack Query, and Zustand at the UI boundary, while moving Enbox SDK and DWN side effects into Effect programs. Public async functions remain available for existing hooks, while `*Effect` variants provide a future extraction path for an Enbox/Effect helper package.
 
 Current Effect boundaries:
 
@@ -295,14 +293,7 @@ Every push triggers:
 
 ## Contributing
 
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Run tests (`bun run test && bun run test:e2e`)
-4. Commit your changes (`git commit -m 'feat: add amazing feature'`)
-5. Push to the branch (`git push origin feature/amazing-feature`)
-6. Open a Pull Request
-
-All PRs must pass CI (lint + typecheck + unit tests + E2E tests + build).
+Enbox Web Wallet is currently a research preview under active development. We welcome bug reports and feedback via [GitHub Issues](https://github.com/enboxorg/web-wallet/issues), but we are not accepting external pull requests while the core APIs and storage formats are still changing.
 
 ## License
 

@@ -533,7 +533,7 @@ export const EnboxAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           );
         } else {
           const { detectBlindTokenEndpoints } = await import('@/features/connect/starter-storage-handoff');
-          blindOnly = new Set(await detectBlindTokenEndpoints(normalized));
+          blindOnly = new Set(await detectBlindTokenEndpoints(normalized, undefined, signal));
         }
         const registerable = normalized.filter((ep) => !blindOnly.has(ep));
         if (registerable.length > 0) {
@@ -542,12 +542,13 @@ export const EnboxAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ...(options.acceptedTermsHashesByEndpoint
               ? { acceptedTermsHashesByEndpoint: options.acceptedTermsHashesByEndpoint }
               : {}),
+            signal,
           };
           await ensureRegistrationForDids(
             session.agent,
             registerable,
             [session.agent.agentDid.uri],
-            Object.keys(regOptions).length > 0 ? regOptions : undefined,
+            regOptions,
           );
         }
       }

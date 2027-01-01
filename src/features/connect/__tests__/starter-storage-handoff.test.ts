@@ -14,13 +14,16 @@ import {
   validateStarterInviteCode,
 } from '../starter-storage-handoff';
 import { ensureRegistrationForDids } from '@/enbox/registration';
+import { importMintCredits } from '@/enbox/blind-token-vault';
 
-vi.mock('@/enbox/registration', () => ({
+vi.mock('@/enbox/registration', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/enbox/registration')>(),
   ensureRegistrationForDids: vi.fn(async () => {}),
 }));
 
 vi.mock('@/enbox/blind-token-vault', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/enbox/blind-token-vault')>(),
+  importMintCredits: vi.fn(async () => ({ addedCredits: 2 })),
   claimAndStoreInvite: vi.fn(async () => ({
     addedCredits: 2,
     tokens: [],
@@ -498,5 +501,39 @@ describe('starter-storage-handoff', () => {
     expect(remainingBlocks).toBe(1);
     expect(ensureRegistrationForDids).toHaveBeenCalledTimes(1);
     expect(ensureRegistrationForDids).toHaveBeenCalledWith(agent, ['https://free.example'], ['did:dht:agent-tariff']);
+  });
+
+  it('persists claimed starter tokens via importMintCredits before honoring an already-aborted signal', async () => {
+    vi.mocked(ensureRegistrationForDids).mockClear();
+    vi.mocked(importMintCredits).mockClear();
+    const agent = {
+      agentDid: { uri: 'did:dht:agent-abort-tokens' },
+      rpc: { getServerInfo: vi.fn() },
+      sync: { refreshIdentityRouting: vi.fn(async () => {}) },
+    } as never;
+    const controller = new AbortController();
+    controller.abort(new DOMException('Registration cancelled.', 'AbortError'));
+
+    await expect(applyOnboardingStorageFunding({
+      agent,
+      dwnEndpoints: ['https://cf-east.dwn.enbox.id'],
+      blindEndpointsCount: 1,
+      blindEndpoints: ['https://cf-east.dwn.enbox.id'],
+      funding: {
+        source: 'tokens',
+        claim: {
+          mintUrl: 'https://mint.enbox.id',
+          blocksPerEndpoint: 2,
+          tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
+        },
+      },
+      signal: controller.signal,
+    })).rejects.toThrow('Registration cancelled.');
+
+    expect(importMintCredits).toHaveBeenCalledWith(agent, {
+      tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
+      mintUrl: 'https://mint.enbox.id',
+    });
+    expect(ensureRegistrationForDids).not.toHaveBeenCalled();
   });
 });

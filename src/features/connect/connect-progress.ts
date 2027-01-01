@@ -7,6 +7,7 @@ export type ConnectApprovalPhase = Parameters<
 
 export const SLOW_APPROVAL_HINT_DELAY_MS = 5_000;
 export const SLOW_APPROVAL_HINT = 'Taking longer than usual — waiting on your storage server...';
+export const POW_PROGRESS_DETAIL = 'Computing verification challenge on this device — this can take a few seconds.';
 
 const PHASE_LABELS: Record<ConnectApprovalPhase, string> = {
   delegate            : 'Preparing connection...',
