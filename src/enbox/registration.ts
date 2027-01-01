@@ -32,7 +32,9 @@ import {
   type DwnQuotaResponse,
   fetchEndpointBlindTokenInfo,
   fetchEndpointQuota,
+  isTokenAlreadySpentError,
   postBlindTokenRegistration,
+  preferredStorageUnitForDid,
   resolveSameOriginEndpointUrl,
   type ServerBlindTokenDescriptor,
 } from '@/lib/blind-tokens';
@@ -271,8 +273,8 @@ async function executeBlindTokenRegistration(
   const paidTimeoutMs = options?.paidTimeoutMs ?? DEFAULT_PAID_REGISTRATION_TIMEOUT_MS;
   const quotaRetryDelaysMs = options?.quotaRetryDelaysMs ?? DEFAULT_QUOTA_RETRY_DELAYS_MS;
   const postRetryDelaysMs = options?.registrationRetryDelaysMs ?? DEFAULT_POST_RETRY_DELAYS_MS;
-  const preferredUnit = options?.preferredStorageUnit;
-  const strictUnit = options?.strictStorageUnit;
+  const preferredUnit = options?.preferredStorageUnit ?? preferredStorageUnitForDid(did, agent.agentDid?.uri);
+  const strictUnit = options?.strictStorageUnit ?? true;
 
   throwIfRegistrationAborted(options?.signal);
 
@@ -327,14 +329,11 @@ async function executeBlindTokenRegistration(
               await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
               return;
             }
-            if (
-              reconciled.state === 'unregistered'
-              && (error.code === 'TokenAlreadySpent' || /already\s+spent/i.test(error.detail))
-            ) {
+            if (reconciled.state === 'unregistered' && isTokenAlreadySpentError(error)) {
               await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
               throw error;
             }
-            // Temporary cf-dwn reservation or unknown quota: preserve pending record for safe retry.
+            // Temporary cf-dwn reservation (TokenReservationPending) or unknown quota: preserve pending record for safe retry.
             prepared.releaseInFlight();
             throw new Error(`Storage token is temporarily reserved or unresolved on ${dwnEndpoint}: ${error.detail}. Retry shortly.`);
           }

@@ -104,4 +104,42 @@ describe('CreateIdentityPage', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(/add at least one dwn endpoint/i);
     expect(screen.getByRole('button', { name: /create profile/i })).toBeDisabled();
   });
+
+  it('requires a storage invite for a new profile even when vault holds unspent 50 MiB sync tokens', async () => {
+    vi.restoreAllMocks();
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    mocks.dwnEndpoints = ['https://cf-east.dwn.enbox.id'];
+    mocks.getVaultSummary.mockResolvedValue({
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokensByAudience: {
+        'dwn-cf-east': {
+          audience: 'dwn-cf-east',
+          count: 1,
+          byUnit: { 'storage-50mb-1yr': 1 },
+          totalBytes: 50 * 1024 * 1024,
+        },
+      },
+      serviceTokensByUnit: {
+        'dwn-cf-east': { 'storage-50mb-1yr': 1 },
+      },
+      totalServiceTokenCount: 1,
+      expiredServiceTokenCount: 0,
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({
+      registrationRequirements: ['blind-token-v1'],
+      blindToken: {
+        audience: 'dwn-cf-east',
+        issuerUrls: ['https://mint.enbox.id'],
+        units: [
+          { unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 },
+          { unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+        ],
+      },
+    }), { status: 200 }));
+
+    render(<MemoryRouter><CreateIdentityPage /></MemoryRouter>);
+    // 50 MiB sync token must NOT satisfy Profile 2's 1 GiB storage need -> invite input is required!
+    expect(await screen.findByPlaceholderText(/ENBOX-/i)).toBeInTheDocument();
+  });
 });

@@ -30,7 +30,12 @@ import {
   type RegistrationExecutionOptions,
 } from '../registration';
 import { getVaultSummary } from '../blind-token-vault';
-import { fetchEndpointBlindTokenInfo, type ServerBlindTokenDescriptor } from '@/lib/blind-tokens';
+import {
+  fetchEndpointBlindTokenInfo,
+  preferredStorageUnitForDid,
+  type ServerBlindTokenDescriptor,
+  STORAGE_UNIT_1GB_1YR,
+} from '@/lib/blind-tokens';
 import {
   BLIND_TOKEN_WITH_TOS_UNSUPPORTED_REASON,
   createTimeoutSignal,
@@ -294,7 +299,9 @@ function preflightIdentityCreationGatesEffect(
 
     if (blindEndpoints.length > 0) {
       const summary = yield* Effect.tryPromise({ try: () => getVaultSummary(agent), catch: sdkError('identity.preflightVault') });
-      const needs = evaluateStorageTokenNeeds(blindEndpoints, blindDescriptors, summary);
+      const needs = evaluateStorageTokenNeeds(blindEndpoints, blindDescriptors, summary, {
+        requiredUnit: STORAGE_UNIT_1GB_1YR,
+      });
       if (needs.incompatibleMintMessage) return yield* Effect.fail(new Error(needs.incompatibleMintMessage));
       if (needs.missingEndpoints.length > 0) {
         return yield* Effect.fail(new Error(
@@ -390,6 +397,8 @@ export function createIdentityEffect(params: CreateIdentityParams) {
       //    sync option setup hot-adds a subscription that requires the DID
       //    to be a recognised tenant on the remote DWN.
       const regOptions: RegistrationExecutionOptions = {
+        preferredStorageUnit: preferredStorageUnitForDid(did, agent.agentDid?.uri),
+        strictStorageUnit: true,
         ...(resolvedServerInfo ? { serverInfoByEndpoint: resolvedServerInfo } : {}),
         ...(params.acceptedTermsHashesByEndpoint
           ? { acceptedTermsHashesByEndpoint: params.acceptedTermsHashesByEndpoint }
@@ -397,9 +406,7 @@ export function createIdentityEffect(params: CreateIdentityParams) {
         ...(params.signal ? { signal: params.signal } : {}),
         ...(params.onStatus ? { onStatus: params.onStatus } : {}),
       };
-      yield* Object.keys(regOptions).length > 0
-        ? ensureRegistrationEffect(dwnEndpoints, [did], regOptions)
-        : ensureRegistrationEffect(dwnEndpoints, [did]);
+      yield* ensureRegistrationEffect(dwnEndpoints, [did], regOptions);
       params.onStatus?.('Setting up your profile...');
 
       // 3. Install modules locally before writing records. Remote propagation
@@ -728,6 +735,8 @@ export function updateDwnEndpointsEffect(params: UpdateDwnEndpointsParams) {
       catch : sdkError('identity.validateDwnEndpoints'),
     });
     const regOptions: RegistrationExecutionOptions = {
+      preferredStorageUnit: preferredStorageUnitForDid(params.did, agent.agentDid?.uri),
+      strictStorageUnit: true,
       ...(params.serverInfoByEndpoint ? { serverInfoByEndpoint: params.serverInfoByEndpoint } : {}),
       ...(params.acceptedTermsHashesByEndpoint
         ? { acceptedTermsHashesByEndpoint: params.acceptedTermsHashesByEndpoint }
@@ -737,11 +746,7 @@ export function updateDwnEndpointsEffect(params: UpdateDwnEndpointsParams) {
     // published. Do not subtract endpoints using an ordinary resolver-cache
     // read: a stale cached document could make a newly authoritative endpoint
     // look existing and leave the identity unregistered after publication.
-    if (Object.keys(regOptions).length > 0) {
-      yield* ensureRegistrationEffect(endpoints, [params.did], regOptions);
-    } else {
-      yield* ensureRegistrationEffect(endpoints, [params.did]);
-    }
+    yield* ensureRegistrationEffect(endpoints, [params.did], regOptions);
     yield* Effect.tryPromise({
       try: () =>
         agent.identity.setDwnEndpoints({

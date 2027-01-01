@@ -174,7 +174,7 @@ describe('dwn-gate', () => {
       incompatibleMintMessage: null,
     });
 
-    // Vault covers both East and West directly
+    // Vault holds 50 MiB sync token on West — MUST NOT satisfy a user profile's 1 GiB storage need!
     expect(evaluateStorageTokenNeeds(['https://east.example', 'https://west.example'], { 'https://east.example': east, 'https://west.example': west }, {
       mintUrl: 'https://mint.enbox.id',
       serviceTokensByUnit: {
@@ -183,10 +183,42 @@ describe('dwn-gate', () => {
       },
     })).toEqual({
       totalEndpoints: 2,
+      coveredEndpoints: ['https://east.example'],
+      missingEndpoints: ['https://west.example'],
+      missingAudiences: ['dwn-cf-west'],
+      needsInvite: true,
+      incompatibleMintMessage: null,
+    });
+
+    // Vault covers both East and West directly when both hold 1 GiB profile tokens
+    expect(evaluateStorageTokenNeeds(['https://east.example', 'https://west.example'], { 'https://east.example': east, 'https://west.example': west }, {
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokensByUnit: {
+        'dwn-cf-east': { 'storage-1gb-1yr': 1 },
+        'dwn-cf-west': { 'storage-1gb-1yr': 1 },
+      },
+    })).toEqual({
+      totalEndpoints: 2,
       coveredEndpoints: ['https://east.example', 'https://west.example'],
       missingEndpoints: [],
       missingAudiences: [],
       needsInvite: false,
+      incompatibleMintMessage: null,
+    });
+
+    // Sync identity evaluation (`requiredUnit: 'storage-50mb-1yr'`) accepts 50 MiB and rejects 1 GiB
+    expect(evaluateStorageTokenNeeds(['https://east.example', 'https://west.example'], { 'https://east.example': east, 'https://west.example': west }, {
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokensByUnit: {
+        'dwn-cf-east': { 'storage-1gb-1yr': 1 },
+        'dwn-cf-west': { 'storage-50mb-1yr': 1 },
+      },
+    }, { requiredUnit: 'storage-50mb-1yr' })).toEqual({
+      totalEndpoints: 2,
+      coveredEndpoints: ['https://west.example'],
+      missingEndpoints: ['https://east.example'],
+      missingAudiences: ['dwn-cf-east'],
+      needsInvite: true,
       incompatibleMintMessage: null,
     });
 

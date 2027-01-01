@@ -836,4 +836,90 @@ describe('starter-storage-handoff', () => {
     }));
     expect(ensureRegistrationForDids).not.toHaveBeenCalled();
   });
+
+  it('does NOT abort onboarding when registerAgentDidForOnboarding fails on blind-token nodes, returning a storageLeaseWarning instead', async () => {
+    const refreshIdentityRouting = vi.fn(async () => {});
+    const agent = {
+      agentDid: { uri: 'did:dht:agent-partial-fail' },
+      rpc: { getServerInfo: vi.fn() },
+      sync: { refreshIdentityRouting },
+    } as any;
+
+    // Simulate East 50 MiB OK / West 50 MiB failure with structured DwnRegistrationError-like cause.
+    vi.mocked(getVaultSummary).mockResolvedValueOnce({
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokensByAudience: {
+        'dwn-cf-east': { audience: 'dwn-cf-east', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+        'dwn-cf-west': { audience: 'dwn-cf-west', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+      },
+      serviceTokensByUnit: {
+        'dwn-cf-east': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+        'dwn-cf-west': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+      },
+      totalServiceTokenCount: 4,
+      expiredServiceTokenCount: 0,
+    });
+    const partialErr = Object.assign(
+      new Error('Unable to register every requested tenant; failed: did:dht:agent-partial-fail with https://cf-west.dwn.enbox.id.'),
+      {
+        cause: {
+          failedRegistrations: [{ did: 'did:dht:agent-partial-fail', endpoint: 'https://cf-west.dwn.enbox.id' }],
+          failures: [new Error('West 503')],
+        },
+      },
+    );
+    vi.mocked(ensureRegistrationForDids).mockRejectedValueOnce(partialErr);
+
+    const result = await applyOnboardingStorageFunding({
+      agent,
+      dwnEndpoints: ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
+      blindEndpoints: ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
+      funding: {
+        source: 'tokens',
+        claim: { mintUrl: 'https://mint.enbox.id', tokens: sample4Tokens },
+      },
+      serverInfoByEndpoint: {
+        'https://cf-east.dwn.enbox.id': { registrationRequirements: ['blind-token-v1'], blindToken: { audience: 'dwn-cf-east' } } as any,
+        'https://cf-west.dwn.enbox.id': { registrationRequirements: ['blind-token-v1'], blindToken: { audience: 'dwn-cf-west' } } as any,
+      },
+    });
+
+    expect(importDwnStorageTokens).toHaveBeenCalledTimes(1);
+    expect(refreshIdentityRouting).toHaveBeenCalledWith('did:dht:agent-partial-fail');
+    expect(result.agentRegistrationErrors).toHaveLength(1);
+    expect(result.agentRegistrationErrors[0]?.endpoint).toBe('https://cf-west.dwn.enbox.id');
+    expect(result.storageLeaseWarning).toMatch(/cf-west\.dwn\.enbox\.id/);
+    expect(result.storageLeaseWarning).toMatch(/Settings → Storage/i);
+  });
+
+  it('rejects 50 MiB-only invites for primary profiles in validateStarterInviteCode', async () => {
+    const descriptors = {
+      'https://cf-east.dwn.enbox.id': {
+        audience: 'dwn-cf-east',
+        issuerUrls: ['https://mint.enbox.id'],
+        units: [
+          { unit: STORAGE_UNIT_1GB_1YR, bytes: 1024 ** 3, durationSeconds: 31_536_000 },
+          { unit: STORAGE_UNIT_50MB_1YR, bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+        ],
+        registrationUrl: 'https://cf-east.dwn.enbox.id/registration',
+        quotaUrl: 'https://cf-east.dwn.enbox.id/registration/quota',
+      },
+    };
+    const syncOnlyFetch = vi.fn(async () =>
+      new Response(JSON.stringify({
+        valid: true,
+        template: 'sync-only',
+        grants: [{ aud: 'dwn-cf-east', unit: STORAGE_UNIT_50MB_1YR, count: 1 }],
+        remainingUses: 1,
+        expiresAt: null,
+      }), { status: 200 }),
+    );
+    await expect(
+      validateStarterInviteCode({
+        inviteCode: 'SYNC-ONLY-CODE',
+        blindDescriptors: descriptors,
+        fetchFn: syncOnlyFetch as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/does not include storage tokens for all selected cloud nodes/i);
+  });
 });

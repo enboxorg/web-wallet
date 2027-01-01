@@ -26,16 +26,17 @@ import {
   findNonDwnAudiences,
   formatStorageBytes,
   formatStorageUnitLabel,
+  getHeldTokenCountForDid,
   grantsFromBlindTokens,
   type InvitePreview,
+  isPrimaryProfileDid,
   NON_DWN_INVITE_MESSAGE,
   NonDwnInviteError,
   normalizeBaseUrl,
   normalizeInviteGrants,
+  preferredStorageUnitForDid,
   previewInvite,
   type ServerBlindTokenDescriptor,
-  STORAGE_UNIT_1GB_1YR,
-  STORAGE_UNIT_50MB_1YR,
   summarizeStorageGrants,
 } from '@/lib/blind-tokens';
 import {
@@ -559,6 +560,8 @@ export default function StoragePage() {
         serverInfoByEndpoint: {
           [endpoint]: { registrationRequirements: ['blind-token-v1'], blindToken: descriptor } as never,
         },
+        preferredStorageUnit: preferredStorageUnitForDid(did, agentDidUri),
+        strictStorageUnit: true,
       });
       toast.success(`Resumed registration on ${formatEndpointLabel(endpoint)}`);
       await agent.sync?.refreshIdentityRouting?.(did).catch(() => undefined);
@@ -580,13 +583,13 @@ export default function StoragePage() {
   async function handleAddStorage(endpoint: string, descriptor: ServerBlindTokenDescriptor) {
     if (!selectedDid) return;
     setTopUpEndpoint(endpoint);
-    const isSyncIdentity = Boolean(agentDidUri) && selectedDid === agentDidUri;
     try {
       const res = await redeemStorageTokenForDid(agent, {
         did: selectedDid,
         endpoint,
         descriptor,
-        ...(isSyncIdentity ? { preferredUnit: STORAGE_UNIT_50MB_1YR, strictUnit: true } : {}),
+        preferredUnit: preferredStorageUnitForDid(selectedDid, agentDidUri),
+        strictUnit: true,
       });
       toast.success(`Added ${formatStorageBytes(res.grantedBytes)} storage on ${formatEndpointLabel(endpoint)}`);
       await Promise.all([
@@ -613,20 +616,43 @@ export default function StoragePage() {
     !nonDwnNotice;
 
   const hasApplicableTokens = useMemo(() => {
-    if (!identitiesReady || !vaultSummary) return false;
-    return bundleEndpoints.some((ep) => {
-      const normalized = normalizeDwnEndpoint(ep);
-      const aud = endpointStates[ep]?.info?.blindToken?.audience;
-      if (!aud) return false;
-      const byUnit = vaultSummary.serviceTokensByUnit[aud] ?? vaultSummary.serviceTokensByAudience[aud]?.byUnit;
-      const hasOwnerWork = Boolean(primaryProfileDid) && (
-        (byUnit?.[STORAGE_UNIT_1GB_1YR] ?? 0) > 0 || pendingOwnerEndpoints.has(normalized)
-      );
-      const hasAgentWork = Boolean(agentDidUri) && (
-        (byUnit?.[STORAGE_UNIT_50MB_1YR] ?? 0) > 0 || pendingAgentEndpoints.has(normalized)
-      );
-      return hasOwnerWork || hasAgentWork;
+    if (!identitiesReady || (!primaryProfileDid && !agentDidUri)) return false;
+    const hasPendingWork =
+      (Boolean(primaryProfileDid) && pendingOwnerEndpoints.size > 0)
+      || (Boolean(agentDidUri) && pendingAgentEndpoints.size > 0);
+    if (hasPendingWork) return true;
+    if (!vaultSummary) return false;
+
+    const heldAudiences = new Set([
+      ...Object.keys(vaultSummary.serviceTokensByUnit),
+      ...Object.keys(vaultSummary.serviceTokensByAudience),
+    ]);
+    if (heldAudiences.size === 0) return false;
+
+    // Only narrow by probed endpoint audiences when every bundle endpoint finished
+    // loading cleanly without error. If `selectedDid === agentDid` uses different
+    // endpoints or an endpoint's initial `/info` probe failed, keep "Apply to all
+    // nodes" visible because `handleApplyAllHeldTokens` fetches `/info` on demand.
+    const allBundleEndpointsResolved = bundleEndpoints.length > 0 && bundleEndpoints.every((ep) => {
+      const st = endpointStates[ep];
+      return Boolean(st) && !st.loading && !st.error && Boolean(st.info);
     });
+    const candidateAudiences = allBundleEndpointsResolved
+      ? new Set(
+          bundleEndpoints
+            .map((ep) => endpointStates[ep]?.info?.blindToken?.audience)
+            .filter((aud): aud is string => Boolean(aud)),
+        )
+      : heldAudiences;
+
+    for (const aud of candidateAudiences) {
+      const hasOwnerToken = Boolean(primaryProfileDid)
+        && getHeldTokenCountForDid(vaultSummary, aud, primaryProfileDid, agentDidUri) > 0;
+      const hasAgentToken = Boolean(agentDidUri)
+        && getHeldTokenCountForDid(vaultSummary, aud, agentDidUri, agentDidUri) > 0;
+      if (hasOwnerToken || hasAgentToken) return true;
+    }
+    return false;
   }, [
     identitiesReady,
     vaultSummary,
@@ -966,13 +992,9 @@ export default function StoragePage() {
               const heldSummary = descriptor
                 ? vaultSummary?.serviceTokensByAudience[descriptor.audience]
                 : undefined;
-              const isInspectingSync = Boolean(agentDidUri) && selectedDid === agentDidUri;
+              const requiredUnitForSelected = preferredStorageUnitForDid(selectedDid, agentDidUri);
               const heldForSelectedRole = descriptor
-                ? isInspectingSync
-                  ? (vaultSummary?.serviceTokensByUnit[descriptor.audience]?.[STORAGE_UNIT_50MB_1YR]
-                    ?? heldSummary?.byUnit[STORAGE_UNIT_50MB_1YR]
-                    ?? 0)
-                  : (heldSummary?.count ?? 0)
+                ? getHeldTokenCountForDid(vaultSummary, descriptor.audience, selectedDid, agentDidUri)
                 : 0;
               const hasPendingRegistration = pendingRegEndpoints.has(normalizeDwnEndpoint(endpoint));
               const canTopUp = Boolean(descriptor) && !hasPendingRegistration && heldForSelectedRole > 0;
@@ -1074,9 +1096,13 @@ export default function StoragePage() {
                       <span className="text-xs text-text-tertiary">
                         {hasPendingRegistration
                           ? 'Initial registration is pending. Resume registration to reconcile your reserved token before adding another lease.'
-                          : heldSummary
-                            ? `Ready: ${formatHeldUnits(heldSummary.byUnit)}`
-                            : 'Redeem a storage invite above to add capacity.'}
+                          : heldForSelectedRole > 0
+                            ? `Ready: ${formatHeldUnits({ [requiredUnitForSelected]: heldForSelectedRole })}`
+                            : heldSummary
+                              ? (isPrimaryProfileDid(selectedDid, agentDidUri)
+                                ? 'Only sync storage tokens are held for this node. Redeem a storage invite above to add profile capacity.'
+                                : 'No sync storage tokens held for this node.')
+                              : 'Redeem a storage invite above to add capacity.'}
                       </span>
                       <div className="flex flex-wrap items-center gap-2">
                         {hasPendingRegistration && (

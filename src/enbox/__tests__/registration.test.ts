@@ -398,7 +398,7 @@ describe('ensureRegistrationEffect', () => {
     expect(err.cause?.failures?.[0]?.message).toMatch(/Storage tokens are required/);
   });
 
-  it('registers via blind-token-v1 directly from vault.serviceTokens (preferring storage-1gb-1yr, falling back to storage-50mb-1yr, and honoring preferredStorageUnit for agentDid)', async () => {
+  it('registers via blind-token-v1 directly from vault.serviceTokens with strict role-unit isolation (50mb for agentDid, 1gb for ownerDid)', async () => {
     const { clearEndpointBlindTokenCache } = await import('@/lib/blind-tokens');
     const { BLIND_TOKENS_SECRET_KEY } = await import('../blind-token-vault');
 
@@ -469,7 +469,9 @@ describe('ensureRegistrationEffect', () => {
         );
       }
       if (url === `${endpoint}/registration/quota`) {
-        return new Response(JSON.stringify({ did: 'did:dht:agent', registered: false, suspended: false }), { status: 200 });
+        const auth = (init?.headers as Record<string, string>)?.authorization ?? '';
+        const payload = JSON.parse(Buffer.from(auth.split('.')[1]!, 'base64url').toString('utf8')) as { sub: string };
+        return new Response(JSON.stringify({ did: payload.sub, registered: false, suspended: false }), { status: 200 });
       }
       if (url === `${endpoint}/registration`) {
         const body = JSON.parse(String(init?.body)) as { registrationData: { did: string }; blindTokens: Array<{ kid: string }> };
@@ -489,13 +491,12 @@ describe('ensureRegistrationEffect', () => {
 
     vi.stubGlobal('fetch', fetchSpy);
     try {
-      // 1. agentDid requests strict storage-50mb-1yr sync token
-      await runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent'], {
-        preferredStorageUnit: 'storage-50mb-1yr',
-        strictStorageUnit: true,
-      });
-      // 2. ownerDid defaults to storage-1gb-1yr (largest held token)
+      // 1. agentDid automatically enforces strict storage-50mb-1yr sync token
       await runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent']);
+      // 2. Second agentDid attempt MUST NOT steal ownerDid's 1gb token!
+      await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent'])).rejects.toThrow();
+      // 3. ownerDid automatically enforces strict storage-1gb-1yr primary token
+      await runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:alice']);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -751,8 +752,8 @@ describe('ensureRegistrationEffect', () => {
         quotaCount += 1;
         await new Promise((r) => setTimeout(r, 25));
         return new Response(JSON.stringify(registered
-          ? { did: 'did:dht:agent', registered: true, suspended: false, quotaEnforced: true, storage: { usedBytes: 0, limitBytes: 1024 ** 3, remainingBytes: 1024 ** 3, messageCount: 0, maxMessages: 0 }, leases: [] }
-          : { did: 'did:dht:agent', registered: false, suspended: false }), { status: 200 });
+          ? { did: 'did:dht:alice', registered: true, suspended: false, quotaEnforced: true, storage: { usedBytes: 0, limitBytes: 1024 ** 3, remainingBytes: 1024 ** 3, messageCount: 0, maxMessages: 0 }, leases: [] }
+          : { did: 'did:dht:alice', registered: false, suspended: false }), { status: 200 });
       }
       if (url === `${endpoint}/registration`) {
         postCount += 1; registered = true;
@@ -763,7 +764,10 @@ describe('ensureRegistrationEffect', () => {
 
     try {
       const store = createTokenStore();
-      await Promise.all([runWithAgentAndStore(agent, store, [endpoint]), runWithAgentAndStore(agent, store, [endpoint])]);
+      await Promise.all([
+        runWithAgentAndStore(agent, store, [endpoint], ['did:dht:alice']),
+        runWithAgentAndStore(agent, store, [endpoint], ['did:dht:alice']),
+      ]);
     } finally { vi.unstubAllGlobals(); }
 
     expect(quotaCount).toBe(1);
@@ -1071,8 +1075,8 @@ describe('ensureRegistrationEffect', () => {
         if (url === `${endpoint}/registration/quota`) {
           if (registered && quotaUnavailableAfterPost) return new Response('gateway down', { status: 502 });
           return new Response(JSON.stringify(registered
-            ? { did: 'did:dht:agent', registered: true, suspended: false, quotaEnforced: true, storage: { usedBytes: 0, limitBytes: 1024 ** 3, remainingBytes: 1024 ** 3, messageCount: 0, maxMessages: 0 }, leases: [] }
-            : { did: 'did:dht:agent', registered: false, suspended: false }), { status: 200 });
+            ? { did: 'did:dht:alice', registered: true, suspended: false, quotaEnforced: true, storage: { usedBytes: 0, limitBytes: 1024 ** 3, remainingBytes: 1024 ** 3, messageCount: 0, maxMessages: 0 }, leases: [] }
+            : { did: 'did:dht:alice', registered: false, suspended: false }), { status: 200 });
         }
         if (url === `${endpoint}/registration`) {
           postCount += 1; registered = true;
@@ -1081,20 +1085,20 @@ describe('ensureRegistrationEffect', () => {
         return new Response('missing', { status: 404 });
       }));
       try {
-        await expect(runWithAgentAndStore(agent1, createTokenStore(), [endpoint], ['did:dht:agent'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [] })).rejects.toThrow();
+        await expect(runWithAgentAndStore(agent1, createTokenStore(), [endpoint], ['did:dht:alice'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [] })).rejects.toThrow();
         const reloadedAgent = attachSecrets(map);
         expect(await countAvailableTokensForEndpoint(reloadedAgent, descriptor)).toBe(0);
         expect((await getVaultSummary(reloadedAgent)).totalServiceTokenCount).toBe(0);
 
         quotaUnavailableAfterPost = false;
-        await expect(runWithAgentAndStore(reloadedAgent, createTokenStore(), [endpoint], ['did:dht:agent'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [] }))
+        await expect(runWithAgentAndStore(reloadedAgent, createTokenStore(), [endpoint], ['did:dht:alice'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [] }))
           .resolves.toEqual({ failed: 0, succeeded: 1 });
         expect(postCount).toBe(1);
         expect(await countAvailableTokensForEndpoint(reloadedAgent, descriptor)).toBe(0);
       } finally { vi.unstubAllGlobals(); }
     }
 
-    // 2. Transient 503 on POST reconciles quota and resends the EXACT SAME token; temporary 409 reservation preserves token.
+    // 2. Transient 503 on POST reconciles quota and resends the EXACT SAME token; 409 TokenReservationPending preserves token (even if detail mentions spent).
     {
       const map = makeSecretStore(1);
       const agent = attachSecrets(map);
@@ -1104,29 +1108,50 @@ describe('ensureRegistrationEffect', () => {
         const url = String(input);
         if (url === `${endpoint}/registration/quota`) {
           return new Response(JSON.stringify(registered
-            ? { did: 'did:dht:agent', registered: true, suspended: false, quotaEnforced: true, storage: { usedBytes: 0, limitBytes: 1024 ** 3, remainingBytes: 1024 ** 3, messageCount: 0, maxMessages: 0 }, leases: [] }
-            : { did: 'did:dht:agent', registered: false, suspended: false }), { status: 200 });
+            ? { did: 'did:dht:alice', registered: true, suspended: false, quotaEnforced: true, storage: { usedBytes: 0, limitBytes: 1024 ** 3, remainingBytes: 1024 ** 3, messageCount: 0, maxMessages: 0 }, leases: [] }
+            : { did: 'did:dht:alice', registered: false, suspended: false }), { status: 200 });
         }
         if (url === `${endpoint}/registration`) {
           const body = JSON.parse(String(init?.body)) as { blindTokens: Array<{ msg: string }> };
           postedMsgs.push(body.blindTokens[0]!.msg);
           if (postedMsgs.length === 1) return new Response('transient 503', { status: 503 });
-          if (postedMsgs.length === 2) return new Response(JSON.stringify({ code: 'TokenReserved', detail: 'Token temporarily reserved' }), { status: 409 });
+          if (postedMsgs.length === 2) return new Response(JSON.stringify({ code: 'TokenReservationPending', detail: 'Token already spent or temporarily reserved' }), { status: 409 });
           registered = true;
           return new Response(JSON.stringify({ success: true }), { status: 200 });
         }
         return new Response('missing', { status: 404 });
       }));
       try {
-        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [1] })).rejects.toThrow();
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:alice'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [1] })).rejects.toThrow();
         expect(postedMsgs).toHaveLength(2);
         expect(postedMsgs[0]).toBe(postedMsgs[1]);
 
-        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [] }))
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:alice'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [] }))
           .resolves.toEqual({ failed: 0, succeeded: 1 });
         expect(postedMsgs).toHaveLength(3);
         expect(postedMsgs[2]).toBe(postedMsgs[0]);
         expect(await countAvailableTokensForEndpoint(agent, descriptor)).toBe(0);
+      } finally { vi.unstubAllGlobals(); }
+    }
+
+    // 2b. Definitive 409 TokenAlreadySpent (while unregistered) deletes the dead token from vault.
+    {
+      const map = makeSecretStore(1);
+      const agent = attachSecrets(map);
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === `${endpoint}/registration/quota`) {
+          return new Response(JSON.stringify({ did: 'did:dht:alice', registered: false, suspended: false }), { status: 200 });
+        }
+        if (url === `${endpoint}/registration`) {
+          return new Response(JSON.stringify({ code: 'TokenAlreadySpent', detail: 'Token already spent' }), { status: 409 });
+        }
+        return new Response('missing', { status: 404 });
+      }));
+      try {
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:alice'], { quotaRetryDelaysMs: [], registrationRetryDelaysMs: [] })).rejects.toThrow();
+        expect(await countAvailableTokensForEndpoint(agent, descriptor)).toBe(0);
+        expect((await getVaultSummary(agent)).totalServiceTokenCount).toBe(0);
       } finally { vi.unstubAllGlobals(); }
     }
 
@@ -1139,7 +1164,7 @@ describe('ensureRegistrationEffect', () => {
       vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url === `${endpoint}/registration/quota`) {
-          return new Response(JSON.stringify({ did: 'did:dht:agent', registered: false, suspended: false }), { status: 200 });
+          return new Response(JSON.stringify({ did: 'did:dht:alice', registered: false, suspended: false }), { status: 200 });
         }
         if (url === `${endpoint}/registration`) {
           postCount += 1;
@@ -1149,7 +1174,7 @@ describe('ensureRegistrationEffect', () => {
         return new Response('missing', { status: 404 });
       }));
       try {
-        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent'], {
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:alice'], {
           quotaRetryDelaysMs: [], paidTimeoutMs: 40, registrationRetryDelaysMs: [1],
         })).rejects.toThrow();
         expect(sawAbortSignal).toBe(true);
@@ -1169,8 +1194,8 @@ describe('ensureRegistrationEffect', () => {
         const url = String(input);
         if (url === `${endpoint}/registration/quota`) {
           return new Response(JSON.stringify(registered
-            ? { did: 'did:dht:agent', registered: true, suspended: false, quotaEnforced: true, storage: { usedBytes: 0, limitBytes: 1024 ** 3, remainingBytes: 1024 ** 3, messageCount: 0, maxMessages: 0 }, leases: [] }
-            : { did: 'did:dht:agent', registered: false, suspended: false }), { status: 200 });
+            ? { did: 'did:dht:alice', registered: true, suspended: false, quotaEnforced: true, storage: { usedBytes: 0, limitBytes: 1024 ** 3, remainingBytes: 1024 ** 3, messageCount: 0, maxMessages: 0 }, leases: [] }
+            : { did: 'did:dht:alice', registered: false, suspended: false }), { status: 200 });
         }
         if (url === `${endpoint}/registration`) {
           postCount += 1;
@@ -1181,16 +1206,16 @@ describe('ensureRegistrationEffect', () => {
         return new Response('missing', { status: 404 });
       }));
       try {
-        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent'], {
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:alice'], {
           quotaRetryDelaysMs: [], registrationRetryDelaysMs: [1],
         })).rejects.toThrow();
         expect(postCount).toBe(2);
 
-        await expect(redeemStorageTokenForDid(agent, { did: 'did:dht:agent', endpoint, descriptor }))
+        await expect(redeemStorageTokenForDid(agent, { did: 'did:dht:alice', endpoint, descriptor }))
           .rejects.toBeInstanceOf(PendingRegistrationAttemptError);
         expect(postCount).toBe(2);
 
-        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:agent'], {
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:alice'], {
           quotaRetryDelaysMs: [], registrationRetryDelaysMs: [],
         })).resolves.toEqual({ failed: 0, succeeded: 1 });
         expect(postCount).toBe(3);

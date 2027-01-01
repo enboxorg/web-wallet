@@ -11,13 +11,19 @@ import {
   fetchMintConfig,
   formatKeyId,
   fromBase64Url,
+  getHeldTokenCountForDid,
+  isPrimaryProfileDid,
+  isTokenAlreadySpentError,
+  isTokenReservationPendingError,
   type MintConfigDocument,
   NON_DWN_INVITE_MESSAGE,
   NonDwnInviteError,
   parseKeyId,
+  PENDING_INVITE_REPLAY_WINDOW_MS,
   type PendingInvitePersistence,
   type PendingInviteRedemption,
   postBlindTokenRegistration,
+  preferredStorageUnitForDid,
   resolveMintUrl,
   type ServerBlindTokenDescriptor,
   STORAGE_UNIT_1GB_1YR,
@@ -590,4 +596,162 @@ describe('blind-tokens (Mint v2)', () => {
 
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it('enforces unified strict role-to-unit helpers and distinguishes TokenReservationPending from TokenAlreadySpent', () => {
+    const agentDid = 'did:dht:agent-sync';
+    const profileDid = 'did:dht:alice-profile';
+
+    expect(isPrimaryProfileDid(profileDid, agentDid)).toBe(true);
+    expect(isPrimaryProfileDid(agentDid, agentDid)).toBe(false);
+    expect(isPrimaryProfileDid('', agentDid)).toBe(false);
+
+    expect(preferredStorageUnitForDid(agentDid, agentDid)).toBe(STORAGE_UNIT_50MB_1YR);
+    expect(preferredStorageUnitForDid(profileDid, agentDid)).toBe(STORAGE_UNIT_1GB_1YR);
+    expect(preferredStorageUnitForDid(undefined, agentDid)).toBe(STORAGE_UNIT_1GB_1YR);
+
+    const summary = {
+      serviceTokensByUnit: {
+        'dwn-cf-east': { [STORAGE_UNIT_50MB_1YR]: 2 },
+        'dwn-cf-west': { [STORAGE_UNIT_1GB_1YR]: 1, [STORAGE_UNIT_50MB_1YR]: 1 },
+      },
+    };
+    expect(getHeldTokenCountForDid(summary, 'dwn-cf-east', profileDid, agentDid)).toBe(0);
+    expect(getHeldTokenCountForDid(summary, 'dwn-cf-east', agentDid, agentDid)).toBe(2);
+    expect(getHeldTokenCountForDid(summary, 'dwn-cf-west', profileDid, agentDid)).toBe(1);
+    expect(getHeldTokenCountForDid(summary, 'dwn-cf-west', agentDid, agentDid)).toBe(1);
+
+    const spentErr = new BlindTokenHttpError('spent', { status: 409, code: 'TokenAlreadySpent', detail: 'Token already spent' });
+    const pendingErr = new BlindTokenHttpError('pending', { status: 409, code: 'TokenReservationPending', detail: 'Token already spent or reserved' });
+    expect(isTokenAlreadySpentError(spentErr)).toBe(true);
+    expect(isTokenReservationPendingError(spentErr)).toBe(false);
+    expect(isTokenAlreadySpentError(pendingErr)).toBe(false);
+    expect(isTokenReservationPendingError(pendingErr)).toBe(true);
+  });
+
+  it('clears pendingInviteRedemptions on definitive 4xx rejections (403/404/409/410) on first attempt and retry, and prunes expired >5m batches without replaying', async () => {
+    const grants = [{ aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, count: 1 }];
+
+    // 1. First-attempt definitive 4xx rejections clear persistence immediately.
+    for (const [status, code] of [
+      [403, 'InviteDisabled'],
+      [404, 'InviteNotFound'],
+      [409, 'InviteExhausted'],
+      [410, 'InviteExpired'],
+    ] as const) {
+      const persistence = createMemoryPersistence();
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/.well-known/mint-config.json')) return new Response(JSON.stringify(fixtureQ4.config), { status: 200 });
+        if (url.endsWith('/v1/invites/info')) {
+          return new Response(JSON.stringify({ valid: true, template: 'dwn-storage-1gb-1yr', grants, remainingUses: 1, expiresAt: null }), { status: 200 });
+        }
+        if (url.endsWith('/v1/invites/redeem')) {
+          return new Response(JSON.stringify({ code, message: `Rejected ${code}` }), { status });
+        }
+        return new Response('missing', { status: 404 });
+      });
+
+      await expect(
+        claimTypedInvite({
+          mintUrl: 'https://mint.enbox.id',
+          inviteCode: `FIRST-${code}`,
+          persistence,
+          fetchFn: fetchMock as unknown as typeof fetch,
+        }),
+      ).rejects.toMatchObject({ status, code });
+      expect(persistence.map.size).toBe(0);
+    }
+
+    // 2. Retry definitive 403/404/410 rejections also clear persistence cleanly.
+    for (const [status, code] of [
+      [403, 'InviteDisabled'],
+      [404, 'InviteNotFound'],
+      [410, 'InviteExpired'],
+    ] as const) {
+      const persistence = createMemoryPersistence();
+      let calls = 0;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/.well-known/mint-config.json')) return new Response(JSON.stringify(fixtureQ4.config), { status: 200 });
+        if (url.endsWith('/v1/invites/info')) {
+          return new Response(JSON.stringify({ valid: true, template: 'dwn-storage-1gb-1yr', grants, remainingUses: 1, expiresAt: null }), { status: 200 });
+        }
+        if (url.endsWith('/v1/invites/redeem')) {
+          calls += 1;
+          if (calls === 1) throw new Error('network reset');
+          return new Response(JSON.stringify({ code, message: `Retry ${code}` }), { status });
+        }
+        return new Response('missing', { status: 404 });
+      });
+
+      await expect(
+        claimTypedInvite({
+          mintUrl: 'https://mint.enbox.id',
+          inviteCode: `RETRY-${code}`,
+          persistence,
+          fetchFn: fetchMock as unknown as typeof fetch,
+        }),
+      ).rejects.toThrow(/network reset/);
+      expect(persistence.map.size).toBe(1);
+
+      await expect(
+        claimTypedInvite({
+          mintUrl: 'https://mint.enbox.id',
+          inviteCode: `RETRY-${code}`,
+          persistence,
+          fetchFn: fetchMock as unknown as typeof fetch,
+        }),
+      ).rejects.toMatchObject({ status, code });
+      expect(persistence.map.size).toBe(0);
+    }
+
+    // 3. Expired (>5 min) persisted pending batch is pruned and NOT replayed.
+    const persistence = createMemoryPersistence();
+    const t0 = Date.parse('2026-10-15T12:00:00.000Z');
+    let firstBlinded: string | null = null;
+    let redeemCalls = 0;
+    const suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
+    const ttlFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/mint-config.json')) return new Response(JSON.stringify(fixtureQ4.config), { status: 200 });
+      if (url.endsWith('/v1/invites/info')) {
+        return new Response(JSON.stringify({ valid: true, template: 'dwn-storage-1gb-1yr', grants, remainingUses: 1, expiresAt: null }), { status: 200 });
+      }
+      if (url.endsWith('/v1/invites/redeem')) {
+        redeemCalls += 1;
+        const body = JSON.parse(String(init?.body)) as { outputs: Array<{ kid: string; blindedMsg: string }> };
+        if (redeemCalls === 1) {
+          firstBlinded = body.outputs[0]!.blindedMsg;
+          throw new Error('dropped');
+        }
+        // Must NOT replay the stale expired blinded output after 5 min!
+        expect(body.outputs[0]!.blindedMsg).not.toBe(firstBlinded);
+        const kp = fixtureQ4.rsaKeys.get(body.outputs[0]!.kid)!;
+        const blindSig = await suite.blindSign(kp.privateKey, fromBase64Url(body.outputs[0]!.blindedMsg));
+        return new Response(JSON.stringify({ signatures: [{ kid: body.outputs[0]!.kid, blindSig: toBase64Url(blindSig) }] }), { status: 200 });
+      }
+      return new Response('missing', { status: 404 });
+    });
+
+    await expect(
+      claimTypedInvite({
+        mintUrl: 'https://mint.enbox.id',
+        inviteCode: 'EXPIRED-TTL-BATCH',
+        persistence,
+        fetchFn: ttlFetch as unknown as typeof fetch,
+        nowMs: t0,
+      }),
+    ).rejects.toThrow(/dropped/);
+    expect(persistence.map.size).toBe(1);
+
+    const freshClaim = await claimTypedInvite({
+      mintUrl: 'https://mint.enbox.id',
+      inviteCode: 'EXPIRED-TTL-BATCH',
+      persistence,
+      fetchFn: ttlFetch as unknown as typeof fetch,
+      nowMs: t0 + PENDING_INVITE_REPLAY_WINDOW_MS + 1_000,
+    });
+    expect(freshClaim.tokens).toHaveLength(1);
+    expect(persistence.map.size).toBe(0);
+  }, 30_000);
 });

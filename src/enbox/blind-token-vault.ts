@@ -1,6 +1,5 @@
 import {
   type BlindToken,
-  BlindTokenHttpError,
   claimTypedInvite,
   DEFAULT_MINT_URL,
   type DidPopAgentLike,
@@ -12,13 +11,17 @@ import {
   InsufficientStorageTokensError,
   type InviteGrantItem,
   isDwnAudience,
+  isPendingInviteRedemptionExpired,
+  isTokenAlreadySpentError,
   type MintConfigDocument,
   normalizeBaseUrl,
   normalizeInviteGrants,
   parseKeyId,
+  PENDING_INVITE_REPLAY_WINDOW_MS,
   type PendingInvitePersistence,
   type PendingInviteRedemption,
   postBlindTokenRegistration,
+  preferredStorageUnitForDid,
   resolveMintUrl,
   resolveSameOriginEndpointUrl,
   type SerializedPreparedBlindState,
@@ -29,7 +32,7 @@ import {
 import { normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
 
 export const BLIND_TOKENS_SECRET_KEY = 'enbox:blind-tokens:v2';
-export const PENDING_INVITE_REPLAY_WINDOW_MS = 5 * 60 * 1000;
+export { PENDING_INVITE_REPLAY_WINDOW_MS };
 
 export class PendingRegistrationAttemptError extends Error {
   constructor(message: string) {
@@ -434,11 +437,9 @@ export async function getPendingInviteRedemption(
     if (normalizeBaseUrl(entry.mintUrl) !== mintUrl) {
       return null;
     }
-    const refIso = entry.attemptedAt ?? entry.createdAt;
-    const refMs = Date.parse(refIso);
     const nowMs = options?.nowMs ?? Date.now();
     const maxAgeMs = options?.maxAgeMs ?? PENDING_INVITE_REPLAY_WINDOW_MS;
-    if (Number.isFinite(refMs) && nowMs - refMs > maxAgeMs) {
+    if (isPendingInviteRedemptionExpired(entry, nowMs, maxAgeMs)) {
       return null;
     }
     return entry;
@@ -633,7 +634,18 @@ export async function claimAndStoreInvite(
     const persistence: PendingInvitePersistence = {
       async load(inviteCodeHash: string): Promise<PendingInviteRedemption | null> {
         const current = await loadBlindTokenVault(agent);
-        return current.pendingInviteRedemptions?.[inviteCodeHash] ?? null;
+        const entry = current.pendingInviteRedemptions?.[inviteCodeHash] ?? null;
+        if (!entry) return null;
+        if (isPendingInviteRedemptionExpired(entry, nowMs)) {
+          const nextPending = { ...current.pendingInviteRedemptions };
+          delete nextPending[inviteCodeHash];
+          await saveBlindTokenVault(agent, {
+            ...current,
+            pendingInviteRedemptions: Object.keys(nextPending).length > 0 ? nextPending : undefined,
+          });
+          return null;
+        }
+        return entry;
       },
       async save(record: PendingInviteRedemption): Promise<void> {
         const current = await loadBlindTokenVault(agent);
@@ -864,9 +876,11 @@ export async function prepareRegistrationAttemptTokens(
     const pendingIds = getPendingTokenIds(vault);
     const excluded = new Set<string>([...inFlight, ...pendingIds]);
     const bucket = vault.serviceTokens[params.descriptor.audience] ?? [];
+    const preferredUnit = params.preferredUnit ?? preferredStorageUnitForDid(params.did, agent.agentDid?.uri);
+    const strictUnit = params.strictUnit ?? true;
     const chosen = selectBestHeldToken(bucket, params.descriptor, {
-      preferredUnit: params.preferredUnit,
-      strictUnit: params.strictUnit,
+      preferredUnit,
+      strictUnit,
       nowMs,
       excludedKeys: excluded,
     });
@@ -950,9 +964,11 @@ export async function redeemStorageTokenForDid(
     const pendingIds = getPendingTokenIds(vault);
     const excluded = new Set<string>([...inFlight, ...pendingIds]);
     const bucket = vault.serviceTokens[params.descriptor.audience] ?? [];
+    const preferredUnit = params.preferredUnit ?? preferredStorageUnitForDid(params.did, agent.agentDid?.uri);
+    const strictUnit = params.strictUnit ?? true;
     const match = selectBestHeldToken(bucket, params.descriptor, {
-      preferredUnit: params.preferredUnit,
-      strictUnit: params.strictUnit,
+      preferredUnit,
+      strictUnit,
       nowMs,
       excludedKeys: excluded,
     });
@@ -984,9 +1000,9 @@ export async function redeemStorageTokenForDid(
       durationSeconds: chosen.durationSeconds,
     };
   } catch (error) {
-    // Only discard already-spent service tokens on 409 TokenAlreadySpent.
-    // Transient 5xx/network failures retain unspent serviceTokens for safe retry.
-    if (error instanceof BlindTokenHttpError && error.status === 409) {
+    // Only discard already-spent service tokens on definitive 409 TokenAlreadySpent.
+    // Temporary 409 TokenReservationPending and 5xx/network failures retain the token for safe retry.
+    if (isTokenAlreadySpentError(error)) {
       await markServiceTokensSpent(agent, params.descriptor.audience, [chosen.token]);
     } else {
       inFlight.delete(tokenIdentityKey(chosen.token));

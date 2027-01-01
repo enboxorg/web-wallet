@@ -3194,4 +3194,461 @@ describe('AppConnectPage', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('skips expired or already-claimed ?st= handoffs on existing-wallet approval in both redirect and direct_post modes without infinite Approve loop', async () => {
+    mocks.authState.firstTime = false;
+    mocks.identities = [{ did: { uri: 'did:dht:alice' }, metadata: { name: 'Alice' } }];
+    useAuthStore.setState({ initialized: true, firstTime: false, agent: mocks.agent as never });
+    const redirectRequest = {
+      ...connectRequest,
+      delegateDid: undefined,
+      reply: {
+        mode: 'redirect' as const,
+        callbackUrl: 'https://relay.example/connect/callback',
+        redirectUri: 'https://app.example/callback',
+      },
+    };
+    mocks.approveRedirectConnectRequest.mockResolvedValue({
+      request: redirectRequest,
+      returnUrl: 'https://app.example/callback#response=ok',
+    });
+
+    const claimCalls: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/claim') && init?.method === 'POST') {
+        claimCalls.push(url);
+        return new Response('Not found', { status: 404 });
+      }
+      if (url.includes('/api/onboarding/storage-handoff/')) {
+        return new Response('Not found', { status: 404 });
+      }
+      return new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 });
+    });
+
+    try {
+      // 1. Redirect mode with expired ?st= handoff: probe returns null, Approve skips /claim and connects cleanly.
+      mocks.fetchConnectRequest.mockResolvedValue(redirectRequest);
+      setPageUrl(`?st=expiredRedirect123${DEEP_LINK_FRAGMENT}`);
+      const { unmount: unmountRedirect } = renderWithProviders(<AppConnectPage />, {
+        initialRoute: `/connect/app?st=expiredRedirect123${DEEP_LINK_FRAGMENT}`,
+      });
+      const approveBtn = await screen.findByRole('button', { name: /approve/i });
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalledWith(
+        'https://private-api.briand.app/api/onboarding/storage-handoff/expiredRedirect123',
+        expect.anything(),
+      ));
+      expect(screen.queryByText('Cloud storage ready to add')).not.toBeInTheDocument();
+      fireEvent.click(approveBtn);
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(claimCalls).toEqual([]);
+      expect(mocks.approveRedirectConnectRequest).toHaveBeenCalledTimes(1);
+      unmountRedirect();
+
+      // 2. direct_post (QR) mode with already-claimed ?st= handoff (clicked before probe resolves): probes first, skips /claim, connects!
+      __resetDeepLinkSessionForTests();
+      mocks.fetchConnectRequest.mockResolvedValue(connectRequest);
+      mocks.startRelayVerificationHandshake.mockImplementation(() => Promise.resolve(makeVerificationHandshake()));
+      setPageUrl(`?st=claimedQrHandoff12${DEEP_LINK_FRAGMENT}`);
+      renderWithProviders(<AppConnectPage />, {
+        initialRoute: `/connect/app?st=claimedQrHandoff12${DEEP_LINK_FRAGMENT}`,
+      });
+      fireEvent.click(await screen.findByRole('button', { name: /approve/i }));
+      expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
+      await confirmMatchingSymbols();
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(claimCalls).toEqual([]);
+      expect(mocks.approveConnectRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('allows direct_post (QR) vault-import failure to retry in-place without wiping deep-link session, and resets ?st= state on Try Again / new QR scans', async () => {
+    const sample4Grants = [
+      { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 },
+      { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', count: 1 },
+    ];
+    const sample4Tokens = [
+      { kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'm-e1', sig: 's-e1' },
+      { kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', msg: 'm-e50', sig: 's-e50' },
+    ];
+    mocks.authState.firstTime = false;
+    mocks.identities = [{ did: { uri: 'did:dht:alice' }, metadata: { name: 'Alice' } }];
+    const existingAgent = {
+      ...mocks.agent,
+      agentDid: { uri: 'did:dht:agent-existing' },
+      identity: { getDwnEndpoints: vi.fn(async () => ['https://cf-east.dwn.enbox.id']) },
+      sync: { refreshIdentityRouting: vi.fn(async () => {}) },
+    };
+    useAuthStore.setState({ initialized: true, firstTime: false, agent: existingAgent as never });
+    mocks.fetchConnectRequest.mockResolvedValue(connectRequest);
+    mocks.startRelayVerificationHandshake.mockImplementation(() => Promise.resolve(makeVerificationHandshake()));
+    mocks.getVaultSummary.mockResolvedValue({
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokensByAudience: {
+        'dwn-cf-east': { audience: 'dwn-cf-east', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+      },
+      serviceTokensByUnit: {
+        'dwn-cf-east': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+      },
+      totalServiceTokenCount: 2,
+      expiredServiceTokenCount: 0,
+    });
+    mocks.redeemStorageTokenForDid.mockResolvedValue({
+      registration: { success: true },
+      unit: 'storage-1gb-1yr',
+      grantedBytes: 1024 ** 3,
+      durationSeconds: 31_536_000,
+    });
+
+    let confirmCount = 0;
+    const probedHandoffIds: string[] = [];
+    const claimedHandoffIds: string[] = [];
+    mocks.importDwnStorageTokens.mockReset();
+    mocks.importDwnStorageTokens
+      .mockRejectedValueOnce(new Error('IndexedDB busy'))
+      .mockResolvedValue({ addedCount: 2, addedByAudience: {}, summary: {} });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      const match = /\/api\/onboarding\/storage-handoff\/([^/]+)(\/claim|\/confirm)?$/.exec(url);
+      if (match) {
+        const [, id, suffix] = match;
+        if (!suffix) {
+          probedHandoffIds.push(id!);
+          return new Response(JSON.stringify({
+            available: true,
+            claimed: false,
+            mintUrl: 'https://mint.enbox.id',
+            tokenCount: 2,
+            grants: sample4Grants,
+            expiresAt: '2026-12-01T00:00:00.000Z',
+          }), { status: 200 });
+        }
+        if (suffix === '/claim') {
+          claimedHandoffIds.push(id!);
+          return new Response(JSON.stringify({ mintUrl: 'https://mint.enbox.id', tokens: sample4Tokens }), { status: 200 });
+        }
+        if (suffix === '/confirm') {
+          confirmCount += 1;
+          return new Response(JSON.stringify({ ok: true, confirmed: true }), { status: 200 });
+        }
+      }
+      if (url === 'https://cf-east.dwn.enbox.id/info') {
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: 'dwn-cf-east',
+            issuerUrls: ['https://mint.enbox.id'],
+            units: [
+              { unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 },
+              { unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+            ],
+          },
+        }), { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    try {
+      // Part 1: direct_post vault-import failure returns cleanly to 'request' and succeeds on in-place retry!
+      setPageUrl(`?st=inPlaceQrRetry123${DEEP_LINK_FRAGMENT}`);
+      const { unmount: unmountInPlace } = renderWithProviders(<AppConnectPage />, {
+        initialRoute: `/connect/app?st=inPlaceQrRetry123${DEEP_LINK_FRAGMENT}`,
+      });
+      expect(await screen.findByText('Cloud storage ready to add')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /approve/i }));
+      expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
+      await confirmMatchingSymbols();
+
+      // Returns cleanly to 'request' (NOT 'error'!) with error alert and handoff still ready.
+      expect(await screen.findByRole('alert')).toHaveTextContent(/IndexedDB busy/i);
+      expect(screen.getByText('Cloud storage ready to add')).toBeInTheDocument();
+      expect(confirmCount).toBe(0);
+      expect(mocks.approveConnectRequest).not.toHaveBeenCalled();
+
+      // Retry Approve in-place without reloading/unmounting -> fresh SAS handshake -> connects!
+      fireEvent.click(screen.getByRole('button', { name: /approve/i }));
+      expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
+      await confirmMatchingSymbols();
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(confirmCount).toBe(1);
+      expect(mocks.approveConnectRequest).toHaveBeenCalledTimes(1);
+      unmountInPlace();
+
+      // Part 2: Try Again (resetCeremonyForRetry) clears abandoned ?st= so a subsequent QR scan without ?st= does NOT claim it,
+      // and a subsequent QR scan with a fresh ?st= DOES reset starterHandoffClaimedRef and claim it.
+      __resetDeepLinkSessionForTests();
+      probedHandoffIds.length = 0;
+      claimedHandoffIds.length = 0;
+      mocks.approveConnectRequest.mockClear();
+      mocks.scannerHasCamera.mockResolvedValue(false);
+      setPageUrl('');
+      const { container, unmount: unmountSecondMount } = renderWithProviders(<AppConnectPage />, { initialRoute: '/connect/app' });
+
+      // Scan QR #1 with ?st=abandonedToken1234 -> fetch fails -> error screen -> click Try Again.
+      mocks.scannerScanImage.mockResolvedValueOnce({
+        data: `https://wallet.enbox.id/connect/app?st=abandonedToken1234${DEEP_LINK_FRAGMENT}`,
+      });
+      mocks.fetchConnectRequest.mockRejectedValueOnce(new Error('Relay expired'));
+      const fileInput1 = container.querySelector('input[type="file"]') as HTMLInputElement;
+      fireEvent.change(fileInput1, { target: { files: [new File(['qr1'], 'qr1.png', { type: 'image/png' })] } });
+      expect(await screen.findByText('Relay expired')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Try Again' }));
+
+      // Scan QR #2 for an unrelated dApp WITHOUT ?st= -> must NOT claim abandonedToken1234!
+      mocks.scannerScanImage.mockResolvedValueOnce({
+        data: `https://wallet.enbox.id/connect/app${DEEP_LINK_FRAGMENT}`,
+      });
+      mocks.fetchConnectRequest.mockResolvedValueOnce(connectRequest);
+      const fileInput2 = container.querySelector('input[type="file"]') as HTMLInputElement;
+      fireEvent.change(fileInput2, { target: { files: [new File(['qr2'], 'qr2.png', { type: 'image/png' })] } });
+      expect(await screen.findByRole('button', { name: /approve/i })).toBeInTheDocument();
+      expect(screen.queryByText('Cloud storage ready to add')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /approve/i }));
+      expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
+      await confirmMatchingSymbols();
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(claimedHandoffIds).toEqual([]);
+      unmountSecondMount();
+      // Also verify a second QR scan in the SAME mount with a NEW ?st= after an earlier claim
+      // resets starterHandoffClaimedRef and claims the new token cleanly!
+      mocks.approveConnectRequest.mockRejectedValueOnce(new Error('App closed relay'));
+      mocks.scannerScanImage.mockResolvedValueOnce({
+        data: `https://wallet.enbox.id/connect/app?st=firstClaimedInMount${DEEP_LINK_FRAGMENT}`,
+      });
+      mocks.fetchConnectRequest.mockResolvedValueOnce(connectRequest);
+      const { container: thirdContainer, unmount: unmountThird } = renderWithProviders(<AppConnectPage />, { initialRoute: '/connect/app' });
+      const freshInput = thirdContainer.querySelector('input[type="file"]') as HTMLInputElement;
+      fireEvent.change(freshInput, { target: { files: [new File(['qr3'], 'qr3.png', { type: 'image/png' })] } });
+      expect(await screen.findByText('Cloud storage ready to add')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /approve/i }));
+      expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
+      await confirmMatchingSymbols();
+      // Storage handoff #1 claimed (starterHandoffClaimedRef became true), then relay failed -> Try Again.
+      expect(await screen.findByText('App closed relay')).toBeInTheDocument();
+      expect(claimedHandoffIds).toEqual(['firstClaimedInMount']);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Try Again' }));
+      mocks.approveConnectRequest.mockImplementationOnce(returnApprovedRequest);
+      mocks.scannerScanImage.mockResolvedValueOnce({
+        data: `https://wallet.enbox.id/connect/app?st=secondClaimedMount2${DEEP_LINK_FRAGMENT}`,
+      });
+      mocks.fetchConnectRequest.mockResolvedValueOnce(connectRequest);
+      const retryInput = thirdContainer.querySelector('input[type="file"]') as HTMLInputElement;
+      fireEvent.change(retryInput, { target: { files: [new File(['qr4'], 'qr4.png', { type: 'image/png' })] } });
+      expect(await screen.findByText('Cloud storage ready to add')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /approve/i }));
+      expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
+      await confirmMatchingSymbols();
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(claimedHandoffIds).toEqual(['firstClaimedInMount', 'secondClaimedMount2']);
+      unmountThird();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('recovers cleanly from new-wallet onboarding Case A (partial agentDid failure), Case A2 (post-connectVault import failure with 0 profiles), and Case B (non-cancel PublishedIdentitySetupError)', async () => {
+    const sample4Grants = [
+      { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 },
+      { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', count: 1 },
+      { aud: 'dwn-cf-west', unit: 'storage-1gb-1yr', count: 1 },
+      { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr', count: 1 },
+    ];
+    const sample4Tokens = [
+      { kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'm-e1', sig: 's-e1' },
+      { kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', msg: 'm-e50', sig: 's-e50' },
+      { kid: 'dwn-cf-west:storage-1gb-1yr:2026-Q4', msg: 'm-w1', sig: 's-w1' },
+      { kid: 'dwn-cf-west:storage-50mb-1yr:2026-Q4', msg: 'm-w50', sig: 's-w50' },
+    ];
+    mocks.dwnEndpoints = ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'];
+    const redirectRequest = {
+      ...connectRequest,
+      delegateDid: undefined,
+      reply: {
+        mode: 'redirect' as const,
+        callbackUrl: 'https://relay.example/connect/callback',
+        redirectUri: 'https://app.example/callback',
+      },
+    };
+    mocks.fetchConnectRequest.mockResolvedValue(redirectRequest);
+    mocks.approveRedirectConnectRequest.mockResolvedValue({
+      request: redirectRequest,
+      returnUrl: 'https://app.example/callback#response=ok',
+    });
+    mocks.createPasskeyVault.mockReset();
+    mocks.createPasskeyVault.mockImplementation(
+      async (activate: (password: string) => Promise<void>) => activate('wrapped-vault-password'),
+    );
+    const onboardingAgent = {
+      ...mocks.agent,
+      agentDid: { uri: 'did:dht:agent-new' },
+      rpc: { getServerInfo: vi.fn() },
+      sync: { refreshIdentityRouting: vi.fn(async () => {}) },
+    };
+    mocks.connectVault.mockImplementation(async () => {
+      useAuthStore.setState({ agent: onboardingAgent as never, firstTime: false });
+      return 'recovery phrase words';
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === 'https://cf-east.dwn.enbox.id/info' || url === 'https://cf-west.dwn.enbox.id/info') {
+        const aud = url.includes('west') ? 'dwn-cf-west' : 'dwn-cf-east';
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: aud,
+            issuerUrls: ['https://mint.enbox.id'],
+            units: [
+              { unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 },
+              { unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+            ],
+          },
+        }), { status: 200 });
+      }
+      if (url.includes('/api/onboarding/storage-handoff/') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({
+          available: true,
+          claimed: false,
+          mintUrl: 'https://mint.enbox.id',
+          tokenCount: 4,
+          grants: sample4Grants,
+          expiresAt: '2026-12-01T00:00:00.000Z',
+        }), { status: 200 });
+      }
+      if (url.endsWith('/claim') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ mintUrl: 'https://mint.enbox.id', tokens: sample4Tokens }), { status: 200 });
+      }
+      if (url.endsWith('/confirm') && init?.method === 'POST') {
+        return new Response(JSON.stringify({ ok: true, confirmed: true }), { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    try {
+      // Case A: agentDid blind-token registration fails on West -> still creates primary profile, connects, and shows storageLeaseWarning without auto-redirecting!
+      mocks.authState.firstTime = true;
+      mocks.identities = [];
+      useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+      mocks.importDwnStorageTokens.mockResolvedValue({ addedCount: 4, addedByAudience: {}, summary: {} });
+      mocks.getVaultSummary.mockResolvedValue({
+        mintUrl: 'https://mint.enbox.id',
+        serviceTokensByAudience: {
+          'dwn-cf-east': { audience: 'dwn-cf-east', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+          'dwn-cf-west': { audience: 'dwn-cf-west', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+        },
+        serviceTokensByUnit: {
+          'dwn-cf-east': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+          'dwn-cf-west': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+        },
+        totalServiceTokenCount: 4,
+        expiredServiceTokenCount: 0,
+      });
+      mocks.ensureRegistrationForDids.mockRejectedValueOnce(
+        Object.assign(new Error('West 503'), {
+          cause: { failedRegistrations: [{ did: 'did:dht:agent-new', endpoint: 'https://cf-west.dwn.enbox.id' }] },
+        }),
+      );
+      mocks.autoCreateIdentity.mockResolvedValueOnce({ did: { uri: 'did:dht:fresh-case-a' }, metadata: { name: 'Fresh' } });
+      setPageUrl(`?st=caseAHandoff12345${DEEP_LINK_FRAGMENT}`);
+      const { unmount: unmountCaseA } = renderWithProviders(<AppConnectPage />, {
+        initialRoute: `/connect/app?st=caseAHandoff12345${DEEP_LINK_FRAGMENT}`,
+      });
+      expect(await screen.findByText('Starter cloud storage ready')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /create wallet & connect/i }));
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(mocks.autoCreateIdentity).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('status')).toHaveTextContent(/cf-west\.dwn\.enbox\.id/);
+      expect(screen.getByRole('status')).toHaveTextContent(/Settings → Storage/i);
+      expect(mocks.navigateToRedirectReturn).not.toHaveBeenCalled();
+      unmountCaseA();
+
+      // Case A2: post-connectVault vault-import failure with 0 profiles -> NOT deadlocked on disabled Approve; retry via "Create profile & connect" succeeds!
+      __resetDeepLinkSessionForTests();
+      mocks.authState.firstTime = true;
+      mocks.identities = [];
+      useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+      mocks.autoCreateIdentity.mockClear();
+      mocks.approveRedirectConnectRequest.mockClear();
+      mocks.ensureRegistrationForDids.mockResolvedValue(undefined);
+      mocks.getVaultSummary
+        .mockResolvedValueOnce({
+          mintUrl: 'https://mint.enbox.id',
+          serviceTokensByAudience: {},
+          serviceTokensByUnit: {},
+          totalServiceTokenCount: 0,
+          expiredServiceTokenCount: 0,
+        })
+        .mockResolvedValueOnce({
+          mintUrl: 'https://mint.enbox.id',
+          serviceTokensByAudience: {},
+          serviceTokensByUnit: {},
+          totalServiceTokenCount: 0,
+          expiredServiceTokenCount: 0,
+        })
+        .mockResolvedValue({
+          mintUrl: 'https://mint.enbox.id',
+          serviceTokensByAudience: {
+            'dwn-cf-east': { audience: 'dwn-cf-east', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+            'dwn-cf-west': { audience: 'dwn-cf-west', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+          },
+          serviceTokensByUnit: {
+            'dwn-cf-east': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+            'dwn-cf-west': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+          },
+          totalServiceTokenCount: 4,
+          expiredServiceTokenCount: 0,
+        });
+      mocks.importDwnStorageTokens.mockReset();
+      mocks.importDwnStorageTokens
+        .mockRejectedValueOnce(new Error('Vault write interrupted'))
+        .mockResolvedValueOnce({ addedCount: 4, addedByAudience: {}, summary: {} });
+      mocks.autoCreateIdentity.mockResolvedValueOnce({ did: { uri: 'did:dht:fresh-case-a2' }, metadata: { name: 'Recovered' } });
+
+      setPageUrl(`?st=caseA2Handoff1234${DEEP_LINK_FRAGMENT}`);
+      const { unmount: unmountCaseA2 } = renderWithProviders(<AppConnectPage />, {
+        initialRoute: `/connect/app?st=caseA2Handoff1234${DEEP_LINK_FRAGMENT}`,
+      });
+      expect(await screen.findByText('Starter cloud storage ready')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /create wallet & connect/i }));
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(/Vault write interrupted/i);
+      const retryProfileBtn = await screen.findByRole('button', { name: /create profile & connect/i });
+      expect(retryProfileBtn).toBeEnabled();
+      fireEvent.click(retryProfileBtn);
+
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(mocks.autoCreateIdentity).toHaveBeenCalledTimes(1);
+      expect(mocks.approveRedirectConnectRequest).toHaveBeenCalledTimes(1);
+      unmountCaseA2();
+
+      // Case B: non-cancel PublishedIdentitySetupError during autoCreateIdentity -> surfaces explicit Settings -> Storage / Finish registration guidance!
+      __resetDeepLinkSessionForTests();
+      mocks.authState.firstTime = true;
+      mocks.identities = [];
+      useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+      mocks.importDwnStorageTokens.mockResolvedValue({ addedCount: 4, addedByAudience: {}, summary: {} });
+      const publishedId = { did: { uri: 'did:dht:published-case-b' }, metadata: { name: 'Half Setup' } };
+      mocks.autoCreateIdentity.mockRejectedValueOnce(
+        new PublishedIdentitySetupError(publishedId, new Error('West 1 GiB registration failed (503)')),
+      );
+
+      setPageUrl(`?st=caseBHandoff12345${DEEP_LINK_FRAGMENT}`);
+      renderWithProviders(<AppConnectPage />, {
+        initialRoute: `/connect/app?st=caseBHandoff12345${DEEP_LINK_FRAGMENT}`,
+      });
+      expect(await screen.findByText('Starter cloud storage ready')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /create wallet & connect/i }));
+
+      expect(await screen.findByRole('status')).toHaveTextContent(/remaining storage tokens are safe in your wallet/i);
+      expect(screen.getByRole('status')).toHaveTextContent(/Settings → Storage/i);
+      expect(screen.getByRole('status')).toHaveTextContent(/Finish registration/i);
+    } finally {
+      mocks.dwnEndpoints = ['https://dwn.example'];
+      fetchSpy.mockRestore();
+    }
+  });
 });

@@ -95,6 +95,7 @@ import {
   applyOnboardingStorageFunding,
   claimOpenerStarterStorage,
   confirmOpenerStarterStorage,
+  formatIncompleteProfileSetupWarning,
   formatIncompleteStorageLeaseWarning,
   importStarterClaimToVault,
   isMatchingValidInvitePreview,
@@ -102,8 +103,9 @@ import {
   validateStarterInviteCode,
   type OpenerStarterStorageAvailability,
 } from './starter-storage-handoff';
+import { getVaultSummary, type BlindTokenVaultSummary } from '@/enbox/blind-token-vault';
 import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
-import { hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
+import { evaluateStorageTokenNeeds, hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
 
 type Phase = 'waiting' | 'request' | 'connecting' | 'done' | 'error' | 'not-popup';
 
@@ -152,8 +154,10 @@ export default function DWebConnectPage() {
   const [onboardBusy, setOnboardBusy] = useState(false);
   const onboardAbortRef = useRef<AbortController | null>(null);
   const openerStarterClaimedRef = useRef(false);
+  const onboardingLeaseWarningRef = useRef<string | null>(null);
   const [openerStarter, setOpenerStarter] = useState<OpenerStarterStorageAvailability | null>(null);
   const [openerProbeCheckedKey, setOpenerProbeCheckedKey] = useState<string | null>(null);
+  const [setupVaultSummary, setSetupVaultSummary] = useState<BlindTokenVaultSummary | null>(null);
   const [storageImportError, setStorageImportError] = useState<string | null>(null);
   const [storageLeaseWarning, setStorageLeaseWarning] = useState<string | null>(null);
   const [starterInviteCode, setStarterInviteCode] = useState('');
@@ -352,9 +356,9 @@ export default function DWebConnectPage() {
     if (!claimConnectDecision(decisionStartedRef)) { return; }
 
     setStorageImportError(null);
-    setStorageLeaseWarning(null);
+    let leaseWarning: string | null = onboardingLeaseWarningRef.current;
+    setStorageLeaseWarning(leaseWarning);
     setPhase('connecting');
-    let leaseWarning: string | null = null;
 
     try {
       const {
@@ -541,6 +545,19 @@ export default function DWebConnectPage() {
     const resolvedBlindEndpoints = snapshot.blindEndpoints;
     if (resolvedBlindEndpoints.length === 0) return { ...base, source: 'none', blindEndpointsCount: 0 };
 
+    const existingAgent = useAuthStore.getState().agent;
+    if (existingAgent) {
+      const existingSummary = await getVaultSummary(existingAgent).catch(() => setupVaultSummary);
+      setSetupVaultSummary(existingSummary);
+      const existingNeeds = evaluateStorageTokenNeeds(
+        resolvedBlindEndpoints,
+        snapshot.blindDescriptors,
+        existingSummary,
+      );
+      if (existingNeeds.incompatibleMintMessage) throw new Error(existingNeeds.incompatibleMintMessage);
+      if (!existingNeeds.needsInvite) return { ...base, source: 'none', blindEndpointsCount: 0 };
+    }
+
     let resolvedOpenerStarter = openerStarter;
     const probeKey = `${origin}|${resolvedBlindEndpoints.length}`;
     if (!resolvedOpenerStarter && origin && openerProbeCheckedKey !== probeKey) {
@@ -556,10 +573,66 @@ export default function DWebConnectPage() {
         blindDescriptors: snapshot.blindDescriptors,
         requiredEndpoints: snapshot.blindEndpoints,
         cachedPreview: starterInvitePreview,
+        agent: existingAgent,
       });
       setStarterInvitePreview(validated.preview);
       return { ...base, source: 'manual', inviteCode: validated.inviteCode, blindEndpointsCount: resolvedBlindEndpoints.length };
     } catch (err) { setStarterInvitePreview(null); throw err; }
+  }
+
+  async function finishSetupWithAgent(
+    liveAgent: NonNullable<typeof agent>,
+    funding: OnboardingFunding,
+    abortController: AbortController,
+  ) {
+    const targetEndpoints = normalizeDwnEndpoints(funding.endpoints);
+    let storageFunding: Parameters<typeof applyOnboardingStorageFunding>[0]['funding'] = { source: 'none' };
+    if (funding.source === 'opener') {
+      setStatusMessage('Importing cloud storage tokens...');
+      const claim = await claimOpenerStarterStorage(origin, funding.blindEndpointsCount);
+      storageFunding = {
+        source: 'tokens',
+        claim,
+        onAfterDurableImport: () => {
+          openerStarterClaimedRef.current = true;
+          setOpenerStarter(null);
+          confirmOpenerStarterStorage(origin, claim.requestId);
+        },
+      };
+    } else if (funding.source === 'manual') {
+      storageFunding = { source: 'invite', inviteCode: funding.inviteCode };
+    }
+    // Do not abort between claimOpenerStarterStorage and applyOnboardingStorageFunding:
+    // applyOnboardingStorageFunding persists any claimed tokens into the vault
+    // first, then honors abortController.signal before tenant registration.
+
+    const fundingResult = await applyOnboardingStorageFunding({
+      agent: liveAgent, dwnEndpoints: targetEndpoints,
+      blindEndpoints: funding.blindEndpoints,
+      funding: storageFunding, ...funding.registrationOptions,
+      signal: abortController.signal,
+      onStatus: setStatusMessage,
+    });
+    if (fundingResult?.storageLeaseWarning) {
+      onboardingLeaseWarningRef.current = fundingResult.storageLeaseWarning;
+      setStorageLeaseWarning(fundingResult.storageLeaseWarning);
+    }
+    throwIfRegistrationAborted(abortController.signal);
+
+    setStatusMessage('Setting up your profile...');
+    const identityOpts = {
+      ...funding.registrationOptions,
+      signal: abortController.signal,
+      onStatus: setStatusMessage,
+    };
+    const identity = await autoCreateIdentity(liveAgent, targetEndpoints, identityOpts);
+    throwIfRegistrationAborted(abortController.signal);
+    const createdDid = identity.did.uri;
+    // Standalone/popup onboarding runs without <WalletBackgroundServices>, so
+    // update the identities cache immediately to prevent a stale empty [] read.
+    if (queryClient) upsertIdentityInCache(queryClient, identity);
+    setSelectedDid(createdDid);
+    return createdDid;
   }
 
   async function completeOnboardingAndConnect(
@@ -570,10 +643,12 @@ export default function DWebConnectPage() {
     const targetEndpoints = normalizeDwnEndpoints(funding.endpoints);
     const abortController = new AbortController();
     onboardAbortRef.current = abortController;
+    onboardingLeaseWarningRef.current = null;
+    setStorageLeaseWarning(null);
     setPhase('connecting');
     setStatusMessage('Creating your wallet...');
 
-    let approvalDid: string;
+    let createdDid: string;
     try {
       const recoveryPhrase = await connectVault(vaultPassword, targetEndpoints);
       if (!viaPasskey) {
@@ -589,55 +664,14 @@ export default function DWebConnectPage() {
         throw new Error('Wallet was created but could not be unlocked.');
       }
 
-      let storageFunding: Parameters<typeof applyOnboardingStorageFunding>[0]['funding'] = { source: 'none' };
-      if (funding.source === 'opener') {
-        setStatusMessage('Importing cloud storage tokens...');
-        const claim = await claimOpenerStarterStorage(origin, funding.blindEndpointsCount);
-        storageFunding = {
-          source: 'tokens',
-          claim,
-          onAfterDurableImport: () => {
-            openerStarterClaimedRef.current = true;
-            setOpenerStarter(null);
-            confirmOpenerStarterStorage(origin, claim.requestId);
-          },
-        };
-      } else if (funding.source === 'manual') {
-        storageFunding = { source: 'invite', inviteCode: funding.inviteCode };
-      }
-      // Do not abort between claimOpenerStarterStorage and applyOnboardingStorageFunding:
-      // applyOnboardingStorageFunding persists any claimed tokens into the vault
-      // first, then honors abortController.signal before tenant registration.
-
-      await applyOnboardingStorageFunding({
-        agent: liveAgent, dwnEndpoints: targetEndpoints,
-        blindEndpoints: funding.blindEndpoints,
-        funding: storageFunding, ...funding.registrationOptions,
-        signal: abortController.signal,
-        onStatus: setStatusMessage,
-      });
-      throwIfRegistrationAborted(abortController.signal);
-
-      setStatusMessage('Setting up your profile...');
-      const identityOpts = {
-        ...funding.registrationOptions,
-        signal: abortController.signal,
-        onStatus: setStatusMessage,
-      };
-      const identity = await autoCreateIdentity(liveAgent, targetEndpoints, identityOpts);
-      throwIfRegistrationAborted(abortController.signal);
-      approvalDid = identity.did.uri;
-      // Standalone/popup onboarding runs without <WalletBackgroundServices>, so
-      // update the identities cache immediately to prevent a stale empty [] read.
-      if (queryClient) upsertIdentityInCache(queryClient, identity);
-      setSelectedDid(approvalDid);
+      createdDid = await finishSetupWithAgent(liveAgent, funding, abortController);
     } finally {
       if (onboardAbortRef.current === abortController) {
         onboardAbortRef.current = null;
       }
     }
 
-    await handleApprove(approvalDid);
+    await handleApprove(createdDid);
   }
 
   function handleCancelOnboarding() {
@@ -652,6 +686,72 @@ export default function DWebConnectPage() {
     return true;
   }
 
+  function handleOnboardingSetupError(err: unknown, options?: { isPinFlow?: boolean; defaultMessage?: string }) {
+    setPhase('request');
+    setStatusMessage('');
+    const savedLocally = recordPublishedIdentityOnError(err);
+    if (isRegistrationCancelledError(err)) {
+      setOnboardError(
+        savedLocally
+          ? 'Server verification cancelled. Your profile was saved locally — open Edit profile and click Finish registration before connecting.'
+          : useAuthStore.getState().agent ? 'Server verification cancelled.' : null,
+      );
+      if (options?.isPinFlow) {
+        setOnboardStep('idle');
+        setOnboardPin('');
+      }
+      return;
+    }
+    if (savedLocally) {
+      const warning = formatIncompleteProfileSetupWarning();
+      onboardingLeaseWarningRef.current = warning;
+      setStorageLeaseWarning(warning);
+      setOnboardError(getConnectErrorMessage(err, 'Failed to finish profile setup'));
+      if (options?.isPinFlow) {
+        setOnboardStep('idle');
+        setOnboardPin('');
+      }
+      return;
+    }
+    const message = getConnectErrorMessage(err, options?.defaultMessage ?? 'Failed to create wallet');
+    setOnboardError(!options?.isPinFlow && /cancelled/i.test(message) ? null : message);
+    if (options?.isPinFlow) {
+      setOnboardStep(useAuthStore.getState().agent ? 'idle' : 'pin-create');
+      setOnboardPin('');
+    }
+  }
+
+  async function handleCompleteProfileSetupAndConnect() {
+    if (onboardBusy) return;
+    setOnboardError(null);
+    setOnboardBusy(true);
+    const abortController = new AbortController();
+    onboardAbortRef.current = abortController;
+    onboardingLeaseWarningRef.current = null;
+    setStorageLeaseWarning(null);
+    let createdDid: string;
+    try {
+      const liveAgent = useAuthStore.getState().agent;
+      if (!liveAgent) {
+        throw new Error('Unlock your wallet before setting up a profile.');
+      }
+      const funding = await ensureOnboardingFundingReady();
+      setPhase('connecting');
+      setStatusMessage('Setting up your profile...');
+      createdDid = await finishSetupWithAgent(liveAgent, funding, abortController);
+    } catch (err) {
+      handleOnboardingSetupError(err, { defaultMessage: 'Failed to finish profile setup' });
+      return;
+    } finally {
+      if (onboardAbortRef.current === abortController) {
+        onboardAbortRef.current = null;
+      }
+      setOnboardBusy(false);
+    }
+
+    await handleApprove(createdDid);
+  }
+
   async function handleCreateWalletAndConnect() {
     if (onboardBusy) return;
     setOnboardError(null);
@@ -662,23 +762,13 @@ export default function DWebConnectPage() {
         (password) => completeOnboardingAndConnect(password, true, funding),
       );
     } catch (err) {
-      setPhase('request');
-      setStatusMessage('');
       if (isPasskeyVaultUnsupportedError(err)) {
+        setPhase('request');
+        setStatusMessage('');
         setOnboardStep('pin-create');
         return;
       }
-      const savedLocally = recordPublishedIdentityOnError(err);
-      if (isRegistrationCancelledError(err)) {
-        setOnboardError(
-          savedLocally
-            ? 'Server verification cancelled. Your profile was saved locally — open Edit profile and click Finish registration before connecting.'
-            : useAuthStore.getState().agent ? 'Server verification cancelled.' : null,
-        );
-        return;
-      }
-      const message = getConnectErrorMessage(err, 'Failed to create wallet');
-      setOnboardError(/cancelled/i.test(message) ? null : message);
+      handleOnboardingSetupError(err);
     } finally {
       setOnboardBusy(false);
     }
@@ -701,22 +791,7 @@ export default function DWebConnectPage() {
       const funding = await ensureOnboardingFundingReady();
       await completeOnboardingAndConnect(onboardPin, false, funding);
     } catch (err) {
-      setPhase('request');
-      setStatusMessage('');
-      const savedLocally = recordPublishedIdentityOnError(err);
-      if (isRegistrationCancelledError(err)) {
-        setOnboardError(
-          savedLocally
-            ? 'Server verification cancelled. Your profile was saved locally — open Edit profile and click Finish registration before connecting.'
-            : useAuthStore.getState().agent ? 'Server verification cancelled.' : null,
-        );
-        setOnboardStep('idle');
-        setOnboardPin('');
-        return;
-      }
-      setOnboardError(getConnectErrorMessage(err, 'Failed to create wallet'));
-      setOnboardStep('pin-create');
-      setOnboardPin('');
+      handleOnboardingSetupError(err, { isPinFlow: true });
     } finally {
       setOnboardBusy(false);
     }
@@ -756,23 +831,54 @@ export default function DWebConnectPage() {
     findMatchingActiveConnectSessions(crossDevice.activePermissions, { origin, appName }),
   [crossDevice.activePermissions, origin, appName]);
   const slowConnectHint = useSlowOperationHint(phase === 'connecting');
-  // Auto-created identities are did:dht — only offer inline onboarding
-  // when the requester accepts that method.
-  const onboardingSupported = !isRefresh
+  // Auto-created identities are did:dht — only offer inline onboarding or
+  // 0-profile setup recovery when the requester accepts that method.
+  const canCreateInitialProfile = !isRefresh
     && expectedAuthenticationDid === undefined
-    && needsOnboarding
     && (connectRequest === undefined
       || connectRequest.supportedDidMethods.includes('did:dht'));
+  const onboardingSupported = canCreateInitialProfile && needsOnboarding;
+  const needsProfileSetup = canCreateInitialProfile
+    && !needsOnboarding
+    && Boolean(agent)
+    && !identitiesPending
+    && !identitiesError
+    && (identities?.length ?? 0) === 0;
+  const showSetupFlow = onboardingSupported || needsProfileSetup;
 
-  const onboardGates = useDwnEndpointGates(onboardDwnEndpoints, { enabled: onboardingSupported });
+  const onboardGates = useDwnEndpointGates(onboardDwnEndpoints, { enabled: showSetupFlow });
   const blindEndpoints = onboardGates.blindEndpoints;
-  const manualIncompatibleMint = !openerStarter ? onboardGates.incompatibleMintMessage : null;
+  useEffect(() => {
+    if (!needsProfileSetup || !agent || blindEndpoints.length === 0) {
+      setSetupVaultSummary(null);
+      return;
+    }
+    let cancelled = false;
+    void getVaultSummary(agent)
+      .then((summary) => { if (!cancelled) setSetupVaultSummary(summary); })
+      .catch(() => { if (!cancelled) setSetupVaultSummary(null); });
+    return () => { cancelled = true; };
+  }, [needsProfileSetup, agent, blindEndpoints.length]);
+
+  const setupStorageNeeds = useMemo(
+    () => needsProfileSetup
+      ? evaluateStorageTokenNeeds(blindEndpoints, onboardGates.blindDescriptors, setupVaultSummary)
+      : null,
+    [needsProfileSetup, blindEndpoints, onboardGates.blindDescriptors, setupVaultSummary],
+  );
+  const setupNeedsExternalFunding = !needsProfileSetup
+    || (setupStorageNeeds?.needsInvite ?? blindEndpoints.length > 0);
+  const manualIncompatibleMint = !openerStarter && setupNeedsExternalFunding
+    ? onboardGates.incompatibleMintMessage
+    : null;
   const storageBlock = manualIncompatibleMint;
   const onboardGateAlert = onboardGates.blockingMessage ?? storageBlock;
   const onboardSubmitDisabled =
     onboardGates.hasBlockingIssues || Boolean(storageBlock) || onboardGates.unacceptedTerms;
   const hasExistingUnlockedWallet = !needsOnboarding && Boolean(agent);
-  const openerProbeEndpointCount = onboardingSupported ? blindEndpoints.length : (hasExistingUnlockedWallet && !isRefresh ? Math.max(1, defaultDwnEndpoints.length) : 0);
+  const openerProbeEndpointCount = showSetupFlow
+    ? blindEndpoints.length
+    : (hasExistingUnlockedWallet && !isRefresh ? Math.max(1, defaultDwnEndpoints.length) : 0);
 
   useEffect(() => {
     if (!origin || openerProbeEndpointCount <= 0) {
@@ -801,19 +907,20 @@ export default function DWebConnectPage() {
     agent ? permissions : EMPTY_PERMISSION_REQUESTS,
     moduleSetupRetryKey,
   );
-  // Before a wallet exists nothing is installed locally, so every
+  // Before a profile exists nothing is installed locally, so every
   // requested module will be added during approval.
+  const noProfileYet = needsOnboarding || needsProfileSetup;
   const moduleSetupStatuses = useMemo(() =>
-    needsOnboarding
+    noProfileYet
       ? Object.fromEntries(permissions.map((permission) => [
         permission.moduleDefinition.module,
         'install' as const,
       ]))
       : checkedModuleSetup.statuses,
-  [checkedModuleSetup.statuses, needsOnboarding, permissions]);
+  [checkedModuleSetup.statuses, noProfileYet, permissions]);
   const installedModuleDefinitions = useMemo(
-    () => (needsOnboarding ? {} : checkedModuleSetup.installedDefinitions),
-    [checkedModuleSetup.installedDefinitions, needsOnboarding],
+    () => (noProfileYet ? {} : checkedModuleSetup.installedDefinitions),
+    [checkedModuleSetup.installedDefinitions, noProfileYet],
   );
   const overridableModules = getOverridableModules(moduleSetupStatuses);
   const moduleSetupReady = moduleSetupAllowsApproval(
@@ -1005,13 +1112,19 @@ export default function DWebConnectPage() {
                       ? 'Checking for the profile required by this sign-in…'
                       : 'This sign-in requires an existing profile. Restore the wallet that owns it, or open the correct wallet, then try again.'}
                   </ConsentNotice>
-                ) : onboardingSupported ? (
+                ) : showSetupFlow ? (
                   <div className="space-y-3">
-                    <ConsentOnboardingIntro>
-                      We&apos;ll set up your Enbox wallet and a fresh profile on this device,
-                      then connect it to {displayAppName ?? requesterLabel}. You can customise
-                      your profile any time.
-                    </ConsentOnboardingIntro>
+                    {onboardingSupported ? (
+                      <ConsentOnboardingIntro>
+                        We&apos;ll set up your Enbox wallet and a fresh profile on this device,
+                        then connect it to {displayAppName ?? requesterLabel}. You can customise
+                        your profile any time.
+                      </ConsentOnboardingIntro>
+                    ) : (
+                      <ConsentNotice tone="warning">
+                        No profiles here yet. Finish setting up your profile below to connect to {displayAppName ?? requesterLabel}.
+                      </ConsentNotice>
+                    )}
                     {isDevWallet() && (
                       <ConsentNotice tone="warning" role="status">
                         Development wallet: data stored on the free dev DWN is ephemeral and may be wiped.
@@ -1028,7 +1141,7 @@ export default function DWebConnectPage() {
                       disabled={onboardBusy}
                       onToggle={(ep, hash, acc) => { setOnboardError(null); onboardGates.toggleTerms(ep, hash, acc); }}
                     />
-                    {!storageBlock && (
+                    {!storageBlock && setupNeedsExternalFunding && (
                       <StarterStorageOnboardingSection
                         blindEndpointCount={blindEndpoints.length}
                         blindEndpoints={blindEndpoints}
@@ -1116,6 +1229,12 @@ export default function DWebConnectPage() {
 
             <CrossDeviceSyncOptions {...crossDevice.optionsProps} />
 
+            {storageLeaseWarning && (
+              <ConsentNotice tone="warning" role="status">
+                {storageLeaseWarning}
+              </ConsentNotice>
+            )}
+
             {storageImportError && <ErrorAlert message={storageImportError} />}
 
             {onboardError && (
@@ -1154,6 +1273,16 @@ export default function DWebConnectPage() {
                   <Fingerprint className="size-4" />
                   Create wallet & connect
                 </Button>
+              ) : needsProfileSetup ? (
+                <Button
+                  className="min-w-0 flex-[2]"
+                  onClick={() => void handleCompleteProfileSetupAndConnect()}
+                  loading={onboardBusy}
+                  disabled={onboardSubmitDisabled}
+                >
+                  <Check className="size-4" />
+                  Create profile &amp; connect
+                </Button>
               ) : (
                 <Button
                   className="min-w-0 flex-[2]"
@@ -1170,8 +1299,8 @@ export default function DWebConnectPage() {
                     : authenticationOnly ? 'Sign in' : 'Approve'}
                 </Button>
               )}
-              hint={onboardingSupported && (() => {
-                const manualInviteRequired = blindEndpoints.length > 0 && !openerStarter;
+              hint={showSetupFlow && (() => {
+                const manualInviteRequired = blindEndpoints.length > 0 && setupNeedsExternalFunding && !openerStarter;
                 const hasValidatedInvite = manualInviteRequired
                   && isMatchingValidInvitePreview(
                     starterInvitePreview,
@@ -1182,7 +1311,9 @@ export default function DWebConnectPage() {
                     },
                   );
                 return getOnboardingDecisionHint({
-                  intro: `New to Enbox? This sets up a wallet and profile on this device, then connects it to ${displayAppName ?? requesterLabel}.`,
+                  intro: onboardingSupported
+                    ? `New to Enbox? This sets up a wallet and profile on this device, then connects it to ${displayAppName ?? requesterLabel}.`
+                    : `Finish setting up a profile on this device, then connect it to ${displayAppName ?? requesterLabel}.`,
                   needsInvite: manualInviteRequired && !hasValidatedInvite,
                   hasValidatedInvite,
                   needsTerms: onboardGates.unacceptedTerms,

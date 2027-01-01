@@ -5,14 +5,17 @@ import {
   DEFAULT_MINT_URL,
   fetchEndpointBlindTokenInfo,
   findNonDwnAudiences,
+  getHeldTokenCountForDid,
   getStorageUnitBytes,
   grantsFromBlindTokens,
   type InviteGrantItem,
   type InvitePreview,
   isDwnAudience,
+  isPrimaryProfileDid,
   NonDwnInviteError,
   normalizeInviteGrants,
   parseKeyId,
+  preferredStorageUnitForDid,
   previewInvite,
   type ServerBlindTokenDescriptor,
   STORAGE_UNIT_1GB_1YR,
@@ -40,6 +43,7 @@ import {
 } from '@/enbox/blind-token-vault';
 import {
   ensureRegistrationForDids,
+  isRegistrationCancelledError,
   throwIfRegistrationAborted,
   type RegistrationExecutionOptions,
 } from '@/enbox/registration';
@@ -193,9 +197,15 @@ function inviteGrantsCoverDescriptors(
     const byUnit = remaining.get(desc.audience);
     if (!byUnit) return false;
     const supported = desc.units.map((u) => u.unit);
-    const matchedUnit = supported.length > 0
-      ? supported.find((u) => (byUnit.get(u) ?? 0) > 0)
-      : [...byUnit.entries()].find(([, c]) => c > 0)?.[0];
+    let matchedUnit: string | undefined;
+    if (supported.includes(STORAGE_UNIT_1GB_1YR)) {
+      matchedUnit = (byUnit.get(STORAGE_UNIT_1GB_1YR) ?? 0) > 0 ? STORAGE_UNIT_1GB_1YR : undefined;
+    } else if (supported.length > 0) {
+      const nonSyncSupported = supported.filter((u) => u !== STORAGE_UNIT_50MB_1YR);
+      matchedUnit = nonSyncSupported.find((u) => (byUnit.get(u) ?? 0) > 0);
+    } else {
+      matchedUnit = [...byUnit.entries()].find(([u, c]) => u !== STORAGE_UNIT_50MB_1YR && c > 0)?.[0];
+    }
     if (!matchedUnit) return false;
     byUnit.set(matchedUnit, (byUnit.get(matchedUnit) ?? 1) - 1);
   }
@@ -379,12 +389,43 @@ async function resolveEndpointAudience(
   }
 }
 
+export interface OnboardingStorageFundingResult {
+  agentRegistrationErrors: Array<{ endpoint: string; did: string; message: string }>;
+  storageLeaseWarning?: string;
+}
+
+function extractAgentRegistrationErrors(
+  err: unknown,
+  fallbackEndpoints: readonly string[],
+  agentDid: string,
+): Array<{ endpoint: string; did: string; message: string }> {
+  const message = err instanceof Error ? err.message : 'Failed to register sync storage lease';
+  const cause = (err as { cause?: unknown } | null)?.cause as
+    | { failedRegistrations?: Array<{ did?: string; endpoint?: string }> }
+    | undefined;
+  if (Array.isArray(cause?.failedRegistrations) && cause.failedRegistrations.length > 0) {
+    const parsed = cause.failedRegistrations
+      .filter((item): item is { did: string; endpoint: string } =>
+        typeof item?.endpoint === 'string' && typeof item?.did === 'string',
+      )
+      .map((item) => ({ endpoint: item.endpoint, did: item.did, message }));
+    if (parsed.length > 0) return parsed;
+  }
+  return fallbackEndpoints.map((endpoint) => ({
+    endpoint,
+    did: agentDid,
+    message,
+  }));
+}
+
 /**
  * Register the wallet sync identity (`agentDid`) after vault creation & token import.
  * - On free/PoW/provider-auth endpoints: always registers `agentDid`.
  * - On blind-token endpoints: redeems a companion `storage-50mb-1yr` token for `agentDid`
- *   when the vault holds at least one spare token for `ownerDid` (e.g. `1gb` + `50mb`),
- *   keeping cross-device vault sync working cleanly without ever consuming `ownerDid`'s `1gb` token!
+ *   when the vault also holds a primary `storage-1gb-1yr` token for `ownerDid`, keeping
+ *   cross-device vault sync working cleanly without ever consuming `ownerDid`'s `1gb` token.
+ *   Non-cancel blind-token failures on one or both nodes are returned as a warning rather
+ *   than aborting onboarding so primary profile creation still proceeds.
  */
 export async function registerAgentDidForOnboarding(params: {
   agent: EnboxAgent;
@@ -395,7 +436,7 @@ export async function registerAgentDidForOnboarding(params: {
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
   onStatus?: (message: string) => void;
-}): Promise<void> {
+}): Promise<OnboardingStorageFundingResult> {
   const {
     agent,
     dwnEndpoints,
@@ -406,7 +447,9 @@ export async function registerAgentDidForOnboarding(params: {
     signal,
     onStatus,
   } = params;
-  if (dwnEndpoints.length === 0 || !agent.agentDid?.uri || typeof agent.rpc?.getServerInfo !== 'function') return;
+  if (dwnEndpoints.length === 0 || !agent.agentDid?.uri || typeof agent.rpc?.getServerInfo !== 'function') {
+    return { agentRegistrationErrors: [] };
+  }
 
   const baseOptions: RegistrationExecutionOptions = {
     ...(serverInfoByEndpoint ? { serverInfoByEndpoint } : {}),
@@ -427,7 +470,7 @@ export async function registerAgentDidForOnboarding(params: {
   const paidSet = identifyBlindEndpoints(dwnEndpoints, blindEndpoints, serverInfoByEndpoint);
   if (paidSet.size === 0) {
     await register(dwnEndpoints);
-    return;
+    return { agentRegistrationErrors: [] };
   }
 
   const freeEndpoints = dwnEndpoints.filter((ep) => !paidSet.has(normalizeDwnEndpoint(ep)));
@@ -437,27 +480,42 @@ export async function registerAgentDidForOnboarding(params: {
 
   const paidEndpoints = dwnEndpoints.filter((ep) => paidSet.has(normalizeDwnEndpoint(ep)));
   const summary = await getVaultSummary(agent).catch(() => null);
-  if (!summary) return;
+  if (!summary) return { agentRegistrationErrors: [] };
 
+  const agentDid = agent.agentDid.uri;
   const syncEligibleEndpoints: string[] = [];
   for (const ep of paidEndpoints) {
     const audience = await resolveEndpointAudience(ep, serverInfoByEndpoint, fetchFn);
     if (!audience) continue;
-    const audSummary = summary.serviceTokensByAudience[audience];
-    const syncTokenCount = audSummary?.byUnit[STORAGE_UNIT_50MB_1YR] ?? 0;
-    // Spend a 50 MiB sync token for agentDid only when at least one other token
-    // (typically storage-1gb-1yr) remains for the primary ownerDid identity!
-    if (audSummary && audSummary.count >= 2 && syncTokenCount >= 1) {
+    const syncTokenCount = getHeldTokenCountForDid(summary, audience, agentDid, agentDid);
+    const primaryTokenCount = getHeldTokenCountForDid(summary, audience, undefined, agentDid);
+    // Spend a 50 MiB sync token for agentDid only when at least one 1 GiB primary
+    // token is also held for the primary ownerDid identity.
+    if (primaryTokenCount >= 1 && syncTokenCount >= 1) {
       syncEligibleEndpoints.push(ep);
     }
   }
 
   if (syncEligibleEndpoints.length > 0) {
-    await register(syncEligibleEndpoints, {
-      preferredStorageUnit: STORAGE_UNIT_50MB_1YR,
-      strictStorageUnit: true,
-    });
+    try {
+      await register(syncEligibleEndpoints, {
+        preferredStorageUnit: preferredStorageUnitForDid(agentDid, agentDid),
+        strictStorageUnit: true,
+      });
+    } catch (err) {
+      if (signal?.aborted || isRegistrationCancelledError(err)) {
+        throw err;
+      }
+      await agent.sync?.refreshIdentityRouting?.(agentDid).catch(() => {});
+      const agentRegistrationErrors = extractAgentRegistrationErrors(err, syncEligibleEndpoints, agentDid);
+      return {
+        agentRegistrationErrors,
+        storageLeaseWarning: formatIncompleteStorageLeaseWarning(agentRegistrationErrors),
+      };
+    }
   }
+
+  return { agentRegistrationErrors: [] };
 }
 
 /**
@@ -541,6 +599,14 @@ export function formatIncompleteStorageLeaseWarning(
   return `Your storage tokens were saved in your wallet, but activating storage${nodePart} did not finish. Open Settings → Storage in Enbox Wallet to finish applying them.`;
 }
 
+/**
+ * Formats clear, app-agnostic guidance when a profile DID was published locally
+ * during onboarding but remote registration/setup did not finish on all nodes.
+ */
+export function formatIncompleteProfileSetupWarning(): string {
+  return 'Your profile was saved locally and any remaining storage tokens are safe in your wallet, but remote setup did not finish. Open Settings → Storage or Edit profile → Finish registration in Enbox Wallet to finish activating storage before connecting.';
+}
+
 /** Imports or claims typed DWN storage tokens and registers the agent sync DID. */
 export async function applyOnboardingStorageFunding(params: {
   agent: EnboxAgent;
@@ -552,7 +618,7 @@ export async function applyOnboardingStorageFunding(params: {
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
   onStatus?: (message: string) => void;
-}): Promise<void> {
+}): Promise<OnboardingStorageFundingResult> {
   const { agent, blindEndpoints, funding, onStatus, signal, fetchFn } = params;
 
   if (funding.source === 'tokens') {
@@ -580,7 +646,7 @@ export async function applyOnboardingStorageFunding(params: {
     throwIfRegistrationAborted(signal);
   }
 
-  await registerAgentDidForOnboarding(params);
+  return registerAgentDidForOnboarding(params);
 }
 
 export interface AppliedLeaseEntry {
@@ -594,19 +660,6 @@ export interface ApplyExistingWalletStorageResult {
   appliedOwner: AppliedLeaseEntry[];
   appliedAgent: AppliedLeaseEntry[];
   errors: Array<{ endpoint: string; did: string; message: string }>;
-}
-
-function getHeldUnitCount(
-  summary: BlindTokenVaultSummary | null,
-  audience: string,
-  unit: string,
-): number {
-  if (!summary) return 0;
-  return (
-    summary.serviceTokensByUnit[audience]?.[unit]
-    ?? summary.serviceTokensByAudience[audience]?.byUnit[unit]
-    ?? 0
-  );
 }
 
 function getUnitBytesForDescriptor(
@@ -641,7 +694,9 @@ export async function applyHeldStorageTokensToExistingWallet(
     : DEFAULT_DWN_ENDPOINTS;
   const endpoints = [...new Set(rawEndpoints.map(normalizeDwnEndpoint))];
   const agentDid = agent.agentDid?.uri;
-  const primaryOwnerDid = params.ownerDid && params.ownerDid !== agentDid ? params.ownerDid : undefined;
+  const primaryOwnerDid = isPrimaryProfileDid(params.ownerDid, agentDid) ? params.ownerDid : undefined;
+  const ownerUnit = preferredStorageUnitForDid(primaryOwnerDid, agentDid);
+  const agentUnit = preferredStorageUnitForDid(agentDid, agentDid);
 
   const appliedOwner: AppliedLeaseEntry[] = [];
   const appliedAgent: AppliedLeaseEntry[] = [];
@@ -692,15 +747,15 @@ export async function applyHeldStorageTokensToExistingWallet(
             serverInfoByEndpoint: {
               [endpoint]: { registrationRequirements: ['blind-token-v1'], blindToken: descriptor } as never,
             },
-            preferredStorageUnit: STORAGE_UNIT_1GB_1YR,
+            preferredStorageUnit: ownerUnit,
             strictStorageUnit: true,
             signal,
           });
           appliedOwner.push({
             endpoint,
             did: primaryOwnerDid,
-            unit: STORAGE_UNIT_1GB_1YR,
-            grantedBytes: getUnitBytesForDescriptor(descriptor, STORAGE_UNIT_1GB_1YR),
+            unit: ownerUnit,
+            grantedBytes: getUnitBytesForDescriptor(descriptor, ownerUnit),
           });
         } catch (err) {
           errors.push({
@@ -711,7 +766,7 @@ export async function applyHeldStorageTokensToExistingWallet(
         }
       } else {
         const summaryBeforeOwner = await getVaultSummary(agent).catch(() => null);
-        const owner1GbCount = getHeldUnitCount(summaryBeforeOwner, descriptor.audience, STORAGE_UNIT_1GB_1YR);
+        const owner1GbCount = getHeldTokenCountForDid(summaryBeforeOwner, descriptor.audience, primaryOwnerDid, agentDid);
         if (owner1GbCount > 0) {
           try {
             onStatus?.('Applying cloud storage lease...');
@@ -719,7 +774,7 @@ export async function applyHeldStorageTokensToExistingWallet(
               did: primaryOwnerDid,
               endpoint,
               descriptor,
-              preferredUnit: STORAGE_UNIT_1GB_1YR,
+              preferredUnit: ownerUnit,
               strictUnit: true,
               fetchFn,
               signal,
@@ -750,15 +805,15 @@ export async function applyHeldStorageTokensToExistingWallet(
             serverInfoByEndpoint: {
               [endpoint]: { registrationRequirements: ['blind-token-v1'], blindToken: descriptor } as never,
             },
-            preferredStorageUnit: STORAGE_UNIT_50MB_1YR,
+            preferredStorageUnit: agentUnit,
             strictStorageUnit: true,
             signal,
           });
           appliedAgent.push({
             endpoint,
             did: agentDid,
-            unit: STORAGE_UNIT_50MB_1YR,
-            grantedBytes: getUnitBytesForDescriptor(descriptor, STORAGE_UNIT_50MB_1YR),
+            unit: agentUnit,
+            grantedBytes: getUnitBytesForDescriptor(descriptor, agentUnit),
           });
         } catch (err) {
           errors.push({
@@ -769,14 +824,14 @@ export async function applyHeldStorageTokensToExistingWallet(
         }
       } else {
         const summaryBeforeAgent = await getVaultSummary(agent).catch(() => null);
-        const syncCount = getHeldUnitCount(summaryBeforeAgent, descriptor.audience, STORAGE_UNIT_50MB_1YR);
+        const syncCount = getHeldTokenCountForDid(summaryBeforeAgent, descriptor.audience, agentDid, agentDid);
         if (syncCount > 0) {
           try {
             const redeemed = await redeemStorageTokenForDid(agent, {
               did: agentDid,
               endpoint,
               descriptor,
-              preferredUnit: STORAGE_UNIT_50MB_1YR,
+              preferredUnit: agentUnit,
               strictUnit: true,
               fetchFn,
               signal,

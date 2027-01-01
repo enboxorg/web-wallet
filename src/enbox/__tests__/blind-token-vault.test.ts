@@ -4,6 +4,7 @@ import { RSABSSA } from '@cloudflare/blindrsa-ts';
 import {
   formatKeyId,
   fromBase64Url,
+  InsufficientStorageTokensError,
   type MintConfigDocument,
   NON_DWN_INVITE_MESSAGE,
   NonDwnInviteError,
@@ -437,21 +438,50 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
     expect(ownerWest.unit).toBe(STORAGE_UNIT_1GB_1YR);
     expect((await getVaultSummary(agent)).totalServiceTokenCount).toBe(0);
 
-    // Fallback check: when only a storage-50mb-1yr token is held, ownerDid falls back cleanly to 50mb!
-    const fallback50mb = await signToken('dwn-cf-east', STORAGE_UNIT_50MB_1YR);
+    // Strict role-unit isolation: when only a storage-50mb-1yr token is held,
+    // ownerDid MUST NOT steal agentDid's 50 MiB sync token, while agentDid spends it cleanly.
+    const syncOnly50mb = await signToken('dwn-cf-east', STORAGE_UNIT_50MB_1YR);
     await importDwnStorageTokens(agent, {
-      tokens: [fallback50mb],
+      tokens: [syncOnly50mb],
       mintUrl: 'https://mint.enbox.id',
       fetchFn: fetchMock as unknown as typeof fetch,
     });
-    const fallbackRes = await redeemStorageTokenForDid(agent, {
-      did: 'did:dht:alice',
+    await expect(
+      redeemStorageTokenForDid(agent, {
+        did: 'did:dht:alice',
+        endpoint: 'https://cf-east.dwn.enbox.id',
+        descriptor: eastDescriptor,
+        fetchFn: fetchMock as unknown as typeof fetch,
+      }),
+    ).rejects.toBeInstanceOf(InsufficientStorageTokensError);
+    expect((await getVaultSummary(agent)).totalServiceTokenCount).toBe(1);
+
+    const agentRetry = await redeemStorageTokenForDid(agent, {
+      did: 'did:dht:agent',
       endpoint: 'https://cf-east.dwn.enbox.id',
       descriptor: eastDescriptor,
       fetchFn: fetchMock as unknown as typeof fetch,
     });
-    expect(fallbackRes.unit).toBe(STORAGE_UNIT_50MB_1YR);
-    expect(fallbackRes.grantedBytes).toBe(50 * 1024 * 1024);
+    expect(agentRetry.unit).toBe(STORAGE_UNIT_50MB_1YR);
+    expect(agentRetry.grantedBytes).toBe(50 * 1024 * 1024);
+    expect((await getVaultSummary(agent)).totalServiceTokenCount).toBe(0);
+
+    // And agentDid MUST NOT steal a user profile's 1 GiB token when no 50 MiB token is held.
+    const primaryOnly1gb = await signToken('dwn-cf-east', STORAGE_UNIT_1GB_1YR);
+    await importDwnStorageTokens(agent, {
+      tokens: [primaryOnly1gb],
+      mintUrl: 'https://mint.enbox.id',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    await expect(
+      redeemStorageTokenForDid(agent, {
+        did: 'did:dht:agent',
+        endpoint: 'https://cf-east.dwn.enbox.id',
+        descriptor: eastDescriptor,
+        fetchFn: fetchMock as unknown as typeof fetch,
+      }),
+    ).rejects.toBeInstanceOf(InsufficientStorageTokensError);
+    expect((await getVaultSummary(agent)).totalServiceTokenCount).toBe(1);
   }, 30_000);
 
   it('rejects cross-origin registrationUrl without spending tokens and prunes expired service tokens locally', async () => {
@@ -633,5 +663,150 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
       mintUrl: 'https://mint.enbox.id',
       nowMs: nowMs + PENDING_INVITE_REPLAY_WINDOW_MS + 1_000,
     })).toBeNull();
+  });
+
+  it('retains vault token on 409 TokenReservationPending for retry, and deletes ONLY on 409 TokenAlreadySpent', async () => {
+    const agent = createMemorySecretAgent();
+    await saveBlindTokenVault(agent, {
+      version: 2,
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokens: {
+        'dwn-cf-east': [
+          {
+            kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4',
+            msg: 'msg-res-1',
+            sig: 'sig-res-1',
+            addedAt: '2026-11-23T00:00:00.000Z',
+          },
+          {
+            kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4',
+            msg: 'msg-res-2',
+            sig: 'sig-res-2',
+            addedAt: '2026-11-23T00:00:00.000Z',
+          },
+        ],
+      },
+    });
+
+    let mode: 'pending' | 'ok' | 'spent' = 'pending';
+    const fetchMock = vi.fn(async () => {
+      if (mode === 'pending') {
+        return new Response(
+          JSON.stringify({ code: 'TokenReservationPending', detail: 'Token already spent or temporarily reserved' }),
+          { status: 409 },
+        );
+      }
+      if (mode === 'spent') {
+        return new Response(
+          JSON.stringify({ code: 'TokenAlreadySpent', detail: 'Token already spent' }),
+          { status: 409 },
+        );
+      }
+      return new Response(JSON.stringify({ success: true, grantedBytes: 1024 ** 3 }), { status: 200 });
+    });
+
+    // 409 TokenReservationPending keeps BOTH tokens intact and clears in-flight lock.
+    await expect(
+      redeemStorageTokenForDid(agent, {
+        did: 'did:dht:alice',
+        endpoint: 'https://cf-east.dwn.enbox.id',
+        descriptor: backend.eastDescriptor,
+        fetchFn: fetchMock as unknown as typeof fetch,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'TokenReservationPending' });
+    expect(await countAvailableTokensForEndpoint(agent, backend.eastDescriptor)).toBe(2);
+
+    // Retry immediately succeeds once reservation clears.
+    mode = 'ok';
+    const retried = await redeemStorageTokenForDid(agent, {
+      did: 'did:dht:alice',
+      endpoint: 'https://cf-east.dwn.enbox.id',
+      descriptor: backend.eastDescriptor,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(retried.grantedBytes).toBe(1024 ** 3);
+    expect(await countAvailableTokensForEndpoint(agent, backend.eastDescriptor)).toBe(1);
+
+    // 409 TokenAlreadySpent deletes the spent token cleanly.
+    mode = 'spent';
+    await expect(
+      redeemStorageTokenForDid(agent, {
+        did: 'did:dht:alice',
+        endpoint: 'https://cf-east.dwn.enbox.id',
+        descriptor: backend.eastDescriptor,
+        fetchFn: fetchMock as unknown as typeof fetch,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'TokenAlreadySpent' });
+    expect(await countAvailableTokensForEndpoint(agent, backend.eastDescriptor)).toBe(0);
+  });
+
+  it('clears pendingInviteRedemptions on definitive 4xx rejection and prunes expired >5m batches on claimAndStoreInvite load', async () => {
+    const agent = createMemorySecretAgent();
+    const { config } = backend;
+    const grants = [{ aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, count: 1 }];
+    const t0 = Date.parse('2026-10-15T12:00:00.000Z');
+
+    // 1. Definitive 403 InviteDisabled on first attempt clears pending state so UI never shows "Resume ready".
+    const disabledFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/mint-config.json')) return new Response(JSON.stringify(config), { status: 200 });
+      if (url.endsWith('/v1/invites/info')) {
+        return new Response(JSON.stringify({ valid: true, template: 'dwn-storage-1gb-1yr', grants, remainingUses: 1, expiresAt: null }), { status: 200 });
+      }
+      if (url.endsWith('/v1/invites/redeem')) {
+        return new Response(JSON.stringify({ code: 'InviteDisabled', message: 'Disabled' }), { status: 403 });
+      }
+      return new Response('missing', { status: 404 });
+    });
+
+    await expect(
+      claimAndStoreInvite(agent, {
+        inviteCode: 'ENBOX-DISABLED',
+        mintUrl: 'https://mint.enbox.id',
+        fetchFn: disabledFetch as unknown as typeof fetch,
+        nowMs: t0,
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'InviteDisabled' });
+    expect(await getPendingInviteRedemption(agent, 'ENBOX-DISABLED', { mintUrl: 'https://mint.enbox.id', nowMs: t0 })).toBeNull();
+    expect((await loadBlindTokenVault(agent)).pendingInviteRedemptions).toBeUndefined();
+
+    // 2. Expired (>5 min) pending entry in vault is pruned by persistence.load() and never replayed.
+    const dropFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/mint-config.json')) return new Response(JSON.stringify(config), { status: 200 });
+      if (url.endsWith('/v1/invites/info')) {
+        return new Response(JSON.stringify({ valid: true, template: 'dwn-storage-1gb-1yr', grants, remainingUses: 1, expiresAt: null }), { status: 200 });
+      }
+      if (url.endsWith('/v1/invites/redeem')) throw new Error('dropped');
+      return new Response('missing', { status: 404 });
+    });
+
+    await expect(
+      claimAndStoreInvite(agent, {
+        inviteCode: 'ENBOX-STALE-VAULT',
+        mintUrl: 'https://mint.enbox.id',
+        fetchFn: dropFetch as unknown as typeof fetch,
+        nowMs: t0,
+      }),
+    ).rejects.toThrow(/dropped/);
+    expect(Object.keys((await loadBlindTokenVault(agent)).pendingInviteRedemptions ?? {})).toHaveLength(1);
+
+    // After 5 min, /v1/invites/info returns valid:false -> persistence.load() prunes the stale batch instead of replaying it!
+    const exhaustedInfoFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/v1/invites/info')) {
+        return new Response(JSON.stringify({ valid: false, template: null, grants: [], remainingUses: 0, expiresAt: null }), { status: 200 });
+      }
+      throw new Error(`Unexpected call: ${url}`);
+    });
+    await expect(
+      claimAndStoreInvite(agent, {
+        inviteCode: 'ENBOX-STALE-VAULT',
+        mintUrl: 'https://mint.enbox.id',
+        fetchFn: exhaustedInfoFetch as unknown as typeof fetch,
+        nowMs: t0 + PENDING_INVITE_REPLAY_WINDOW_MS + 1_000,
+      }),
+    ).rejects.toThrow(/invalid, exhausted, or expired/i);
+    expect((await loadBlindTokenVault(agent)).pendingInviteRedemptions).toBeUndefined();
   });
 });

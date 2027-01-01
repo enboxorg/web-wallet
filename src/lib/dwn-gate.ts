@@ -15,6 +15,7 @@ import {
   isMintAcceptedByDescriptor,
   resolveSameOriginEndpointUrl,
   type ServerBlindTokenDescriptor,
+  STORAGE_UNIT_1GB_1YR,
   type StorageLeaseUnitSpec,
   validateBlindTokenServiceUrl,
 } from '@/lib/blind-tokens';
@@ -223,9 +224,10 @@ export function evaluateStorageTokenNeeds(
   blindEndpoints: readonly string[],
   descriptors: Readonly<Record<string, ServerBlindTokenDescriptor>>,
   vault: StorageVaultLike | null,
-  options?: { inviteMintUrl?: string },
+  options?: { inviteMintUrl?: string; requiredUnit?: string },
 ): StorageTokenNeedsResult {
   const inviteMintUrl = options?.inviteMintUrl ?? DEFAULT_MINT_URL;
+  const requiredUnit = options?.requiredUnit ?? STORAGE_UNIT_1GB_1YR;
   if (blindEndpoints.length === 0) {
     return {
       totalEndpoints: 0,
@@ -254,12 +256,10 @@ export function evaluateStorageTokenNeeds(
     if (aud) {
       const audUnits = byUnit.get(aud);
       if (audUnits) {
-        const sortedUnits = [...(desc?.units ?? [])].sort((a, b) => b.bytes - a.bytes);
-        const matchingUnit = sortedUnits
-          .map((u) => u.unit)
-          .find((u) => (audUnits.get(u) ?? 0) > 0);
-        if (matchingUnit) {
-          audUnits.set(matchingUnit, (audUnits.get(matchingUnit) ?? 1) - 1);
+        const descriptorSupportsRequired =
+          !desc?.units?.length || desc.units.some((u) => u.unit === requiredUnit);
+        if (descriptorSupportsRequired && (audUnits.get(requiredUnit) ?? 0) > 0) {
+          audUnits.set(requiredUnit, (audUnits.get(requiredUnit) ?? 1) - 1);
           covered = true;
         }
       }

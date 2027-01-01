@@ -199,7 +199,14 @@ describe('identity mutations', () => {
     });
 
     expect(mocks.installModules).toHaveBeenCalledWith(did);
-    expect(mocks.ensureRegistration).toHaveBeenCalledWith(dwnEndpoints, [did]);
+    expect(mocks.ensureRegistration).toHaveBeenCalledWith(
+      dwnEndpoints,
+      [did],
+      expect.objectContaining({
+        preferredStorageUnit: 'storage-1gb-1yr',
+        strictStorageUnit: true,
+      }),
+    );
     expect(agent.sync.ensureIdentityOptions).toHaveBeenCalledWith({
       did,
       options: {
@@ -344,6 +351,10 @@ describe('identity mutations', () => {
     expect(mocks.ensureRegistration).toHaveBeenLastCalledWith(
       ['https://fly.example/dwn'],
       [did],
+      expect.objectContaining({
+        preferredStorageUnit: 'storage-1gb-1yr',
+        strictStorageUnit: true,
+      }),
     );
   });
 
@@ -464,6 +475,10 @@ describe('identity mutations', () => {
     expect(mocks.ensureRegistration).toHaveBeenCalledWith(
       ['https://dwn.example/path'],
       [did],
+      expect.objectContaining({
+        preferredStorageUnit: 'storage-1gb-1yr',
+        strictStorageUnit: true,
+      }),
     );
     expect(mocks.calls).toEqual([
       'registration:ensure',
@@ -483,6 +498,10 @@ describe('identity mutations', () => {
     expect(mocks.ensureRegistration).toHaveBeenCalledWith(
       ['https://dwn.example/path'],
       [did],
+      expect.objectContaining({
+        preferredStorageUnit: 'storage-1gb-1yr',
+        strictStorageUnit: true,
+      }),
     );
     expect(agent.identity.setDwnEndpoints).toHaveBeenCalledWith({
       didUri: did,
@@ -502,6 +521,10 @@ describe('identity mutations', () => {
     expect(mocks.ensureRegistration).toHaveBeenCalledWith(
       ['https://dwn-c.example', 'https://dwn-a.example'],
       [did],
+      expect.objectContaining({
+        preferredStorageUnit: 'storage-1gb-1yr',
+        strictStorageUnit: true,
+      }),
     );
     expect(agent.identity.setDwnEndpoints).toHaveBeenCalledWith({
       didUri: did,
@@ -526,6 +549,10 @@ describe('identity mutations', () => {
     expect(mocks.ensureRegistration).toHaveBeenCalledWith(
       ['https://dwn-a.example', 'https://dwn-b.example', 'https://dwn-c.example'],
       [did],
+      expect.objectContaining({
+        preferredStorageUnit: 'storage-1gb-1yr',
+        strictStorageUnit: true,
+      }),
     );
     expect(agent.dwn.getRemoteDwnEndpointUrls).not.toHaveBeenCalled();
     expect(agent.identity.setDwnEndpoints).toHaveBeenCalledWith({
@@ -703,8 +730,30 @@ describe('identity mutations', () => {
     } finally { fallbackSpy.mockRestore(); }
     expect(agent.identity.create).not.toHaveBeenCalled();
 
-    // When vault holds a matching typed DWN token, identity creation proceeds cleanly even if mint is unreachable.
+    // Holding ONLY a 50 MiB sync token must NOT satisfy profile creation preflight (0 leaked DIDs).
     const { BLIND_TOKENS_SECRET_KEY } = await import('../../blind-token-vault');
+    const syncOnlyVaultBytes = new TextEncoder().encode(JSON.stringify({
+      version: 2, mintUrl: 'https://mint.enbox.id',
+      serviceTokens: {
+        'dwn-cf-east': [{ kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', msg: 'sync1', sig: 'ssync1', addedAt: '2026-11-23T00:00:00.000Z' }],
+      },
+    }));
+    agent.secrets.get.mockImplementation(async (k: string) => (k === BLIND_TOKENS_SECRET_KEY ? syncOnlyVaultBytes : undefined));
+    agent.rpc.getServerInfo.mockResolvedValueOnce({
+      registrationRequirements: ['blind-token-v1'],
+      blindToken: {
+        audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
+        units: [
+          { unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 },
+          { unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+        ],
+      },
+    });
+    await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://sync-only.example'] }))
+      .rejects.toThrow(/Storage tokens are required/i);
+    expect(agent.identity.create).not.toHaveBeenCalled();
+
+    // When vault holds a matching typed 1 GiB DWN token, identity creation proceeds cleanly even if mint is unreachable.
     const serviceVaultBytes = new TextEncoder().encode(JSON.stringify({
       version: 2, mintUrl: 'https://mint.enbox.id',
       serviceTokens: {

@@ -2076,4 +2076,204 @@ describe('DWebConnectPage', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('recovers cleanly in popup onboarding on Case A (partial agentDid failure), Case A2 (post-connectVault import failure with 0 profiles), and Case B (non-cancel PublishedIdentitySetupError)', async () => {
+    const sample4Grants = [
+      { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 },
+      { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', count: 1 },
+      { aud: 'dwn-cf-west', unit: 'storage-1gb-1yr', count: 1 },
+      { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr', count: 1 },
+    ];
+    const sample4Tokens = [
+      { kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'm-e1', sig: 's-e1' },
+      { kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', msg: 'm-e50', sig: 's-e50' },
+      { kid: 'dwn-cf-west:storage-1gb-1yr:2026-Q4', msg: 'm-w1', sig: 's-w1' },
+      { kid: 'dwn-cf-west:storage-50mb-1yr:2026-Q4', msg: 'm-w50', sig: 's-w50' },
+    ];
+    mocks.dwnEndpoints = ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'];
+    mocks.createPasskeyVault.mockReset();
+    mocks.createPasskeyVault.mockImplementation(
+      async (activate: (password: string) => Promise<void>) => activate('wrapped-vault-password'),
+    );
+    const onboardingAgent = {
+      ...mocks.agent,
+      agentDid: { uri: 'did:dht:agent-popup-new' },
+      rpc: { getServerInfo: vi.fn() },
+      sync: { refreshIdentityRouting: vi.fn(async () => {}) },
+    };
+    mocks.connectVault.mockImplementation(async () => {
+      useAuthStore.setState({ agent: onboardingAgent as never, firstTime: false });
+      return 'recovery phrase words';
+    });
+
+    const confirmedIds: string[] = [];
+    const openerMock = {
+      postMessage: vi.fn((data: Record<string, unknown>) => {
+        if (data.type === 'enbox:check-starter-storage') {
+          queueMicrotask(() => {
+            window.dispatchEvent(new MessageEvent('message', {
+              source: openerMock as unknown as MessageEventSource,
+              origin: 'https://app.example',
+              data: {
+                type: 'enbox:starter-storage-available',
+                requestId: data.requestId,
+                mintUrl: 'https://mint.enbox.id',
+                grants: sample4Grants,
+              },
+            }));
+          });
+        } else if (data.type === 'enbox:claim-starter-storage') {
+          queueMicrotask(() => {
+            window.dispatchEvent(new MessageEvent('message', {
+              source: openerMock as unknown as MessageEventSource,
+              origin: 'https://app.example',
+              data: {
+                type: 'enbox:starter-storage-tokens',
+                requestId: data.requestId,
+                mintUrl: 'https://mint.enbox.id',
+                tokens: sample4Tokens,
+              },
+            }));
+          });
+        } else if (data.type === 'enbox:starter-storage-confirmed') {
+          confirmedIds.push(String(data.requestId));
+        }
+      }),
+    };
+    Object.defineProperty(window, 'opener', { configurable: true, value: openerMock });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === 'https://cf-east.dwn.enbox.id/info' || url === 'https://cf-west.dwn.enbox.id/info') {
+        const aud = url.includes('west') ? 'dwn-cf-west' : 'dwn-cf-east';
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: aud,
+            issuerUrls: ['https://mint.enbox.id'],
+            units: [
+              { unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 },
+              { unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+            ],
+          },
+        }), { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    try {
+      // Case A: partial agentDid failure on West still creates primary profile and shows warning on Done screen.
+      mocks.firstTime = true;
+      mocks.identities = [];
+      useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+      mocks.importDwnStorageTokens.mockResolvedValue({ addedCount: 4, addedByAudience: {}, summary: {} });
+      mocks.getVaultSummary.mockResolvedValue({
+        mintUrl: 'https://mint.enbox.id',
+        serviceTokensByAudience: {
+          'dwn-cf-east': { audience: 'dwn-cf-east', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+          'dwn-cf-west': { audience: 'dwn-cf-west', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+        },
+        serviceTokensByUnit: {
+          'dwn-cf-east': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+          'dwn-cf-west': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+        },
+        totalServiceTokenCount: 4,
+        expiredServiceTokenCount: 0,
+      });
+      mocks.ensureRegistrationForDids.mockRejectedValueOnce(
+        Object.assign(new Error('West 503'), {
+          cause: { failedRegistrations: [{ did: 'did:dht:agent-popup-new', endpoint: 'https://cf-west.dwn.enbox.id' }] },
+        }),
+      );
+      mocks.autoCreateIdentity.mockResolvedValueOnce({ did: { uri: 'did:dht:popup-case-a' }, metadata: { name: 'Popup A' } });
+
+      const { unmount: unmountCaseA } = render(<DWebConnectPage />);
+      expect(await screen.findByText('Starter cloud storage ready')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /create wallet & connect/i }));
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(screen.getByRole('status')).toHaveTextContent(/cf-west\.dwn\.enbox\.id/);
+      expect(screen.getByRole('status')).toHaveTextContent(/Settings → Storage/i);
+      expect(screen.getByRole('button', { name: /^close$/i })).toBeInTheDocument();
+      unmountCaseA();
+
+      // Case A2: post-connectVault vault-import failure with 0 profiles -> NOT deadlocked; retry via "Create profile & connect" succeeds!
+      confirmedIds.length = 0;
+      mocks.firstTime = true;
+      mocks.identities = [];
+      useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+      mocks.ensureRegistrationForDids.mockResolvedValue(undefined);
+      mocks.autoCreateIdentity.mockClear();
+      mocks.approvePopupConnectRequest.mockClear();
+      mocks.getVaultSummary
+        .mockResolvedValueOnce({
+          mintUrl: 'https://mint.enbox.id',
+          serviceTokensByAudience: {},
+          serviceTokensByUnit: {},
+          totalServiceTokenCount: 0,
+          expiredServiceTokenCount: 0,
+        })
+        .mockResolvedValueOnce({
+          mintUrl: 'https://mint.enbox.id',
+          serviceTokensByAudience: {},
+          serviceTokensByUnit: {},
+          totalServiceTokenCount: 0,
+          expiredServiceTokenCount: 0,
+        })
+        .mockResolvedValue({
+          mintUrl: 'https://mint.enbox.id',
+          serviceTokensByAudience: {
+            'dwn-cf-east': { audience: 'dwn-cf-east', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+            'dwn-cf-west': { audience: 'dwn-cf-west', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+          },
+          serviceTokensByUnit: {
+            'dwn-cf-east': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+            'dwn-cf-west': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+          },
+          totalServiceTokenCount: 4,
+          expiredServiceTokenCount: 0,
+        });
+      mocks.importDwnStorageTokens.mockReset();
+      mocks.importDwnStorageTokens
+        .mockRejectedValueOnce(new Error('Encrypted store failed'))
+        .mockResolvedValueOnce({ addedCount: 4, addedByAudience: {}, summary: {} });
+      mocks.autoCreateIdentity.mockResolvedValueOnce({ did: { uri: 'did:dht:popup-case-a2' }, metadata: { name: 'Popup A2' } });
+
+      const { unmount: unmountCaseA2 } = render(<DWebConnectPage />);
+      expect(await screen.findByText('Starter cloud storage ready')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /create wallet & connect/i }));
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(/Encrypted store failed/i);
+      expect(confirmedIds).toEqual([]);
+      const retryBtn = await screen.findByRole('button', { name: /create profile & connect/i });
+      expect(retryBtn).toBeEnabled();
+      fireEvent.click(retryBtn);
+
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(confirmedIds).toHaveLength(1);
+      expect(mocks.autoCreateIdentity).toHaveBeenCalledTimes(1);
+      expect(mocks.approvePopupConnectRequest).toHaveBeenCalledTimes(1);
+      unmountCaseA2();
+
+      // Case B: non-cancel PublishedIdentitySetupError during popup autoCreateIdentity surfaces explicit Settings -> Storage / Finish registration guidance!
+      mocks.firstTime = true;
+      mocks.identities = [];
+      useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+      mocks.importDwnStorageTokens.mockResolvedValue({ addedCount: 4, addedByAudience: {}, summary: {} });
+      const publishedPopupId = { did: { uri: 'did:dht:published-popup-b' }, metadata: { name: 'Popup Half' } };
+      mocks.autoCreateIdentity.mockRejectedValueOnce(
+        new PublishedIdentitySetupError(publishedPopupId, new Error('West 1 GiB failed')),
+      );
+
+      render(<DWebConnectPage />);
+      expect(await screen.findByText('Starter cloud storage ready')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /create wallet & connect/i }));
+
+      expect(await screen.findByRole('status')).toHaveTextContent(/remaining storage tokens are safe in your wallet/i);
+      expect(screen.getByRole('status')).toHaveTextContent(/Settings → Storage/i);
+      expect(screen.getByRole('status')).toHaveTextContent(/Finish registration/i);
+    } finally {
+      mocks.dwnEndpoints = ['https://dwn.example'];
+      fetchSpy.mockRestore();
+    }
+  });
 });

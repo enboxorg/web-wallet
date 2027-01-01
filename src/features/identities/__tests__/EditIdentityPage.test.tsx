@@ -647,5 +647,61 @@ describe('EditIdentityPage', () => {
     // Wait for finally's refreshVaultAndPendingState to re-fetch quota with registered: true & 0 remaining credits.
     await waitFor(() => expect(quotaFetchesAfterRegister).toBeGreaterThanOrEqual(1));
     expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
+    expect(mocks.ensureRegistrationForDids).toHaveBeenCalledWith(
+      expect.anything(),
+      [paidEp],
+      [testDid],
+      expect.objectContaining({
+        preferredStorageUnit: 'storage-1gb-1yr',
+        strictStorageUnit: true,
+      }),
+    );
+  });
+
+  it('requires a storage invite on EditIdentityPage when vault holds only 50 MiB sync tokens for an unregistered profile endpoint', async () => {
+    vi.restoreAllMocks();
+    const paidEp = 'https://cf-east.dwn.enbox.id';
+    mocks.endpoints = [paidEp];
+    mocks.getVaultSummary.mockResolvedValue({
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokensByAudience: {
+        'dwn-cf-east': {
+          audience: 'dwn-cf-east',
+          count: 1,
+          byUnit: { 'storage-50mb-1yr': 1 },
+          totalBytes: 50 * 1024 * 1024,
+        },
+      },
+      serviceTokensByUnit: {
+        'dwn-cf-east': { 'storage-50mb-1yr': 1 },
+      },
+      totalServiceTokenCount: 1,
+      expiredServiceTokenCount: 0,
+    });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === `${paidEp}/info`) {
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: 'dwn-cf-east',
+            issuerUrls: ['https://mint.enbox.id'],
+            units: [
+              { unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 },
+              { unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+            ],
+          },
+        }), { status: 200 });
+      }
+      if (url === `${paidEp}/registration/quota`) {
+        return new Response(JSON.stringify({ did: testDid, registered: false, suspended: false }), { status: 200 });
+      }
+      return new Response('missing', { status: 404 });
+    });
+
+    renderWithProviders(<EditIdentityPage />, {
+      initialRoute: `/identity/${encodeURIComponent(testDid)}/edit`,
+    });
+    expect(await screen.findByPlaceholderText(/ENBOX-/i)).toBeInTheDocument();
   });
 });

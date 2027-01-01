@@ -41,6 +41,7 @@ const mocks = vi.hoisted(() => {
       isLoading: false,
       data: ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
     },
+    endpointsByDid: null as Record<string, string[]> | null,
   };
 });
 
@@ -61,7 +62,11 @@ vi.mock('@/enbox/hooks/use-identities', () => ({
 }));
 
 vi.mock('@/enbox/hooks/use-dwn-endpoints', () => ({
-  useDwnEndpoints: () => mocks.endpointsResult,
+  useDwnEndpoints: (did?: string) => (
+    mocks.endpointsByDid && did && mocks.endpointsByDid[did]
+      ? { isLoading: false, data: mocks.endpointsByDid[did] }
+      : mocks.endpointsResult
+  ),
 }));
 
 vi.mock('@/enbox/blind-token-vault', () => ({
@@ -141,6 +146,7 @@ describe('StoragePage', () => {
       },
     ];
     mocks.endpointsResult.data = ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'];
+    mocks.endpointsByDid = null;
     mocks.refreshIdentityRouting.mockResolvedValue(undefined);
     mocks.getPendingInviteRedemption.mockResolvedValue(null);
     mocks.getReusablePendingRegistrationEndpoints.mockResolvedValue(new Set());
@@ -294,6 +300,8 @@ describe('StoragePage', () => {
           did: 'did:dht:alice00000000000000000000000000',
           endpoint: 'https://cf-east.dwn.enbox.id',
           descriptor: eastDescriptor,
+          preferredUnit: STORAGE_UNIT_1GB_1YR,
+          strictUnit: true,
         }),
       );
     });
@@ -428,7 +436,10 @@ describe('StoragePage', () => {
         mocks.mockAgent,
         ['https://cf-east.dwn.enbox.id'],
         ['did:dht:alice00000000000000000000000000'],
-        expect.anything(),
+        expect.objectContaining({
+          preferredStorageUnit: STORAGE_UNIT_1GB_1YR,
+          strictStorageUnit: true,
+        }),
       );
     });
   });
@@ -606,5 +617,139 @@ describe('StoragePage', () => {
         expect.objectContaining({ inviteCode: 'ENBOX-RESUME-5M' }),
       );
     });
+  });
+
+  it('prevents ownerDid from stealing agentDid 50 MiB sync tokens in manual Add storage and enforces strict units on Resume registration', async () => {
+    const aliceDid = 'did:dht:alice00000000000000000000000000';
+    const agentDid = 'did:dht:agent00000000000000000000000000';
+    mocks.endpointsResult.data = ['https://cf-east.dwn.enbox.id'];
+    // Partial failure state: East 1 GiB already spent on ownerDid, ONLY 50 MiB sync token remains!
+    mocks.getVaultSummary.mockResolvedValue({
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokensByAudience: {
+        'dwn-cf-east': {
+          audience: 'dwn-cf-east',
+          count: 1,
+          byUnit: { [STORAGE_UNIT_50MB_1YR]: 1 },
+          totalBytes: 50 * 1024 * 1024,
+        },
+      },
+      serviceTokensByUnit: {
+        'dwn-cf-east': { [STORAGE_UNIT_50MB_1YR]: 1 },
+      },
+      totalServiceTokenCount: 1,
+      expiredServiceTokenCount: 0,
+    });
+    mocks.redeemStorageTokenForDid.mockResolvedValue({
+      registration: { success: true, grantedBytes: 50 * 1024 * 1024 },
+      unit: STORAGE_UNIT_50MB_1YR,
+      grantedBytes: 50 * 1024 * 1024,
+      durationSeconds: 31_536_000,
+    });
+
+    const { user } = renderWithProviders(<StoragePage />);
+    expect(await screen.findByText('1 ready storage token')).toBeInTheDocument();
+
+    // Default selected profile is aliceDid: Add storage MUST be disabled (cannot spend 50 MiB sync token)!
+    const addButton = await screen.findByRole('button', { name: /^add storage$/i });
+    expect(addButton).toBeDisabled();
+    expect(screen.getByText(/Only sync storage tokens are held for this node/i)).toBeInTheDocument();
+    expect(mocks.redeemStorageTokenForDid).not.toHaveBeenCalled();
+
+    // Switching to Wallet sync identity (agentDid) enables Add storage strictly with 50 MiB.
+    await user.selectOptions(screen.getByLabelText(/profile/i), agentDid);
+    await waitFor(() => expect(screen.getByRole('button', { name: /^add storage$/i })).toBeEnabled());
+    await user.click(screen.getByRole('button', { name: /^add storage$/i }));
+    await waitFor(() => {
+      expect(mocks.redeemStorageTokenForDid).toHaveBeenCalledWith(
+        mocks.mockAgent,
+        expect.objectContaining({
+          did: agentDid,
+          preferredUnit: STORAGE_UNIT_50MB_1YR,
+          strictUnit: true,
+        }),
+      );
+    });
+
+    // Pending registration on agentDid passes strict 50 MiB to Resume registration.
+    mocks.getReusablePendingRegistrationEndpoints.mockImplementation(async (_a, did) =>
+      did === agentDid ? new Set(['https://cf-east.dwn.enbox.id']) : new Set(),
+    );
+    await user.click(screen.getByRole('button', { name: /refresh status/i }));
+    const resumeBtn = await screen.findByRole('button', { name: /resume registration/i });
+    await user.click(resumeBtn);
+    await waitFor(() => {
+      expect(mocks.ensureRegistrationForDids).toHaveBeenCalledWith(
+        mocks.mockAgent,
+        ['https://cf-east.dwn.enbox.id'],
+        [agentDid],
+        expect.objectContaining({
+          preferredStorageUnit: STORAGE_UNIT_50MB_1YR,
+          strictStorageUnit: true,
+        }),
+      );
+    });
+    expect(aliceDid).not.toBe(agentDid);
+  });
+
+  it('keeps Apply to all nodes visible when inspecting agentDid with different endpoints or when an initial /info probe fails', async () => {
+    const aliceDid = 'did:dht:alice00000000000000000000000000';
+    const agentDid = 'did:dht:agent00000000000000000000000000';
+
+    // 1. Profile uses custom endpoints while agentDid uses default endpoints.
+    mocks.endpointsByDid = {
+      [aliceDid]: ['https://custom-east.example', 'https://custom-west.example'],
+      [agentDid]: ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
+    };
+    mocks.applyHeldStorageTokensToExistingWallet.mockResolvedValue({
+      appliedOwner: [],
+      appliedAgent: [],
+      errors: [],
+    });
+
+    const { user, unmount } = renderWithProviders(<StoragePage />);
+    await screen.findByText('4 ready storage tokens');
+    await user.selectOptions(screen.getByLabelText(/profile/i), agentDid);
+
+    const applyAllWhenAgentSelected = await screen.findByRole('button', { name: /apply to all nodes/i });
+    expect(applyAllWhenAgentSelected).toBeEnabled();
+    await user.click(applyAllWhenAgentSelected);
+    await waitFor(() => {
+      expect(mocks.applyHeldStorageTokensToExistingWallet).toHaveBeenCalledWith(
+        mocks.mockAgent,
+        expect.objectContaining({
+          ownerDid: aliceDid,
+          dwnEndpoints: ['https://custom-east.example', 'https://custom-west.example'],
+        }),
+      );
+    });
+    unmount();
+
+    // 2. West initial /info probe fails while East holds 0 tokens and West holds 1 GiB + 50 MiB.
+    mocks.endpointsByDid = null;
+    mocks.getVaultSummary.mockResolvedValue({
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokensByAudience: {
+        'dwn-cf-west': {
+          audience: 'dwn-cf-west',
+          count: 2,
+          byUnit: { [STORAGE_UNIT_1GB_1YR]: 1, [STORAGE_UNIT_50MB_1YR]: 1 },
+          totalBytes: 1024 ** 3 + 50 * 1024 * 1024,
+        },
+      },
+      serviceTokensByUnit: {
+        'dwn-cf-west': { [STORAGE_UNIT_1GB_1YR]: 1, [STORAGE_UNIT_50MB_1YR]: 1 },
+      },
+      totalServiceTokenCount: 2,
+      expiredServiceTokenCount: 0,
+    });
+    mocks.fetchEndpointBlindTokenInfo.mockImplementation(async (endpoint: string) => {
+      if (endpoint.includes('west')) throw new Error('West /info temporarily unreachable');
+      return { endpoint, registrationRequirements: ['blind-token-v1'], blindToken: eastDescriptor };
+    });
+
+    renderWithProviders(<StoragePage />);
+    expect(await screen.findByText(/West \/info temporarily unreachable/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /apply to all nodes/i })).toBeEnabled();
   });
 });

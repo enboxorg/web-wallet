@@ -28,7 +28,7 @@ import {
   throwIfRegistrationAborted,
   type BlindTokenTenantQuotaStatus,
 } from '@/enbox/registration';
-import type { InvitePreview } from '@/lib/blind-tokens';
+import { type InvitePreview, preferredStorageUnitForDid } from '@/lib/blind-tokens';
 import { evaluateStorageTokenNeeds, formatEndpointHost, hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
 import { type GateSnapshot, useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 import { POW_PROGRESS_DETAIL } from '@/features/connect/connect-progress';
@@ -143,8 +143,10 @@ function EditIdentityForm({ did }: { did: string }) {
   );
   const lowStorageEndpoints = useMemo(() => gates.blindEndpoints.filter((ep) => { const s = quotaByEndpoint[ep]; return s?.state === 'registered' && s.lowStorage; }), [gates.blindEndpoints, quotaByEndpoint]);
   const storageNeeds = useMemo(
-    () => evaluateStorageTokenNeeds(unregisteredBlindEndpoints, gates.blindDescriptors, vaultSummary),
-    [unregisteredBlindEndpoints, gates.blindDescriptors, vaultSummary],
+    () => evaluateStorageTokenNeeds(unregisteredBlindEndpoints, gates.blindDescriptors, vaultSummary, {
+      requiredUnit: preferredStorageUnitForDid(did, agent?.agentDid?.uri),
+    }),
+    [unregisteredBlindEndpoints, gates.blindDescriptors, vaultSummary, did, agent?.agentDid?.uri],
   );
   const storageBlock = storageNeeds.incompatibleMintMessage;
 
@@ -297,6 +299,8 @@ function EditIdentityForm({ did }: { did: string }) {
       setRegistrationStatus('Registering with storage server...');
       await ensureRegistrationForDids(agent, snapshot.confirmedEndpoints, [did], {
         ...verified.registrationOptions,
+        preferredStorageUnit: preferredStorageUnitForDid(did, agent.agentDid?.uri),
+        strictStorageUnit: true,
         signal: abortController.signal,
         onStatus: setRegistrationStatus,
       });

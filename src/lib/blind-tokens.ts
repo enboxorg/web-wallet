@@ -6,6 +6,7 @@ export const RAW_TOKEN_BYTES = 32;
 export const KID_REGEX = /^([a-z0-9-]+):([a-z0-9-]+):(\d{4}-Q[1-4])$/;
 export const STORAGE_UNIT_1GB_1YR = 'storage-1gb-1yr';
 export const STORAGE_UNIT_50MB_1YR = 'storage-50mb-1yr';
+export const PENDING_INVITE_REPLAY_WINDOW_MS = 5 * 60 * 1000;
 export const SECONDS_PER_YEAR = 365 * 24 * 60 * 60;
 export const NON_DWN_INVITE_MESSAGE =
   'This invite includes app-specific benefits — redeem it directly in the app that issued it.';
@@ -261,6 +262,92 @@ export function isDwnAudience(aud: string): boolean {
 export function isDwnStorageToken(token: Pick<BlindToken, 'kid'>): boolean {
   const parsed = parseKeyId(token.kid);
   return parsed !== null && isDwnAudience(parsed.aud);
+}
+
+/**
+ * Returns true when `did` represents a user profile identity rather than the
+ * wallet's internal sync identity (`agentDid`).
+ */
+export function isPrimaryProfileDid(
+  did: string | null | undefined,
+  agentDid: string | null | undefined,
+): boolean {
+  return Boolean(did) && (!agentDid || did !== agentDid);
+}
+
+/**
+ * Single source of truth for strict role-to-storage-unit policy:
+ * - Wallet sync identity (`did === agentDid`): strictly `storage-50mb-1yr`.
+ * - User profile identities (`did !== agentDid`): strictly `storage-1gb-1yr`.
+ */
+export function preferredStorageUnitForDid(
+  did: string | null | undefined,
+  agentDid: string | null | undefined,
+): string {
+  return Boolean(did) && Boolean(agentDid) && did === agentDid
+    ? STORAGE_UNIT_50MB_1YR
+    : STORAGE_UNIT_1GB_1YR;
+}
+
+/**
+ * Counts unspent held storage tokens in `summary` for `audience` matching the
+ * strict storage unit for `did` (`50 MiB` for `agentDid`, `1 GiB` for user profiles).
+ */
+export function getHeldTokenCountForDid(
+  summary: {
+    serviceTokensByUnit?: Readonly<Record<string, Readonly<Record<string, number>>>>;
+    serviceTokensByAudience?: Readonly<Record<string, { byUnit: Readonly<Record<string, number>> }>>;
+  } | null | undefined,
+  audience: string,
+  did: string | null | undefined,
+  agentDid: string | null | undefined,
+): number {
+  if (!summary || !audience) return 0;
+  const unit = preferredStorageUnitForDid(did, agentDid);
+  return (
+    summary.serviceTokensByUnit?.[audience]?.[unit]
+    ?? summary.serviceTokensByAudience?.[audience]?.byUnit[unit]
+    ?? 0
+  );
+}
+
+/**
+ * Returns true ONLY for a definitive committed-spend 409 (`TokenAlreadySpent`),
+ * never for a temporary 60s `TokenReservationPending` reservation.
+ */
+export function isTokenAlreadySpentError(error: unknown): boolean {
+  if (!(error instanceof BlindTokenHttpError) || error.status !== 409) {
+    return false;
+  }
+  if (error.code === 'TokenReservationPending') {
+    return false;
+  }
+  if (error.code === 'TokenAlreadySpent') {
+    return true;
+  }
+  return !error.code && /already\s+spent/i.test(error.detail);
+}
+
+/**
+ * Returns true when a DWN responds with HTTP 409 indicating a temporary
+ * in-flight reservation (`TokenReservationPending`) rather than a committed spend.
+ */
+export function isTokenReservationPendingError(error: unknown): boolean {
+  if (!(error instanceof BlindTokenHttpError) || error.status !== 409) {
+    return false;
+  }
+  return error.code === 'TokenReservationPending'
+    || (!isTokenAlreadySpentError(error) && /reserv/i.test(error.detail));
+}
+
+export function isPendingInviteRedemptionExpired(
+  record: Pick<PendingInviteRedemption, 'createdAt' | 'attemptedAt'>,
+  nowMs: number = Date.now(),
+  maxAgeMs: number = PENDING_INVITE_REPLAY_WINDOW_MS,
+): boolean {
+  const refIso = record.attemptedAt ?? record.createdAt;
+  const refMs = Date.parse(refIso);
+  return !Number.isFinite(refMs) || nowMs - refMs > maxAgeMs;
 }
 
 export function getStorageUnitBytes(unit: string): number {
@@ -896,8 +983,30 @@ function isExhaustedAfterRetryError(error: unknown): boolean {
     (error.status === 400 &&
       (error.code === 'InviteExhausted' ||
         error.code === 'InviteAlreadyUsed' ||
-        error.code === 'InviteExpired' ||
         /exhausted|already\s+used|no\s+remaining\s+uses/i.test(error.detail)))
+  );
+}
+
+function isDefinitiveInviteRejectionError(error: unknown): boolean {
+  if (!(error instanceof BlindTokenHttpError)) return false;
+  if (
+    error.status === 403
+    || error.status === 404
+    || error.status === 409
+    || error.status === 410
+  ) {
+    return true;
+  }
+  return (
+    error.status === 400
+    && (
+      error.code === 'InviteExhausted'
+      || error.code === 'InviteAlreadyUsed'
+      || error.code === 'InviteExpired'
+      || error.code === 'InviteDisabled'
+      || error.code === 'InviteNotFound'
+      || /exhausted|already\s+used|no\s+remaining\s+uses|disabled|expired|not\s+found/i.test(error.detail)
+    )
   );
 }
 
@@ -1003,7 +1112,14 @@ export async function claimTypedInvite(params: {
   const inviteCodeHash = await hashInviteCode(inviteCode);
 
   const persisted = params.persistence ? await params.persistence.load(inviteCodeHash) : null;
-  const matchingPersisted = persisted && normalizeBaseUrl(persisted.mintUrl) === mintUrl ? persisted : null;
+  let matchingPersisted: PendingInviteRedemption | null = null;
+  if (persisted && normalizeBaseUrl(persisted.mintUrl) === mintUrl) {
+    if (isPendingInviteRedemptionExpired(persisted, nowMs)) {
+      await params.persistence?.clear(inviteCodeHash);
+    } else {
+      matchingPersisted = persisted;
+    }
+  }
 
   let grants: InviteGrantItem[];
   let template: string | null = params.template ?? matchingPersisted?.template ?? null;
@@ -1095,25 +1211,32 @@ export async function claimTypedInvite(params: {
     if (isInvalidOutputKeyError(err)) {
       const freshConfig = await fetchMintConfig(mintUrl, fetchFn, params.signal, { cache: 'no-store' });
       const freshStates = await prepareAndPersistFresh(freshConfig);
-      const retried = await redeemPreparedTypedInvite({
-        mintUrl,
-        inviteCode,
-        states: freshStates,
-        config: freshConfig,
-        fetchFn,
-        signal: params.signal,
-      });
-      if (params.persistence && !params.keepPendingUntilCommitted) {
-        await params.persistence.clear(inviteCodeHash);
+      try {
+        const retried = await redeemPreparedTypedInvite({
+          mintUrl,
+          inviteCode,
+          states: freshStates,
+          config: freshConfig,
+          fetchFn,
+          signal: params.signal,
+        });
+        if (params.persistence && !params.keepPendingUntilCommitted) {
+          await params.persistence.clear(inviteCodeHash);
+        }
+        return {
+          tokens: retried.tokens,
+          grants,
+          template,
+          ...(label !== undefined ? { label } : {}),
+          config: retried.config,
+          inviteCodeHash,
+        };
+      } catch (retryErr) {
+        if (isDefinitiveInviteRejectionError(retryErr)) {
+          await params.persistence?.clear(inviteCodeHash);
+        }
+        throw retryErr;
       }
-      return {
-        tokens: retried.tokens,
-        grants,
-        template,
-        ...(label !== undefined ? { label } : {}),
-        config: retried.config,
-        inviteCodeHash,
-      };
     }
 
     if (reusedPersisted && matchingPersisted?.attemptedAt && isExhaustedAfterRetryError(err)) {
@@ -1126,6 +1249,10 @@ export async function claimTypedInvite(params: {
           detail: err instanceof BlindTokenHttpError ? err.detail : 'Retry window expired',
         },
       );
+    }
+
+    if (isDefinitiveInviteRejectionError(err)) {
+      await params.persistence?.clear(inviteCodeHash);
     }
 
     throw err;
