@@ -26,7 +26,7 @@ import {
 
 import { normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
 
-export const BLIND_TOKENS_SECRET_KEY = 'enbox:blind-tokens:v1';
+export const BLIND_TOKENS_SECRET_KEY = 'enbox:blind-tokens:v2';
 
 export class PendingRegistrationAttemptError extends Error {
   constructor(message: string) {

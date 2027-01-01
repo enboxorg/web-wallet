@@ -499,4 +499,81 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
     expect(pruned.totalServiceTokenCount).toBe(1);
     expect(pruned.expiredServiceTokenCount).toBe(0);
   });
+
+  it('uses a clean-slate v2 secret namespace so existing wallets with a leftover v1 blind-token secret initialize and import/redeem cleanly', async () => {
+    expect(BLIND_TOKENS_SECRET_KEY).toBe('enbox:blind-tokens:v2');
+    const agent = createMemorySecretAgent();
+    const { config, suite, rsaKeys, eastDescriptor } = backend;
+
+    // Seed a legacy v1 blind-token vault under the old secret key.
+    agent._store.set(
+      'enbox:blind-tokens:v1',
+      new TextEncoder().encode(
+        JSON.stringify({
+          version: 1,
+          mintUrl: 'https://mint.enbox.id',
+          mintCredits: [
+            {
+              kid: 'mint:c16:2026-Q3',
+              msg: 'legacy-msg',
+              sig: 'legacy-sig',
+              addedAt: '2026-07-01T00:00:00.000Z',
+              redeemBefore: '2027-07-01T00:00:00.000Z',
+            },
+          ],
+          serviceTokens: {},
+        }),
+      ),
+    );
+
+    // Existing wallet initializes an empty v2 vault cleanly without throwing.
+    const initialSummary = await getVaultSummary(agent);
+    expect(initialSummary.totalServiceTokenCount).toBe(0);
+    expect(initialSummary.serviceTokensByAudience).toEqual({});
+
+    // Importing typed v2 DWN storage tokens writes to v2 namespace and succeeds.
+    const kid = formatKeyId('dwn-cf-east', STORAGE_UNIT_1GB_1YR, '2026-Q4');
+    const kp = rsaKeys.get(kid)!;
+    const msg = crypto.getRandomValues(new Uint8Array(32));
+    const blindReq = await suite.blind(kp.publicKey, msg);
+    const blindSig = await suite.blindSign(kp.privateKey, blindReq.blindedMsg);
+    const sig = await suite.finalize(kp.publicKey, msg, blindSig, blindReq.inv);
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/mint-config.json')) {
+        return new Response(JSON.stringify(config), { status: 200 });
+      }
+      if (url.endsWith('/registration')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            grantedBytes: 1024 ** 3,
+            totalStorageBytes: 1024 ** 3,
+            activeLeases: 1,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('missing', { status: 404 });
+    });
+
+    const imported = await importDwnStorageTokens(agent, {
+      tokens: [{ kid, msg: toBase64Url(msg), sig: toBase64Url(sig) }],
+      mintUrl: 'https://mint.enbox.id',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(imported.addedCount).toBe(1);
+    expect(agent._store.has('enbox:blind-tokens:v2')).toBe(true);
+
+    const redeemed = await redeemStorageTokenForDid(agent, {
+      did: 'did:dht:existing-wallet',
+      endpoint: 'https://cf-east.dwn.enbox.id',
+      descriptor: eastDescriptor,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(redeemed.unit).toBe(STORAGE_UNIT_1GB_1YR);
+    expect(redeemed.grantedBytes).toBe(1024 ** 3);
+    expect((await getVaultSummary(agent)).totalServiceTokenCount).toBe(0);
+  });
 });
