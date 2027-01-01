@@ -1,10 +1,13 @@
 import { StrictMode } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Effect } from 'effect';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import DWebConnectPage from '../DWebConnectPage';
 import { POW_PROGRESS_DETAIL, SLOW_APPROVAL_HINT } from '../connect-progress';
+import { PublishedIdentitySetupError } from '@/enbox/mutations/identity-mutations';
+import { queryKeys } from '@/enbox/queries/query-keys';
 import { POW_REGISTRATION_STATUS } from '@/enbox/registration';
 import { useAuthStore } from '@/stores/auth-store';
 
@@ -1780,6 +1783,60 @@ describe('DWebConnectPage', () => {
       });
       expect(mocks.ensureRegistrationForDids).not.toHaveBeenCalled();
       expect(mocks.autoCreateIdentity).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('upserts a published identity into the identities cache when PoW is cancelled during popup autoCreateIdentity', async () => {
+    const publishedIdentity = { did: { uri: 'did:dht:published-popup' }, metadata: { name: 'Cedar Wren' } };
+    mocks.firstTime = true;
+    useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+    mocks.createPasskeyVault.mockReset();
+    mocks.createPasskeyVault.mockImplementation(
+      async (activate: (password: string) => Promise<void>) => activate('wrapped-vault-password'),
+    );
+    mocks.connectVault.mockImplementation(async () => {
+      useAuthStore.setState({ agent: mocks.agent as never, firstTime: false });
+      return 'recovery phrase words';
+    });
+    mocks.ensureRegistrationForDids.mockResolvedValue(undefined);
+    mocks.autoCreateIdentity.mockImplementation((_agent, _eps, opts?: {
+      signal?: AbortSignal;
+      onStatus?: (message: string) => void;
+    }) => {
+      opts?.onStatus?.(POW_REGISTRATION_STATUS);
+      return new Promise((_resolve, reject) => {
+        opts?.signal?.addEventListener('abort', () => {
+          reject(new PublishedIdentitySetupError(
+            publishedIdentity,
+            new DOMException('Registration cancelled.', 'AbortError'),
+          ));
+        }, { once: true });
+      });
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ registrationRequirements: ['proof-of-work-sha256-v0'] }), { status: 200 }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(queryKeys.identities.all, []);
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <DWebConnectPage />
+        </QueryClientProvider>,
+      );
+      const createBtn = await screen.findByRole('button', { name: /create wallet & connect/i });
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+      await waitFor(() => expect(createBtn).toBeEnabled());
+
+      fireEvent.click(createBtn);
+      expect(await screen.findByText(POW_REGISTRATION_STATUS)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(await screen.findByText(/Your profile was saved locally/i)).toBeInTheDocument();
+      expect(queryClient.getQueryData(queryKeys.identities.all)).toEqual([publishedIdentity]);
     } finally {
       fetchSpy.mockRestore();
     }

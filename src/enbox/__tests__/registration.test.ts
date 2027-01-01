@@ -1120,6 +1120,38 @@ describe('ensureRegistrationEffect', () => {
     expect((internalAbortCaught as Error).message).toContain('did:dht:agent with https://pow-a.example');
   });
 
+  it('clears PoW status when moving from a PoW endpoint to a non-PoW endpoint', async () => {
+    const agent = createAgent();
+    const statuses: string[] = [];
+    const powEp = 'https://pow-first.example';
+    const authEp = 'https://auth-second.example';
+
+    await expect(runWithAgentAndStore(
+      agent,
+      createTokenStore({
+        [authEp]: {
+          registrationToken: 'existing-token',
+          expiresAt: Date.now() + 600_000,
+          tokenUrl: `${authEp}/token`,
+        },
+      }),
+      [powEp, authEp],
+      ['did:dht:agent'],
+      {
+        serverInfoByEndpoint: {
+          [powEp]: { registrationRequirements: ['proof-of-work-sha256-v0'] } as never,
+          [authEp]: {
+            registrationRequirements: ['provider-auth-v0'],
+            providerAuth: { authorizeUrl: `${authEp}/authorize`, tokenUrl: `${authEp}/token` },
+          } as never,
+        },
+        onStatus: (msg) => { statuses.push(msg); },
+      },
+    )).resolves.toEqual({ failed: 0, succeeded: 2 });
+
+    expect(statuses).toEqual([POW_REGISTRATION_STATUS, 'Registering with storage server...']);
+  });
+
   it('persists pending registration tokens across reload, reconciles lost 502 to 0 remaining credits, retries 503 with same token, handles 409 reservation, and enforces bounded paid timeout', async () => {
     const { RSABSSA } = await import('@cloudflare/blindrsa-ts');
     const { clearEndpointBlindTokenCache, formatKeyId, fromBase64Url, toBase64Url } = await import('@/lib/blind-tokens');

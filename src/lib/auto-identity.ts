@@ -47,9 +47,7 @@ export function setPendingRegistrationContext(context: PendingRegistrationContex
 }
 
 export function consumePendingRegistrationContext(): PendingRegistrationContext | undefined {
-  const ctx = pendingRegistrationContextCache ?? undefined;
-  pendingRegistrationContextCache = null;
-  return ctx;
+  return pendingRegistrationContextCache ?? undefined;
 }
 
 export function setPendingInitialStorageBlocks(blocks: number): void {

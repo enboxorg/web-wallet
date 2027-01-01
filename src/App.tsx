@@ -8,7 +8,8 @@ import type { WalletRestoreOptions } from '@/enbox/types';
 import { useAuth } from '@/enbox/hooks/use-auth';
 import { useIdentities } from '@/enbox/hooks/use-identities';
 import { useIdentitySyncReconciliation } from '@/enbox/hooks/use-identity-sync-reconciliation';
-import { useCreateIdentity } from '@/enbox/hooks/use-identity-mutations';
+import { upsertIdentityInCache, useCreateIdentity } from '@/enbox/hooks/use-identity-mutations';
+import { PublishedIdentitySetupError } from '@/enbox/mutations/identity-mutations';
 import { useRegistrationRepair } from '@/enbox/hooks/use-registration-repair';
 import { useSyncQueryInvalidation } from '@/enbox/hooks/use-sync-query-invalidation';
 import { useBackupSeedStore } from '@/stores/backup-seed-store';
@@ -29,8 +30,10 @@ import {
   detectBlindTokenEndpoints,
 } from '@/features/connect/starter-storage-handoff';
 import {
+  createRegistrationAbortError,
   isRegistrationCancelledError,
   POW_REGISTRATION_STATUS,
+  throwIfRegistrationAborted,
 } from '@/enbox/registration';
 import { POW_PROGRESS_DETAIL } from '@/features/connect/connect-progress';
 import { getVaultSummary, type BlindTokenVaultSummary } from '@/enbox/blind-token-vault';
@@ -97,17 +100,12 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
   const [vaultSummary, setVaultSummary] = useState<BlindTokenVaultSummary | null>(null);
   const [inviteCode, setInviteCode] = useState('');
   const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
-  const autoStartedRef = useRef(false);
   const autoAbortRef = useRef<AbortController | null>(null);
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
   const dwnEndpointsRef = useRef(dwnEndpoints);
   dwnEndpointsRef.current = dwnEndpoints;
   const dwnEndpointsKey = dwnEndpoints.join('\0');
-  const pendingAutoInitRef = useRef<{
-    storageBlocksPerEndpoint: number | undefined;
-    pendingCtx: ReturnType<typeof consumePendingRegistrationContext>;
-  } | null>(null);
 
   const seed = agent?.agentDid?.uri ?? 'default-seed';
   const gates = useDwnEndpointGates(dwnEndpoints, { enabled: !autoMode });
@@ -129,18 +127,12 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
 
   // Zero-click path: craft the identity silently right after onboarding.
   useEffect(() => {
-    if (!autoMode || !agent || autoStartedRef.current) return;
-    autoStartedRef.current = true;
+    if (!autoMode || !agent) return;
     let active = true;
     const abortController = new AbortController();
     autoAbortRef.current = abortController;
-    // Cache consumed pending onboarding state across React StrictMode
-    // mount-unmount-remount cycles so the remount retains the verified context.
-    pendingAutoInitRef.current ??= {
-      storageBlocksPerEndpoint: consumePendingInitialStorageBlocks(),
-      pendingCtx: consumePendingRegistrationContext(),
-    };
-    const { storageBlocksPerEndpoint, pendingCtx } = pendingAutoInitRef.current;
+    const storageBlocksPerEndpoint = consumePendingInitialStorageBlocks();
+    const pendingCtx = consumePendingRegistrationContext();
     const opts = {
       ...(storageBlocksPerEndpoint ? { storageBlocksPerEndpoint } : {}),
       ...(pendingCtx?.serverInfoByEndpoint ? { serverInfoByEndpoint: pendingCtx.serverInfoByEndpoint } : {}),
@@ -156,6 +148,17 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
       })
       .catch((err) => {
         if (!active) return;
+        if (err instanceof PublishedIdentitySetupError && err.publishedIdentity) {
+          upsertIdentityInCache(queryClient, err.publishedIdentity);
+          if (isRegistrationCancelledError(err)) {
+            toast.info('Your profile was saved locally, but server verification was cancelled. You can retry registration from your profile settings.');
+          } else {
+            console.warn('Auto identity setup incomplete after publication:', err);
+            toast.error('Your profile was saved locally, but remote setup did not finish. You can retry from your profile settings.');
+          }
+          onDoneRef.current();
+          return;
+        }
         if (isRegistrationCancelledError(err)) {
           toast.info('Profile setup cancelled — you can create your profile below.');
         } else {
@@ -167,13 +170,11 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
       .finally(() => {
         if (autoAbortRef.current === abortController) autoAbortRef.current = null;
         if (!active) return;
-        pendingAutoInitRef.current = null;
         clearJustOnboarded();
       });
     return () => {
       active = false;
-      autoStartedRef.current = false;
-      abortController.abort(new DOMException('Registration cancelled.', 'AbortError'));
+      abortController.abort(createRegistrationAbortError());
       if (autoAbortRef.current === abortController) autoAbortRef.current = null;
     };
   }, [autoMode, agent, dwnEndpointsKey]);
@@ -217,7 +218,7 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => autoAbortRef.current?.abort(new DOMException('Registration cancelled.', 'AbortError'))}
+            onClick={() => autoAbortRef.current?.abort(createRegistrationAbortError())}
           >
             Cancel
           </Button>
@@ -345,7 +346,7 @@ function AuthGate() {
   const setupAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => () => {
-    setupAbortRef.current?.abort(new DOMException('Registration cancelled.', 'AbortError'));
+    setupAbortRef.current?.abort(createRegistrationAbortError());
   }, []);
   // Allow user to skip identity creation and go straight to the app
   const [identitySkipped, setIdentitySkipped] = useState(false);
@@ -385,18 +386,14 @@ function AuthGate() {
       try {
         const recoveryPhrase = await connect(pin, dwnEndpoints);
         if (recoveryPhrase) setPhrase(recoveryPhrase);
-        if (abortController.signal.aborted) {
-          throw new DOMException('Registration cancelled.', 'AbortError');
-        }
+        throwIfRegistrationAborted(abortController.signal);
         const liveAgent = useAuthStore.getState().agent;
         if (inviteCode && !liveAgent) {
           throw new Error('Wallet was created, but applying your storage invite requires an unlocked agent.');
         }
         if (liveAgent) {
           const blindEndpoints = registrationContext?.blindEndpoints ?? await detectBlindTokenEndpoints(dwnEndpoints, undefined, abortController.signal);
-          if (abortController.signal.aborted) {
-            throw new DOMException('Registration cancelled.', 'AbortError');
-          }
+          throwIfRegistrationAborted(abortController.signal);
           const identityBlocks = await applyOnboardingStorageFunding({
             agent: liveAgent, dwnEndpoints, blindEndpointsCount: blindEndpoints.length, blindEndpoints,
             creditsPerBlockRound: registrationContext?.creditsPerBlockRound,
@@ -598,7 +595,7 @@ function AuthGate() {
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => setupAbortRef.current?.abort(new DOMException('Registration cancelled.', 'AbortError'))}
+            onClick={() => setupAbortRef.current?.abort(createRegistrationAbortError())}
           >
             Cancel
           </Button>

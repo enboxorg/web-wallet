@@ -16,7 +16,8 @@ import {
 import { ensureRegistrationForDids } from '@/enbox/registration';
 import { importMintCredits } from '@/enbox/blind-token-vault';
 
-vi.mock('@/enbox/registration', () => ({
+vi.mock('@/enbox/registration', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/enbox/registration')>(),
   ensureRegistrationForDids: vi.fn(async () => {}),
 }));
 

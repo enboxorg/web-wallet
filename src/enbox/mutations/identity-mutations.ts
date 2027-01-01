@@ -24,7 +24,11 @@ import {
 import type { EnboxAgent } from '../types';
 import { installModulesEffect } from '../modules';
 import { ensureIdentitySyncOptionsEffect } from '../identity-sync';
-import { ensureRegistrationEffect, type RegistrationExecutionOptions } from '../registration';
+import {
+  createRegistrationAbortError,
+  ensureRegistrationEffect,
+  type RegistrationExecutionOptions,
+} from '../registration';
 import { getVaultSummary } from '../blind-token-vault';
 import { fetchEndpointBlindTokenInfo, type MintConfigDocument, type ServerBlindTokenDescriptor } from '@/lib/blind-tokens';
 import {
@@ -355,7 +359,7 @@ export function createIdentityEffect(params: CreateIdentityParams) {
     });
     const resolvedServerInfo = yield* preflightIdentityCreationGatesEffect(dwnEndpoints, params);
     if (params.signal?.aborted) {
-      return yield* Effect.fail(new DOMException('Registration cancelled.', 'AbortError'));
+      return yield* Effect.fail(createRegistrationAbortError());
     }
     // 1. Create the DID + identity
     const identity = yield* Effect.tryPromise({
@@ -723,8 +727,6 @@ export interface UpdateDwnEndpointsParams {
   endpoints: string[];
   serverInfoByEndpoint?: Record<string, ServerInfo>;
   acceptedTermsHashesByEndpoint?: Record<string, string>;
-  signal?: AbortSignal;
-  onStatus?: (message: string) => void;
 }
 
 export async function updateDwnEndpoints(
@@ -750,8 +752,6 @@ export function updateDwnEndpointsEffect(params: UpdateDwnEndpointsParams) {
       ...(params.acceptedTermsHashesByEndpoint
         ? { acceptedTermsHashesByEndpoint: params.acceptedTermsHashesByEndpoint }
         : {}),
-      ...(params.signal ? { signal: params.signal } : {}),
-      ...(params.onStatus ? { onStatus: params.onStatus } : {}),
     };
     // Registration is idempotent and must complete before the DID document is
     // published. Do not subtract endpoints using an ordinary resolver-cache

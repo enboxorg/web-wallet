@@ -76,8 +76,12 @@ export type BlindTokenTenantQuotaStatus =
   | { state: 'suspended'; quota: DwnQuotaResponse }
   | { state: 'unknown'; error: unknown };
 
-function createAbortError(message = 'Registration cancelled.'): Error {
+export function createRegistrationAbortError(message = 'Registration cancelled.'): Error {
   return new DOMException(message, 'AbortError');
+}
+
+export function throwIfRegistrationAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw createRegistrationAbortError();
 }
 
 function createRegistrationCancelledError(
@@ -89,18 +93,13 @@ function createRegistrationCancelledError(
     operation: 'tenant.register',
     endpoint,
     did,
-    cause: cause ?? createAbortError(),
+    cause: cause ?? createRegistrationAbortError(),
     message: 'Registration cancelled.',
   });
 }
 
-function isExplicitRegistrationCancelledError(error: unknown): boolean {
-  if (error instanceof DwnRegistrationError && error.message === 'Registration cancelled.') return true;
-  if (error instanceof Error) {
-    const cause = (error as { cause?: unknown }).cause;
-    if (cause !== undefined && cause !== error && isExplicitRegistrationCancelledError(cause)) return true;
-  }
-  return false;
+function isCancelledDwnError(error: unknown): boolean {
+  return error instanceof DwnRegistrationError && error.message === 'Registration cancelled.';
 }
 
 export function isRegistrationCancelledError(error: unknown): boolean {
@@ -115,55 +114,14 @@ export function isRegistrationCancelledError(error: unknown): boolean {
   return false;
 }
 
-function createLinkedTimeoutSignal(
-  timeoutMs: number,
-  signals: readonly (AbortSignal | undefined)[],
-) {
-  const controller = new AbortController();
-  const alreadyAborted = signals.find((signal) => signal?.aborted);
-  if (alreadyAborted) {
-    controller.abort(alreadyAborted.reason ?? createAbortError());
-    return {
-      signal: controller.signal,
-      didTimeout: () => false,
-      cleanup: () => {},
-    };
-  }
-
-  let timedOut = false;
-  const listeners: Array<{ signal: AbortSignal; handler: () => void }> = [];
-
-  for (const signal of signals) {
-    if (!signal) continue;
-    const handler = (): void => {
-      controller.abort(signal.reason ?? createAbortError());
-    };
-    signal.addEventListener('abort', handler, { once: true });
-    listeners.push({ signal, handler });
-  }
-
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort(new DOMException(`Timed out after ${timeoutMs}ms`, 'TimeoutError'));
-  }, timeoutMs);
-
-  return {
-    signal: controller.signal,
-    didTimeout: () => timedOut,
-    cleanup: () => {
-      clearTimeout(timer);
-      for (const { signal, handler } of listeners) {
-        signal.removeEventListener('abort', handler);
-      }
-    },
-  };
-}
-
 function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(createAbortError());
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(createRegistrationAbortError());
+  }
   return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => reject(createAbortError());
+    const onAbort = (): void => reject(createRegistrationAbortError());
     signal.addEventListener('abort', onAbort, { once: true });
     promise.then(
       (value) => { signal.removeEventListener('abort', onAbort); resolve(value); },
@@ -312,16 +270,16 @@ async function executeBlindTokenRegistration(
   const postRetryDelaysMs = options?.registrationRetryDelaysMs ?? DEFAULT_POST_RETRY_DELAYS_MS;
   const requestedBlocks = Math.max(1, Math.min(32, options?.storageBlocksPerEndpoint ?? 1));
 
-  if (options?.signal?.aborted) throw createAbortError();
+  throwIfRegistrationAborted(options?.signal);
 
   await runRegistrationSingleFlight(agent, did, dwnEndpoint, async () => {
-    if (options?.signal?.aborted) throw createAbortError();
+    throwIfRegistrationAborted(options?.signal);
     const descriptor = await resolveValidatedBlindTokenDescriptor(dwnEndpoint, inlineBlindToken, quotaTimeoutMs, options?.signal);
     const status = await checkBlindTokenTenantStatus({
       agent, endpoint: dwnEndpoint, did, descriptor,
       timeoutMs: quotaTimeoutMs, retryDelaysMs: quotaRetryDelaysMs, signal: options?.signal,
     });
-    if (options?.signal?.aborted) throw createAbortError();
+    throwIfRegistrationAborted(options?.signal);
     if (status.state === 'registered') {
       await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
       return;
@@ -573,10 +531,11 @@ function registerDidWithEndpointEffect(
     }
 
     if (method === 'blind-token') {
+      options?.onStatus?.('Registering with storage server...');
       yield* Effect.tryPromise({
         try: () => executeBlindTokenRegistration(agent, dwnEndpoint, did, capabilities.blindToken, options),
         catch: (cause) =>
-          options?.signal?.aborted || isExplicitRegistrationCancelledError(cause)
+          options?.signal?.aborted || isCancelledDwnError(cause)
             ? createRegistrationCancelledError(dwnEndpoint, did, cause)
             : registrationError('tenant.registerWithBlindToken', dwnEndpoint, did)(cause),
       });
@@ -584,6 +543,7 @@ function registerDidWithEndpointEffect(
     }
 
     if (method === 'provider-auth') {
+      options?.onStatus?.('Registering with storage server...');
       updated = yield* ensureValidTokenEffect(dwnEndpoint, capabilities.providerAuth!, updated);
       yield* withNetworkPolicy(
         'tenant.registerWithToken',
@@ -618,10 +578,8 @@ function registerDidWithEndpointEffect(
       Effect.tryPromise({
         try: async (effectSignal) => {
           const runPow = async (): Promise<void> => {
-            if (options?.signal?.aborted) {
-              throw createAbortError();
-            }
-            const deadline = createLinkedTimeoutSignal(powTimeoutMs, [effectSignal, options?.signal]);
+            throwIfRegistrationAborted(options?.signal);
+            const deadline = createTimeoutSignal(powTimeoutMs, effectSignal, options?.signal);
             try {
               const powOptions = {
                 serverInfo,
@@ -631,9 +589,7 @@ function registerDidWithEndpointEffect(
               };
               await DwnRegistrar.registerTenant(dwnEndpoint, did, powOptions);
             } catch (error) {
-              if (options?.signal?.aborted) {
-                throw createAbortError();
-              }
+              throwIfRegistrationAborted(options?.signal);
               if (deadline.didTimeout()) {
                 const durationLabel = powTimeoutMs >= 1_000
                   ? `${Math.round(powTimeoutMs / 1_000)}s`
@@ -655,7 +611,7 @@ function registerDidWithEndpointEffect(
           );
         },
         catch: (cause) =>
-          options?.signal?.aborted || isExplicitRegistrationCancelledError(cause)
+          options?.signal?.aborted || isCancelledDwnError(cause)
             ? createRegistrationCancelledError(dwnEndpoint, did, cause)
             : registrationError('tenant.register', dwnEndpoint, did)(cause),
       }),
@@ -723,14 +679,14 @@ export function ensureRegistrationEffect(
         Effect.tryPromise({
           try: async (): Promise<ServerInfo> => raceWithAbort(agent.rpc.getServerInfo(endpoint), options?.signal),
           catch: (cause) =>
-            options?.signal?.aborted || isExplicitRegistrationCancelledError(cause)
+            options?.signal?.aborted || isCancelledDwnError(cause)
               ? createRegistrationCancelledError(endpoint, undefined, cause)
               : registrationError('serverInfo.get', endpoint)(cause),
         }),
         () => registrationTimeout('serverInfo.get', endpoint),
       ).pipe(
         Effect.catchAll((err) => {
-          if (options?.signal?.aborted || isExplicitRegistrationCancelledError(err)) {
+          if (options?.signal?.aborted || isCancelledDwnError(err)) {
             return tokenStore.set(tokens).pipe(
               Effect.andThen(Effect.fail(createRegistrationCancelledError(endpoint, undefined, err))),
             );
@@ -756,7 +712,7 @@ export function ensureRegistrationEffect(
         const registration = yield* registerDidWithEndpointEffect(endpoint, did, serverInfo, tokens, options).pipe(
           Effect.map((updatedTokens) => ({ updatedTokens, succeeded: true as const })),
           Effect.catchAll((err) => {
-            if (options?.signal?.aborted || isExplicitRegistrationCancelledError(err)) {
+            if (options?.signal?.aborted || isCancelledDwnError(err)) {
               return tokenStore.set(tokens).pipe(
                 Effect.andThen(Effect.fail(createRegistrationCancelledError(endpoint, did, err))),
               );

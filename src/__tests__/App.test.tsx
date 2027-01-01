@@ -7,6 +7,7 @@ import { MemoryRouter } from 'react-router';
 import App from '../App';
 import type { WalletRestoreOptions } from '@/enbox/types';
 import { markJustOnboarded } from '@/lib/auto-identity';
+import { PublishedIdentitySetupError } from '@/enbox/mutations/identity-mutations';
 import { POW_REGISTRATION_STATUS } from '@/enbox/registration';
 import { POW_PROGRESS_DETAIL } from '@/features/connect/connect-progress';
 import { useAuthStore } from '@/stores/auth-store';
@@ -70,7 +71,8 @@ vi.mock('@/enbox/hooks/use-sync-query-invalidation', () => ({
   useSyncQueryInvalidation: mocks.useSyncQueryInvalidation,
 }));
 
-vi.mock('@/enbox/hooks/use-identity-mutations', () => ({
+vi.mock('@/enbox/hooks/use-identity-mutations', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/enbox/hooks/use-identity-mutations')>(),
   useCreateIdentity: () => ({ mutateAsync: mocks.createIdentity }),
 }));
 
@@ -524,5 +526,37 @@ describe('App auth restore flow', () => {
     // Real unmount aborts the in-flight setup signal cleanly.
     view.unmount();
     expect(observedSignals[0]?.aborted).toBe(true);
+  });
+
+  it('preserves a published identity when PoW is cancelled during FirstIdentityGate auto-setup instead of prompting duplicate profile creation', async () => {
+    const user = userEvent.setup();
+    const publishedIdentity = { did: { uri: 'did:dht:published-profile' }, metadata: { name: 'Sunny Fox' } };
+    mocks.authState.unlocked = true;
+    mocks.authState.agent = { agentDid: { uri: 'did:dht:agent' } } as never;
+    mocks.autoCreateIdentity.mockImplementation((_agent, _eps, opts?: {
+      signal?: AbortSignal;
+      onStatus?: (message: string) => void;
+    }) => {
+      opts?.onStatus?.(POW_REGISTRATION_STATUS);
+      return new Promise((_resolve, reject) => {
+        opts?.signal?.addEventListener('abort', () => {
+          reject(new PublishedIdentitySetupError(
+            publishedIdentity,
+            new DOMException('Registration cancelled.', 'AbortError'),
+          ));
+        }, { once: true });
+      });
+    });
+    markJustOnboarded();
+
+    renderApp();
+    expect(await screen.findByText(POW_REGISTRATION_STATUS)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    // Leaves FirstIdentityGate without showing the duplicate-profile creation button.
+    await waitFor(() => {
+      expect(screen.queryByText(POW_REGISTRATION_STATUS)).not.toBeInTheDocument();
+    });
+    expect(screen.queryByRole('button', { name: 'Create first identity' })).not.toBeInTheDocument();
   });
 });

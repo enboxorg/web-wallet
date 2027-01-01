@@ -23,6 +23,7 @@ import {
 } from '@/enbox/blind-token-vault';
 import {
   ensureRegistrationForDids,
+  throwIfRegistrationAborted,
   type RegistrationExecutionOptions,
 } from '@/enbox/registration';
 import type { EnboxAgent } from '@/enbox/types';
@@ -315,21 +316,15 @@ export async function applyOnboardingStorageFunding(params: {
     totalBlocksPerEndpoint = (imported?.addedCredits ?? 0) > 0 && blindEndpointsCount > 0
       ? Math.min(funding.claim.blocksPerEndpoint, computeInitialStorageBlocks(imported.addedCredits, creditsPerRound))
       : funding.claim.blocksPerEndpoint;
-    if (signal?.aborted) {
-      throw new DOMException('Registration cancelled.', 'AbortError');
-    }
+    throwIfRegistrationAborted(signal);
   } else if (funding.source === 'invite' && blindEndpointsCount > 0) {
-    if (signal?.aborted) {
-      throw new DOMException('Registration cancelled.', 'AbortError');
-    }
+    throwIfRegistrationAborted(signal);
     onStatus?.('Redeeming storage invite...');
     const redeemed = await claimAndStoreInvite(agent, { mintUrl: DEFAULT_MINT_URL, inviteCode: funding.inviteCode });
     totalBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, creditsPerRound);
-    if (signal?.aborted) {
-      throw new DOMException('Registration cancelled.', 'AbortError');
-    }
-  } else if (signal?.aborted) {
-    throw new DOMException('Registration cancelled.', 'AbortError');
+    throwIfRegistrationAborted(signal);
+  } else {
+    throwIfRegistrationAborted(signal);
   }
 
   return registerAgentDidForOnboarding({ ...params, totalBlocksPerEndpoint });

@@ -32,7 +32,8 @@ import { useAuth } from '@/enbox/hooks/use-auth';
 import { useAuthStore } from '@/stores/auth-store';
 import { useBackupSeedStore } from '@/stores/backup-seed-store';
 import { useIdentities } from '@/enbox/hooks/use-identities';
-import { queryKeys } from '@/enbox/queries/query-keys';
+import { upsertIdentityInCache } from '@/enbox/hooks/use-identity-mutations';
+import { PublishedIdentitySetupError } from '@/enbox/mutations/identity-mutations';
 import { useAllPermissions } from '@/enbox/hooks/use-all-permissions';
 import { truncateDid } from '@/lib/utils';
 import {
@@ -81,8 +82,10 @@ import {
   useSlowOperationHint,
 } from './connect-progress';
 import {
+  createRegistrationAbortError,
   isRegistrationCancelledError,
   POW_REGISTRATION_STATUS,
+  throwIfRegistrationAborted,
 } from '@/enbox/registration';
 import type { InvitePreview } from '@/lib/blind-tokens';
 import {
@@ -141,7 +144,6 @@ export default function DWebConnectPage() {
   const [onboardPinError, setOnboardPinError] = useState<string | null>(null);
   const [onboardError, setOnboardError] = useState<string | null>(null);
   const [onboardBusy, setOnboardBusy] = useState(false);
-  const [canCancelOnboarding, setCanCancelOnboarding] = useState(false);
   const onboardAbortRef = useRef<AbortController | null>(null);
   const [openerStarter, setOpenerStarter] = useState<OpenerStarterAvailability | null>(null);
   const [openerProbeCheckedKey, setOpenerProbeCheckedKey] = useState<string | null>(null);
@@ -261,7 +263,7 @@ export default function DWebConnectPage() {
 
   // Abort any in-flight onboarding registration if the popup unmounts.
   useEffect(() => () => {
-    onboardAbortRef.current?.abort(new DOMException('Registration cancelled.', 'AbortError'));
+    onboardAbortRef.current?.abort(createRegistrationAbortError());
   }, []);
 
   // Not opened as a popup
@@ -496,7 +498,6 @@ export default function DWebConnectPage() {
     const targetEndpoints = normalizeDwnEndpoints(funding.endpoints);
     const abortController = new AbortController();
     onboardAbortRef.current = abortController;
-    setCanCancelOnboarding(true);
     setPhase('connecting');
     setStatusMessage('Creating your wallet...');
 
@@ -509,9 +510,7 @@ export default function DWebConnectPage() {
       if (recoveryPhrase) {
         setBackupPhrase(recoveryPhrase);
       }
-      if (abortController.signal.aborted) {
-        throw new DOMException('Registration cancelled.', 'AbortError');
-      }
+      throwIfRegistrationAborted(abortController.signal);
 
       const liveAgent = useAuthStore.getState().agent;
       if (!liveAgent) {
@@ -538,9 +537,7 @@ export default function DWebConnectPage() {
         signal: abortController.signal,
         onStatus: setStatusMessage,
       });
-      if (abortController.signal.aborted) {
-        throw new DOMException('Registration cancelled.', 'AbortError');
-      }
+      throwIfRegistrationAborted(abortController.signal);
 
       setStatusMessage('Setting up your profile...');
       const identityOpts = {
@@ -550,24 +547,15 @@ export default function DWebConnectPage() {
         onStatus: setStatusMessage,
       };
       const identity = await autoCreateIdentity(liveAgent, targetEndpoints, identityOpts);
-      if (abortController.signal.aborted) {
-        throw new DOMException('Registration cancelled.', 'AbortError');
-      }
+      throwIfRegistrationAborted(abortController.signal);
       approvalDid = identity.did.uri;
       // Standalone/popup onboarding runs without <WalletBackgroundServices>, so
       // update the identities cache immediately to prevent a stale empty [] read.
-      queryClient?.setQueryData<unknown[]>(queryKeys.identities.all, (prev) => {
-        const existing = Array.isArray(prev) ? prev : [];
-        return existing.some((entry: any) => entry?.did?.uri === approvalDid)
-          ? existing
-          : [...existing, identity];
-      });
-      void queryClient?.invalidateQueries({ queryKey: queryKeys.identities.all });
+      if (queryClient) upsertIdentityInCache(queryClient, identity);
       setSelectedDid(approvalDid);
     } finally {
       if (onboardAbortRef.current === abortController) {
         onboardAbortRef.current = null;
-        setCanCancelOnboarding(false);
       }
     }
 
@@ -575,7 +563,15 @@ export default function DWebConnectPage() {
   }
 
   function handleCancelOnboarding() {
-    onboardAbortRef.current?.abort(new DOMException('Registration cancelled.', 'AbortError'));
+    onboardAbortRef.current?.abort(createRegistrationAbortError());
+  }
+
+  function recordPublishedIdentityOnError(err: unknown): boolean {
+    if (!(err instanceof PublishedIdentitySetupError) || !err.publishedIdentity) return false;
+    if (queryClient) upsertIdentityInCache(queryClient, err.publishedIdentity);
+    const publishedDid = (err.publishedIdentity as { did?: { uri?: string } }).did?.uri;
+    if (publishedDid) setSelectedDid(publishedDid);
+    return true;
   }
 
   async function handleCreateWalletAndConnect() {
@@ -594,9 +590,12 @@ export default function DWebConnectPage() {
         setOnboardStep('pin-create');
         return;
       }
+      const savedLocally = recordPublishedIdentityOnError(err);
       if (isRegistrationCancelledError(err)) {
         setOnboardError(
-          useAuthStore.getState().agent ? 'Server verification cancelled.' : null,
+          savedLocally
+            ? 'Server verification cancelled. Your profile was saved locally — finish server registration from wallet settings before connecting.'
+            : useAuthStore.getState().agent ? 'Server verification cancelled.' : null,
         );
         return;
       }
@@ -626,9 +625,12 @@ export default function DWebConnectPage() {
     } catch (err) {
       setPhase('request');
       setStatusMessage('');
+      const savedLocally = recordPublishedIdentityOnError(err);
       if (isRegistrationCancelledError(err)) {
         setOnboardError(
-          useAuthStore.getState().agent ? 'Server verification cancelled.' : null,
+          savedLocally
+            ? 'Server verification cancelled. Your profile was saved locally — finish server registration from wallet settings before connecting.'
+            : useAuthStore.getState().agent ? 'Server verification cancelled.' : null,
         );
         setOnboardStep('idle');
         setOnboardPin('');
@@ -792,7 +794,7 @@ export default function DWebConnectPage() {
           detail={statusMessage === POW_REGISTRATION_STATUS
             ? POW_PROGRESS_DETAIL
             : slowConnectHint ? SLOW_APPROVAL_HINT : undefined}
-          action={canCancelOnboarding && statusMessage === POW_REGISTRATION_STATUS ? (
+          action={statusMessage === POW_REGISTRATION_STATUS ? (
             <Button variant="secondary" size="sm" onClick={handleCancelOnboarding}>
               Cancel
             </Button>
