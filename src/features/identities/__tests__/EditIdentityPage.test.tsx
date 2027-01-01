@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { QueryClient } from '@tanstack/react-query';
 
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 
 import { createMockIdentity, createMockProfile } from '@/__mocks__/enbox-mocks';
+import { queryKeys } from '@/enbox/queries/query-keys';
 import { POW_REGISTRATION_STATUS } from '@/enbox/registration';
 import { POW_PROGRESS_DETAIL } from '@/features/connect/connect-progress';
 import { sha256Hex } from '@/lib/dwn-gate';
@@ -591,5 +593,76 @@ describe('EditIdentityPage', () => {
       );
     });
     expect(mocks.updateEndpoints).not.toHaveBeenCalled();
+  });
+
+  it('refreshes quotaByEndpoint and invalidates modules after paid Finish registration so no false invite shortfall appears', async () => {
+    vi.restoreAllMocks();
+    const paidEp = 'https://cf-east.dwn.enbox.id';
+    mocks.endpoints = [paidEp];
+    let registered = false;
+    let remainingCredits = 1;
+    let quotaFetchesAfterRegister = 0;
+    mocks.getVaultSummary.mockImplementation(async () => ({
+      mintUrl: 'https://mint.enbox.id', totalCredits: remainingCredits, mintTokenCount: remainingCredits,
+      expiredMintTokenCount: 0, denominations: [], serviceTokenCounts: {}, totalServiceTokenCount: 0,
+    }));
+    mocks.ensureRegistrationForDids.mockImplementationOnce(async () => {
+      registered = true;
+      remainingCredits = 0;
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === `${paidEp}/info`) {
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
+            units: [{ unit: 'storage-50mb-1yr', bytes: 52_428_800, durationSeconds: 31_536_000 }],
+          },
+        }), { status: 200 });
+      }
+      if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
+        return new Response(JSON.stringify({
+          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+          mintDenominations: [{ unit: 'c1', credits: 1 }],
+          tariffs: [{ aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', credits: 1 }],
+          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
+        }), { status: 200 });
+      }
+      if (url === `${paidEp}/registration/quota`) {
+        if (registered) quotaFetchesAfterRegister += 1;
+        return new Response(JSON.stringify(registered
+          ? {
+            did: testDid, registered: true, suspended: false, quotaEnforced: true,
+            storage: { usedBytes: 0, limitBytes: 52_428_800, remainingBytes: 52_428_800, messageCount: 0, maxMessages: 1000 },
+            leases: [{ leaseId: 'l1', bytes: 52_428_800, expiresAt: '2027-01-01T00:00:00Z', active: true }],
+          }
+          : { did: testDid, registered: false, suspended: false }), { status: 200 });
+      }
+      return new Response('missing', { status: 404 });
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    renderWithProviders(<EditIdentityPage />, {
+      initialRoute: `/identity/${encodeURIComponent(testDid)}/edit`,
+      queryClient,
+    });
+
+    const finishBtn = await screen.findByRole('button', { name: /finish registration/i });
+    await waitFor(() => expect(finishBtn).toBeEnabled());
+    expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
+
+    fireEvent.click(finishBtn);
+    await waitFor(() => expect(mocks.ensureRegistrationForDids).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.identities.modules(testDid) });
+    });
+
+    // Wait for finally's refreshVaultAndPendingState to re-fetch quota with registered: true & 0 remaining credits.
+    await waitFor(() => expect(quotaFetchesAfterRegister).toBeGreaterThanOrEqual(1));
+    expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
   });
 });

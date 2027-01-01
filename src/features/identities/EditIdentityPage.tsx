@@ -217,14 +217,21 @@ function EditIdentityForm({ did }: { did: string }) {
     setHeroChanged(true);
   }
 
-  function refreshVaultAndPendingState() {
+  function refreshVaultAndPendingState(
+    creditEndpoints: readonly string[] = gates.creditEndpoints,
+    blindDescriptors: typeof gates.blindDescriptors = gates.blindDescriptors,
+  ) {
     if (!agent) return;
     void Promise.all([
       getVaultSummary(agent).catch(() => null),
       getReusablePendingRegistrationEndpoints(agent, did),
-    ]).then(([summary, reusable]) => {
+      creditEndpoints.length > 0
+        ? checkQuotas(creditEndpoints, blindDescriptors)
+        : Promise.resolve(null),
+    ]).then(([summary, reusable, statuses]) => {
       setVaultSummary(summary);
       setReusablePendingEndpoints(reusable);
+      if (statuses) setQuotaByEndpoint(Object.fromEntries(statuses));
     });
   }
 
@@ -269,6 +276,7 @@ function EditIdentityForm({ did }: { did: string }) {
     registrationAbortRef.current = abortController;
     setRegistrationStatus('Checking server requirements...');
 
+    let verifiedSnapshot: GateSnapshot | undefined;
     try {
       const verified = await gates.verifyForSubmit();
       throwIfRegistrationAborted(abortController.signal);
@@ -278,6 +286,7 @@ function EditIdentityForm({ did }: { did: string }) {
         return;
       }
       const { snapshot } = verified;
+      verifiedSnapshot = snapshot;
       if (snapshot.confirmedEndpoints.length === 0) {
         const msg = 'No reachable DWN endpoints configured for this profile.';
         setEndpointError(msg);
@@ -310,6 +319,7 @@ function EditIdentityForm({ did }: { did: string }) {
         queryClient.invalidateQueries({ queryKey: queryKeys.identities.syncStatus(did) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.identities.dwnEndpoints(did) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.identities.profile(did) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.identities.modules(did) }),
       ]);
 
       toast.success('Server registration complete');
@@ -328,7 +338,7 @@ function EditIdentityForm({ did }: { did: string }) {
       }
       setRegistrationStatus(null);
       setRegistering(false);
-      refreshVaultAndPendingState();
+      refreshVaultAndPendingState(verifiedSnapshot?.creditEndpoints, verifiedSnapshot?.blindDescriptors);
     }
   }
 
@@ -359,8 +369,6 @@ function EditIdentityForm({ did }: { did: string }) {
         bio !== serverBio ||
         avatarChanged ||
         heroChanged;
-      const endpointsChanged =
-        JSON.stringify(dwnEndpoints) !== JSON.stringify(serverEndpoints);
 
       // Skip redundant profile/media writes when only endpoints changed (for
       // example, retrying after profile saved and endpoint publishing failed).
