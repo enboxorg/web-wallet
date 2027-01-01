@@ -10,6 +10,7 @@ import { markJustOnboarded } from '@/lib/auto-identity';
 import { PublishedIdentitySetupError } from '@/enbox/mutations/identity-mutations';
 import { POW_REGISTRATION_STATUS } from '@/enbox/registration';
 import { POW_PROGRESS_DETAIL } from '@/features/connect/connect-progress';
+import { __resetDeepLinkSessionForTests } from '@/features/connect/connect-deep-link';
 import { useAuthStore } from '@/stores/auth-store';
 
 const mocks = vi.hoisted(() => ({
@@ -212,6 +213,10 @@ vi.mock('@/features/auth/SetupScreen', () => ({
 
 vi.mock('@/features/connect/DWebConnectPage', () => ({
   default: () => <h1>DWeb Connect Mock</h1>,
+}));
+
+vi.mock('@/features/connect/AppConnectPage', () => ({
+  default: () => <h1>App Connect Mock</h1>,
 }));
 
 function renderApp(initialEntry = '/') {
@@ -558,5 +563,27 @@ describe('App auth restore flow', () => {
       expect(screen.queryByText(POW_REGISTRATION_STATUS)).not.toBeInTheDocument();
     });
     expect(screen.queryByRole('button', { name: 'Create first identity' })).not.toBeInTheDocument();
+  });
+
+  it('bypasses FirstIdentityGate on /connect/app with an active deep link when unlocked with 0 profiles so needsProfileSetup + ?st= is reachable', async () => {
+    mocks.authState.unlocked = true;
+    mocks.authState.firstTime = false;
+    mocks.authState.agent = { agentDid: { uri: 'did:dht:agent-zero' } } as never;
+    const originalUrl = window.location.href;
+    const deepLinkHash = '#request_uri=https%3A%2F%2Frelay.example%2Fconnect%2Freq&encryption_key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    window.history.replaceState(null, '', `/connect/app?st=zeroProfileHandoff12${deepLinkHash}`);
+    __resetDeepLinkSessionForTests();
+
+    try {
+      renderApp(`/connect/app?st=zeroProfileHandoff12${deepLinkHash}`);
+
+      // Must NOT intercept with FirstIdentityGate — mounts AppConnectPage directly!
+      expect(await screen.findByRole('heading', { name: 'App Connect Mock' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Create first identity' })).not.toBeInTheDocument();
+      expect(mocks.useSyncQueryInvalidation).not.toHaveBeenCalled();
+    } finally {
+      __resetDeepLinkSessionForTests();
+      window.history.replaceState(null, '', originalUrl);
+    }
   });
 });

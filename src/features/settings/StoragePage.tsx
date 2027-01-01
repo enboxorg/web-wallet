@@ -178,18 +178,31 @@ export default function StoragePage() {
 
   const { data: identityEndpoints, isLoading: endpointsLoading } = useDwnEndpoints(selectedDid);
   const { data: primaryProfileEndpoints } = useDwnEndpoints(primaryProfileDid);
+  const { data: agentEndpointsData } = useDwnEndpoints(agentDidUri);
   const activeEndpoints = useMemo(() => {
     const list = identityEndpoints && identityEndpoints.length > 0
       ? identityEndpoints
       : DEFAULT_DWN_ENDPOINTS;
     return [...new Set(list.map(normalizeBaseUrl))];
   }, [identityEndpoints]);
-  const bundleEndpoints = useMemo(() => {
+  const ownerBundleEndpoints = useMemo(() => {
+    if (!primaryProfileDid) return [];
     const list = primaryProfileEndpoints && primaryProfileEndpoints.length > 0
       ? primaryProfileEndpoints
-      : activeEndpoints;
+      : DEFAULT_DWN_ENDPOINTS;
     return [...new Set(list.map(normalizeBaseUrl))];
-  }, [primaryProfileEndpoints, activeEndpoints]);
+  }, [primaryProfileDid, primaryProfileEndpoints]);
+  const agentBundleEndpoints = useMemo(() => {
+    if (!agentDidUri) return [];
+    const list = agentEndpointsData && agentEndpointsData.length > 0
+      ? agentEndpointsData
+      : DEFAULT_DWN_ENDPOINTS;
+    return [...new Set(list.map(normalizeBaseUrl))];
+  }, [agentDidUri, agentEndpointsData]);
+  const bundleEndpoints = useMemo(
+    () => (ownerBundleEndpoints.length > 0 ? ownerBundleEndpoints : agentBundleEndpoints),
+    [ownerBundleEndpoints, agentBundleEndpoints],
+  );
   const activeEndpointsKey = activeEndpoints.join('|');
 
   const [endpointStates, setEndpointStates] = useState<Record<string, EndpointStorageStatus>>({});
@@ -390,6 +403,7 @@ export default function StoragePage() {
         handoffToken,
         ownerDid: primaryProfileDid || undefined,
         dwnEndpoints: bundleEndpoints,
+        ...(agentBundleEndpoints.length > 0 ? { agentDwnEndpoints: agentBundleEndpoints } : {}),
         descriptorsByEndpoint,
       });
       setHandoffToken(null);
@@ -443,6 +457,7 @@ export default function StoragePage() {
       const result = await applyHeldStorageTokensToExistingWallet(agent, {
         ownerDid: primaryProfileDid || undefined,
         dwnEndpoints: bundleEndpoints,
+        ...(agentBundleEndpoints.length > 0 ? { agentDwnEndpoints: agentBundleEndpoints } : {}),
         descriptorsByEndpoint,
       });
       await loadVault();
@@ -569,12 +584,25 @@ export default function StoragePage() {
       const msg = err instanceof Error ? err.message : 'Failed to resume registration';
       toast.error(msg);
     } finally {
+      const gen = endpointGenRef.current;
       await Promise.all([
         loadVault(),
         getReusablePendingRegistrationEndpoints(agent, did).then((pending) => {
-          if (mountedRef.current && prevDidRef.current === did) setPendingRegEndpoints(pending);
+          if (mountedRef.current && gen === endpointGenRef.current && prevDidRef.current === did) {
+            setPendingRegEndpoints(pending);
+          }
         }),
-        refreshEndpointStatus(endpoint, did, false, endpointGenRef.current),
+        primaryProfileDid
+          ? getReusablePendingRegistrationEndpoints(agent, primaryProfileDid).then((pending) => {
+              if (mountedRef.current && gen === endpointGenRef.current) setPendingOwnerEndpoints(pending);
+            })
+          : Promise.resolve(),
+        agentDidUri
+          ? getReusablePendingRegistrationEndpoints(agent, agentDidUri).then((pending) => {
+              if (mountedRef.current && gen === endpointGenRef.current) setPendingAgentEndpoints(pending);
+            })
+          : Promise.resolve(),
+        refreshEndpointStatus(endpoint, did, false, gen),
       ]);
       setResumingEndpoint(null);
     }
@@ -629,34 +657,39 @@ export default function StoragePage() {
     ]);
     if (heldAudiences.size === 0) return false;
 
-    // Only narrow by probed endpoint audiences when every bundle endpoint finished
-    // loading cleanly without error. If `selectedDid === agentDid` uses different
-    // endpoints or an endpoint's initial `/info` probe failed, keep "Apply to all
-    // nodes" visible because `handleApplyAllHeldTokens` fetches `/info` on demand.
-    const allBundleEndpointsResolved = bundleEndpoints.length > 0 && bundleEndpoints.every((ep) => {
-      const st = endpointStates[ep];
-      return Boolean(st) && !st.loading && !st.error && Boolean(st.info);
-    });
-    const candidateAudiences = allBundleEndpointsResolved
-      ? new Set(
-          bundleEndpoints
-            .map((ep) => endpointStates[ep]?.info?.blindToken?.audience)
-            .filter((aud): aud is string => Boolean(aud)),
-        )
-      : heldAudiences;
+    const resolveCandidateAudiences = (endpoints: readonly string[]): Set<string> => {
+      const allResolved = endpoints.length > 0 && endpoints.every((ep) => {
+        const st = endpointStates[ep];
+        return Boolean(st) && !st.loading && !st.error && Boolean(st.info);
+      });
+      if (!allResolved) return heldAudiences;
+      return new Set(
+        endpoints
+          .map((ep) => endpointStates[ep]?.info?.blindToken?.audience)
+          .filter((aud): aud is string => Boolean(aud)),
+      );
+    };
 
-    for (const aud of candidateAudiences) {
-      const hasOwnerToken = Boolean(primaryProfileDid)
-        && getHeldTokenCountForDid(vaultSummary, aud, primaryProfileDid, agentDidUri) > 0;
-      const hasAgentToken = Boolean(agentDidUri)
-        && getHeldTokenCountForDid(vaultSummary, aud, agentDidUri, agentDidUri) > 0;
-      if (hasOwnerToken || hasAgentToken) return true;
+    if (primaryProfileDid) {
+      for (const aud of resolveCandidateAudiences(ownerBundleEndpoints)) {
+        if (getHeldTokenCountForDid(vaultSummary, aud, primaryProfileDid, agentDidUri) > 0) {
+          return true;
+        }
+      }
+    }
+    if (agentDidUri) {
+      for (const aud of resolveCandidateAudiences(agentBundleEndpoints)) {
+        if (getHeldTokenCountForDid(vaultSummary, aud, agentDidUri, agentDidUri) > 0) {
+          return true;
+        }
+      }
     }
     return false;
   }, [
     identitiesReady,
     vaultSummary,
-    bundleEndpoints,
+    ownerBundleEndpoints,
+    agentBundleEndpoints,
     endpointStates,
     primaryProfileDid,
     agentDidUri,

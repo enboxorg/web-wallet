@@ -682,6 +682,12 @@ export async function applyHeldStorageTokensToExistingWallet(
   params: {
     ownerDid?: string;
     dwnEndpoints?: readonly string[];
+    /**
+     * Optional separate endpoint list for `agentDid` sync leases (when the
+     * primary profile uses custom DWNs different from `agentDid`). Defaults to
+     * `dwnEndpoints` when omitted.
+     */
+    agentDwnEndpoints?: readonly string[];
     descriptorsByEndpoint?: Readonly<Record<string, ServerBlindTokenDescriptor>>;
     fetchFn?: typeof fetch;
     signal?: AbortSignal;
@@ -689,10 +695,17 @@ export async function applyHeldStorageTokensToExistingWallet(
   },
 ): Promise<ApplyExistingWalletStorageResult> {
   const { fetchFn, signal, onStatus } = params;
-  const rawEndpoints = params.dwnEndpoints && params.dwnEndpoints.length > 0
+  const rawOwnerEndpoints = params.dwnEndpoints && params.dwnEndpoints.length > 0
     ? params.dwnEndpoints
     : DEFAULT_DWN_ENDPOINTS;
-  const endpoints = [...new Set(rawEndpoints.map(normalizeDwnEndpoint))];
+  const ownerEndpoints = [...new Set(rawOwnerEndpoints.map(normalizeDwnEndpoint))];
+  const rawAgentEndpoints = params.agentDwnEndpoints && params.agentDwnEndpoints.length > 0
+    ? params.agentDwnEndpoints
+    : ownerEndpoints;
+  const agentEndpoints = [...new Set(rawAgentEndpoints.map(normalizeDwnEndpoint))];
+  const ownerEndpointSet = new Set(ownerEndpoints);
+  const agentEndpointSet = new Set(agentEndpoints);
+  const endpoints = [...new Set([...ownerEndpoints, ...agentEndpoints])];
   const agentDid = agent.agentDid?.uri;
   const primaryOwnerDid = isPrimaryProfileDid(params.ownerDid, agentDid) ? params.ownerDid : undefined;
   const ownerUnit = preferredStorageUnitForDid(primaryOwnerDid, agentDid);
@@ -711,6 +724,10 @@ export async function applyHeldStorageTokensToExistingWallet(
 
   for (const endpoint of endpoints) {
     throwIfRegistrationAborted(signal);
+    const appliesToOwner = Boolean(primaryOwnerDid) && ownerEndpointSet.has(endpoint);
+    const appliesToAgent = Boolean(agentDid) && agentEndpointSet.has(endpoint);
+    if (!appliesToOwner && !appliesToAgent) continue;
+
     let descriptor = params.descriptorsByEndpoint?.[endpoint];
     if (!descriptor) {
       try {
@@ -723,12 +740,12 @@ export async function applyHeldStorageTokensToExistingWallet(
         const summaryOnError = await getVaultSummary(agent).catch(() => null);
         if (
           (summaryOnError?.totalServiceTokenCount ?? 0) > 0
-          || pendingOwnerEndpoints.has(endpoint)
-          || pendingAgentEndpoints.has(endpoint)
+          || (appliesToOwner && pendingOwnerEndpoints.has(endpoint))
+          || (appliesToAgent && pendingAgentEndpoints.has(endpoint))
         ) {
           errors.push({
             endpoint,
-            did: primaryOwnerDid ?? agentDid ?? '',
+            did: (appliesToOwner ? primaryOwnerDid : undefined) ?? agentDid ?? '',
             message: err instanceof Error ? err.message : 'Unable to reach storage endpoint',
           });
         }
@@ -739,7 +756,7 @@ export async function applyHeldStorageTokensToExistingWallet(
 
     // 1. Primary profile (`ownerDid`, strictly !== `agentDid`): strictly 1 GiB unit.
     // Never fall back to consuming a 50 MiB sync token for the primary profile.
-    if (primaryOwnerDid) {
+    if (appliesToOwner && primaryOwnerDid) {
       if (pendingOwnerEndpoints.has(endpoint)) {
         try {
           onStatus?.('Completing cloud storage registration...');
@@ -797,7 +814,7 @@ export async function applyHeldStorageTokensToExistingWallet(
     }
 
     // 2. Sync identity (`agentDid`): strictly 50 MiB sync unit (both pending and held).
-    if (agentDid) {
+    if (appliesToAgent && agentDid) {
       if (pendingAgentEndpoints.has(endpoint)) {
         try {
           onStatus?.('Completing sync storage registration...');
@@ -865,54 +882,6 @@ export async function applyHeldStorageTokensToExistingWallet(
 }
 
 /**
- * Phase 1 (durable vault import + optional confirmation) followed by Phase 2
- * (apply DWN leases) for an already-claimed starter storage bundle on an existing
- * unlocked wallet.
- */
-export async function applyStarterClaimToExistingWallet(
-  agent: EnboxAgent,
-  params: {
-    claim: StarterStorageClaimResult | OpenerStarterStorageClaimResult;
-    ownerDid?: string;
-    openerOrigin?: string;
-    onAfterDurableImport?: () => Promise<boolean | void> | boolean | void;
-    dwnEndpoints?: readonly string[];
-    descriptorsByEndpoint?: Readonly<Record<string, ServerBlindTokenDescriptor>>;
-    fetchFn?: typeof fetch;
-    signal?: AbortSignal;
-    onStatus?: (message: string) => void;
-  },
-): Promise<{
-  imported: Awaited<ReturnType<typeof importDwnStorageTokens>>;
-  confirmed: boolean;
-  applied: ApplyExistingWalletStorageResult;
-}> {
-  const openerRequestId = 'requestId' in params.claim && typeof params.claim.requestId === 'string'
-    ? params.claim.requestId
-    : undefined;
-  const onAfterDurableImport = params.onAfterDurableImport
-    ?? (params.openerOrigin && openerRequestId
-      ? () => confirmOpenerStarterStorage(params.openerOrigin!, openerRequestId)
-      : undefined);
-
-  const { imported, confirmed } = await importStarterClaimToVault(agent, {
-    claim: params.claim,
-    fetchFn: params.fetchFn,
-    onStatus: params.onStatus,
-    onAfterDurableImport,
-  });
-  const applied = await applyHeldStorageTokensToExistingWallet(agent, {
-    ownerDid: params.ownerDid,
-    dwnEndpoints: params.dwnEndpoints,
-    descriptorsByEndpoint: params.descriptorsByEndpoint,
-    fetchFn: params.fetchFn,
-    signal: params.signal,
-    onStatus: params.onStatus,
-  });
-  return { imported, confirmed, applied };
-}
-
-/**
  * Claims a `?st=<handoffId>` handoff, durably imports tokens into `vault.serviceTokens`,
  * confirms with the relay ONLY after durable vault save, and then applies leases on an
  * existing unlocked wallet.
@@ -923,6 +892,7 @@ export async function claimAndApplyStarterStorageForExistingWallet(
     handoffToken: string;
     ownerDid?: string;
     dwnEndpoints?: readonly string[];
+    agentDwnEndpoints?: readonly string[];
     descriptorsByEndpoint?: Readonly<Record<string, ServerBlindTokenDescriptor>>;
     fetchFn?: typeof fetch;
     signal?: AbortSignal;
@@ -942,6 +912,7 @@ export async function claimAndApplyStarterStorageForExistingWallet(
   const applied = await applyHeldStorageTokensToExistingWallet(agent, {
     ownerDid: params.ownerDid,
     dwnEndpoints: params.dwnEndpoints,
+    agentDwnEndpoints: params.agentDwnEndpoints,
     descriptorsByEndpoint: params.descriptorsByEndpoint,
     fetchFn: params.fetchFn,
     signal: params.signal,

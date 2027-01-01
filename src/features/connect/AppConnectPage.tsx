@@ -134,11 +134,11 @@ import type { InvitePreview } from '@/lib/blind-tokens';
 import {
   applyHeldStorageTokensToExistingWallet,
   applyOnboardingStorageFunding,
-  claimAndImportRemoteStarterStorage,
   claimRemoteStarterStorage,
   confirmRemoteStarterStorage,
   formatIncompleteProfileSetupWarning,
   formatIncompleteStorageLeaseWarning,
+  importStarterClaimToVault,
   isMatchingValidInvitePreview,
   probeRemoteStarterStorage,
   validateStarterInviteCode,
@@ -228,6 +228,11 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   const onboardAbortRef = useRef<AbortController | null>(null);
   const starterHandoffClaimedRef = useRef(false);
   const onboardingLeaseWarningRef = useRef<string | null>(null);
+  // Preserves the verified ephemeral X25519 handshake key for the active
+  // direct_post request across retryable Phase 1 storage-import failures so
+  // retrying Approve reuses the relay's first-write-wins walletEpk1 without
+  // re-posting a new key (409 Conflict) or re-invoking single-use verifySelection.
+  const verifiedHandshakeRef = useRef<{ request: ConnectRequest; walletEpk: Jwk } | null>(null);
   const [starterHandoffToken, setStarterHandoffToken] = useState<string | undefined>(() => getDeepLinkStarterToken());
   const [remoteStarter, setRemoteStarter] = useState<RemoteStarterStorageAvailability | null>(null);
   const [remoteProbeCheckedToken, setRemoteProbeCheckedToken] = useState<string | null>(null);
@@ -487,7 +492,13 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   );
 
   useEffect(() => {
-    if (!shouldPrepareVerificationHandshake || !connectionRequest) return;
+    if (
+      !shouldPrepareVerificationHandshake
+      || !connectionRequest
+      || verifiedHandshakeRef.current?.request === connectionRequest
+    ) {
+      return;
+    }
     let cancelled = false;
     setHandshakeError(null);
 
@@ -674,6 +685,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     primedOriginVerificationRef.current = originVerification === undefined
       ? undefined
       : { request, promise: originVerification };
+    verifiedHandshakeRef.current = null;
     setFailedReplyMode(undefined);
     setRedirectReturnError(null);
     onboardingLeaseWarningRef.current = null;
@@ -697,6 +709,10 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     allowUnloadRef.current = false;
     primedOriginVerificationRef.current = undefined;
     relayCompletionIdRef.current += 1;
+    if (connectionRequest) {
+      clearRelayVerificationHandshake(connectionRequest);
+    }
+    verifiedHandshakeRef.current = null;
     clearDeepLinkSession();
     resetConnectDecision(decisionStartedRef);
     starterHandoffClaimedRef.current = false;
@@ -747,6 +763,10 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   async function processConnectUri(uri: string) {
     try {
       const token = extractStarterHandoffToken(uri);
+      if (connectionRequest) {
+        clearRelayVerificationHandshake(connectionRequest);
+      }
+      verifiedHandshakeRef.current = null;
       starterHandoffClaimedRef.current = false;
       onboardingLeaseWarningRef.current = null;
       setStarterHandoffToken(token);
@@ -861,10 +881,32 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
           }
         } else {
           starterHandoffClaimedRef.current = true;
+          let claimedBundle: Awaited<ReturnType<typeof claimRemoteStarterStorage>>;
           try {
-            await claimAndImportRemoteStarterStorage(liveAgent, {
-              handoffToken: starterHandoffToken,
+            setStatusMessage('Claiming cloud storage handoff...');
+            claimedBundle = await claimRemoteStarterStorage(starterHandoffToken);
+          } catch (claimErr) {
+            starterHandoffClaimedRef.current = false;
+            resetConnectDecision(decisionStartedRef);
+            const detail = claimErr instanceof Error ? claimErr.message : 'handoff unavailable';
+            const msg = `Could not claim your cloud storage handoff (${detail}). Try approving again to continue connecting.`;
+            if (mountedRef.current) {
+              // Clear cached probe state so mid-session expiry / cross-tab claims
+              // re-probe and fall through cleanly instead of looping 404 forever.
+              setRemoteStarter(null);
+              setRemoteProbeCheckedToken(null);
+              setStorageImportError(msg);
+              setStatusMessage('Authorizing...');
+              setPhase('request');
+            }
+            return;
+          }
+
+          try {
+            await importStarterClaimToVault(liveAgent, {
+              claim: claimedBundle,
               onStatus: setStatusMessage,
+              onAfterDurableImport: () => confirmRemoteStarterStorage(starterHandoffToken),
             });
           } catch (storageErr) {
             starterHandoffClaimedRef.current = false;
@@ -874,12 +916,6 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
             if (mountedRef.current) {
               setStorageImportError(msg);
               setStatusMessage('Authorizing...');
-              if (params.mode === 'direct_post') {
-                setPendingApprovalDid(undefined);
-                setVerificationHandshake(undefined);
-                setHandshakeError(null);
-                setHandshakeRetryKey((key) => key + 1);
-              }
               setPhase('request');
             }
             return;
@@ -975,6 +1011,10 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
         completedRequest = result.request;
         returnUrl = result.returnUrl;
       } else {
+        // Phase 1 succeeded (or was skipped); release cached single-use SAS
+        // handshake state now that we are committing the relay approval.
+        clearRelayVerificationHandshake(activeRequest);
+        verifiedHandshakeRef.current = null;
         completedRequest = await approveConnectRequest(
           approveAsDid,
           activeRequest,
@@ -1045,6 +1085,10 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       }
     } catch (err) {
       console.error('Authorization error:', err);
+      if (connectionRequest) {
+        clearRelayVerificationHandshake(connectionRequest);
+      }
+      verifiedHandshakeRef.current = null;
       clearDeepLinkSession();
       if (!mountedRef.current) return;
       setVerificationHandshake(undefined);
@@ -1078,6 +1122,20 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
         throw new Error('This profile uses an ID type the app does not support.');
       }
 
+      // If SAS symbols were already verified for this exact request (e.g. retrying
+      // after a recoverable Phase 1 storage-import error), reuse the verified
+      // first-write-wins walletEpk directly instead of re-posting a new handshake.
+      if (verifiedHandshakeRef.current?.request === activeRequest) {
+        if (!claimConnectDecision(decisionStartedRef)) return;
+        const verifiedEpk = verifiedHandshakeRef.current.walletEpk;
+        void runRelayApproval({
+          mode: 'direct_post',
+          candidateDid: approveAsDid,
+          handshakeKey: verifiedEpk,
+        });
+        return;
+      }
+
       setPendingApprovalDid(approveAsDid);
       setPhase('verify');
     } catch (err) {
@@ -1093,12 +1151,10 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     if (!claimConnectDecision(decisionStartedRef)) return;
 
     const matched = verificationHandshake.verifySelection(selectedIds);
-    if (connectionRequest) {
-      clearRelayVerificationHandshake(connectionRequest);
-    }
 
     if (!matched) {
       if (connectionRequest) {
+        clearRelayVerificationHandshake(connectionRequest);
         try {
           void denyConnectRequest(
             getRelayCallbackUrl(connectionRequest),
@@ -1110,6 +1166,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
           // A synchronous transport failure is also best-effort.
         }
       }
+      verifiedHandshakeRef.current = null;
       relayCompletionIdRef.current += 1;
       clearDeepLinkSession();
       setVerificationHandshake(undefined);
@@ -1119,6 +1176,16 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       );
       setPhase('error');
       return;
+    }
+
+    // Keep the memoized handshake key until Phase 1 succeeds or the ceremony
+    // terminates so an in-place retry after a Phase 1 storage failure reuses
+    // the relay's first-write-wins walletEpk without hitting 409 Conflict.
+    if (connectionRequest) {
+      verifiedHandshakeRef.current = {
+        request: connectionRequest,
+        walletEpk: verificationHandshake.walletEpk,
+      };
     }
 
     await runRelayApproval({
@@ -1466,6 +1533,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     // instead of timing out after 5 minutes. Delivery is best-effort and must
     // not hold the wallet on the consent screen when the relay is slow.
     if (connectionRequest) {
+      clearRelayVerificationHandshake(connectionRequest);
       try {
         void denyConnectRequest(
           getRelayCallbackUrl(connectionRequest),
@@ -1477,6 +1545,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
         // A synchronous transport failure is also best-effort.
       }
     }
+    verifiedHandshakeRef.current = null;
     relayCompletionIdRef.current += 1;
     clearDeepLinkSession();
     // Only auto-redirect back on denial when the return origin verified its

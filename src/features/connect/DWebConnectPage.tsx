@@ -379,9 +379,27 @@ export default function DWebConnectPage() {
       // Never mark claimed or continue connecting if Phase 1 fails.
       if (openerStarter && origin && !openerStarterClaimedRef.current && !isRefresh) {
         openerStarterClaimedRef.current = true;
+        let claim: Awaited<ReturnType<typeof claimOpenerStarterStorage>>;
         try {
-          setStatusMessage('Importing cloud storage tokens...');
-          const claim = await claimOpenerStarterStorage(origin, openerStarter.summary.nodeCount || 2);
+          setStatusMessage('Claiming cloud storage tokens...');
+          claim = await claimOpenerStarterStorage(origin, openerStarter.summary.nodeCount || 2);
+        } catch (claimErr) {
+          openerStarterClaimedRef.current = false;
+          resetConnectDecision(decisionStartedRef);
+          // Opener cleared/claimed storage between probe and Approve: clear
+          // cached availability so a subsequent Approve falls through cleanly.
+          setOpenerStarter(null);
+          setOpenerProbeCheckedKey(null);
+          const detail = claimErr instanceof Error ? claimErr.message : 'opener handoff unavailable';
+          setStorageImportError(
+            `Could not claim your cloud storage tokens (${detail}). Try approving again to continue connecting.`,
+          );
+          setStatusMessage('');
+          setPhase('request');
+          return;
+        }
+
+        try {
           await importStarterClaimToVault(liveAgent, {
             claim,
             onStatus: setStatusMessage,
@@ -589,7 +607,14 @@ export default function DWebConnectPage() {
     let storageFunding: Parameters<typeof applyOnboardingStorageFunding>[0]['funding'] = { source: 'none' };
     if (funding.source === 'opener') {
       setStatusMessage('Importing cloud storage tokens...');
-      const claim = await claimOpenerStarterStorage(origin, funding.blindEndpointsCount);
+      let claim: Awaited<ReturnType<typeof claimOpenerStarterStorage>>;
+      try {
+        claim = await claimOpenerStarterStorage(origin, funding.blindEndpointsCount);
+      } catch (err) {
+        setOpenerStarter(null);
+        setOpenerProbeCheckedKey(null);
+        throw err;
+      }
       storageFunding = {
         source: 'tokens',
         claim,

@@ -419,13 +419,22 @@ describe('StoragePage', () => {
       totalServiceTokenCount: 0,
       expiredServiceTokenCount: 0,
     });
-    mocks.getReusablePendingRegistrationEndpoints
-      .mockResolvedValueOnce(new Set(['https://cf-east.dwn.enbox.id']))
-      .mockResolvedValue(new Set());
+    let resumed = false;
+    mocks.ensureRegistrationForDids.mockImplementationOnce(async () => {
+      resumed = true;
+      return [{ endpoint: 'https://cf-east.dwn.enbox.id', registered: true, method: 'blind-token' }];
+    });
+    mocks.getReusablePendingRegistrationEndpoints.mockImplementation(async (_agent: unknown, did: string) => (
+      !resumed && did === 'did:dht:alice00000000000000000000000000'
+        ? new Set(['https://cf-east.dwn.enbox.id'])
+        : new Set()
+    ));
 
     const { user } = renderWithProviders(<StoragePage />);
 
     expect(await screen.findByText(/2 expired storage tokens skipped/i)).toBeInTheDocument();
+    // Apply to all nodes is visible while a pending registration exists.
+    expect(await screen.findByRole('button', { name: /apply to all nodes/i })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /clean up expired/i }));
     await waitFor(() => expect(mocks.pruneExpiredServiceTokens).toHaveBeenCalledTimes(1));
 
@@ -441,6 +450,10 @@ describe('StoragePage', () => {
           strictStorageUnit: true,
         }),
       );
+    });
+    // Pending owner/agent state refreshes in finally -> Apply to all nodes hides cleanly once 0 tokens & 0 pending remain!
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /apply to all nodes/i })).not.toBeInTheDocument();
     });
   });
 
@@ -720,6 +733,7 @@ describe('StoragePage', () => {
         expect.objectContaining({
           ownerDid: aliceDid,
           dwnEndpoints: ['https://custom-east.example', 'https://custom-west.example'],
+          agentDwnEndpoints: ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
         }),
       );
     });

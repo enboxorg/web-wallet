@@ -356,6 +356,10 @@ function AuthGate() {
   // profile screen → scanner" dead end). Cleared whenever the route leaves
   // /connect/app (deny and Done both navigate home).
   const relayCeremonyActiveRef = useRef(false);
+  // Latched when an already-unlocked 0-profile wallet arrives at /connect/app
+  // with an active connect deep link so FirstIdentityGate does not intercept
+  // AppConnectPage's inline needsProfileSetup + ?st= recovery flow.
+  const zeroProfileConnectCeremonyRef = useRef(false);
 
   // Only query identities when unlocked
   const { data: identities, isLoading: identitiesLoading } = useIdentities();
@@ -509,6 +513,7 @@ function AuthGate() {
   // keep rendering in this exact tree position (no unmount).
   if (location.pathname !== '/connect/app') {
     relayCeremonyActiveRef.current = false;
+    zeroProfileConnectCeremonyRef.current = false;
   }
   if (
     location.pathname === '/connect/app'
@@ -616,9 +621,18 @@ function AuthGate() {
   // Unlocked with no identities — show full-screen identity creation
   // This covers both first-time onboarding AND returning users with
   // no identities (e.g. after deleting all, or after a restore that
-  // didn't recover any).
+  // didn't recover any). When arriving on /connect/app with an active
+  // connect deep link (e.g. reload/reconnect after post-connectVault
+  // onboarding failure), bypass FirstIdentityGate so AppConnectPage can
+  // run its inline profile setup + ?st= storage handoff flow directly.
   const hasIdentities = identities && identities.length > 0;
-  if (!hasIdentities && !identitySkipped) {
+  const bypassFirstIdentityGateForConnectDeepLink =
+    location.pathname === '/connect/app'
+    && (zeroProfileConnectCeremonyRef.current || hasActiveConnectDeepLink());
+  if (bypassFirstIdentityGateForConnectDeepLink) {
+    zeroProfileConnectCeremonyRef.current = true;
+  }
+  if (!hasIdentities && !identitySkipped && !bypassFirstIdentityGateForConnectDeepLink) {
     return (
       <>
         {mountBackgroundServices && (

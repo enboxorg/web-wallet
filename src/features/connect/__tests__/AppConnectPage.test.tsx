@@ -67,6 +67,7 @@ const mocks = vi.hoisted(() => ({
   approveConnectRequest: vi.fn(),
   approveRedirectConnectRequest: vi.fn(),
   applyCrossDeviceGrants: vi.fn(),
+  clearRelayVerificationHandshake: vi.fn(),
   denyConnectRequest: vi.fn(),
   fetchConnectRequest: vi.fn(),
   navigateToRedirectReturn: vi.fn(),
@@ -177,6 +178,7 @@ vi.mock('../connect-kernel', async (importOriginal) => ({
   ...await importOriginal<typeof import('../connect-kernel')>(),
   approveConnectRequest: mocks.approveConnectRequest,
   approveRedirectConnectRequest: mocks.approveRedirectConnectRequest,
+  clearRelayVerificationHandshake: mocks.clearRelayVerificationHandshake,
   denyConnectRequest: mocks.denyConnectRequest,
   fetchConnectRequest: mocks.fetchConnectRequest,
   navigateToRedirectReturn: mocks.navigateToRedirectReturn,
@@ -3234,6 +3236,7 @@ describe('AppConnectPage', () => {
         initialRoute: `/connect/app?st=expiredRedirect123${DEEP_LINK_FRAGMENT}`,
       });
       const approveBtn = await screen.findByRole('button', { name: /approve/i });
+      await waitFor(() => expect(approveBtn).toBeEnabled());
       await waitFor(() => expect(fetchSpy).toHaveBeenCalledWith(
         'https://private-api.briand.app/api/onboarding/storage-handoff/expiredRedirect123',
         expect.anything(),
@@ -3245,7 +3248,7 @@ describe('AppConnectPage', () => {
       expect(mocks.approveRedirectConnectRequest).toHaveBeenCalledTimes(1);
       unmountRedirect();
 
-      // 2. direct_post (QR) mode with already-claimed ?st= handoff (clicked before probe resolves): probes first, skips /claim, connects!
+      // 2. direct_post (QR) mode with already-claimed ?st= handoff: probes first, skips /claim, connects!
       __resetDeepLinkSessionForTests();
       mocks.fetchConnectRequest.mockResolvedValue(connectRequest);
       mocks.startRelayVerificationHandshake.mockImplementation(() => Promise.resolve(makeVerificationHandshake()));
@@ -3253,12 +3256,89 @@ describe('AppConnectPage', () => {
       renderWithProviders(<AppConnectPage />, {
         initialRoute: `/connect/app?st=claimedQrHandoff12${DEEP_LINK_FRAGMENT}`,
       });
-      fireEvent.click(await screen.findByRole('button', { name: /approve/i }));
+      const qrApproveBtn = await screen.findByRole('button', { name: /approve/i });
+      await waitFor(() => expect(qrApproveBtn).toBeEnabled());
+      fireEvent.click(qrApproveBtn);
       expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
       await confirmMatchingSymbols();
       expect(await screen.findByText('Connected!')).toBeInTheDocument();
       expect(claimCalls).toEqual([]);
       expect(mocks.approveConnectRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('clears stale remoteStarter probe cache when ?st= expires between probe and Approve so retry connects instead of looping 404', async () => {
+    const sample2Grants = [
+      { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 },
+      { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', count: 1 },
+    ];
+    mocks.authState.firstTime = false;
+    mocks.identities = [{ did: { uri: 'did:dht:alice' }, metadata: { name: 'Alice' } }];
+    useAuthStore.setState({ initialized: true, firstTime: false, agent: mocks.agent as never });
+    const redirectRequest = {
+      ...connectRequest,
+      delegateDid: undefined,
+      reply: {
+        mode: 'redirect' as const,
+        callbackUrl: 'https://relay.example/connect/callback',
+        redirectUri: 'https://app.example/callback',
+      },
+    };
+    mocks.fetchConnectRequest.mockResolvedValue(redirectRequest);
+    mocks.approveRedirectConnectRequest.mockResolvedValue({
+      request: redirectRequest,
+      returnUrl: 'https://app.example/callback#response=ok',
+    });
+
+    let expiredMidSession = false;
+    let claimAttempts = 0;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/onboarding/storage-handoff/midSessionExpire12') && (!init?.method || init.method === 'GET')) {
+        if (expiredMidSession) return new Response('Not found', { status: 404 });
+        return new Response(JSON.stringify({
+          available: true,
+          claimed: false,
+          mintUrl: 'https://mint.enbox.id',
+          tokenCount: 2,
+          grants: sample2Grants,
+          expiresAt: '2026-12-01T00:00:00.000Z',
+        }), { status: 200 });
+      }
+      if (url.endsWith('/api/onboarding/storage-handoff/midSessionExpire12/claim') && init?.method === 'POST') {
+        claimAttempts += 1;
+        return new Response('Expired', { status: 404 });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    try {
+      setPageUrl(`?st=midSessionExpire12${DEEP_LINK_FRAGMENT}`);
+      renderWithProviders(<AppConnectPage />, {
+        initialRoute: `/connect/app?st=midSessionExpire12${DEEP_LINK_FRAGMENT}`,
+      });
+      expect(await screen.findByText('Cloud storage ready to add')).toBeInTheDocument();
+
+      // Handoff expires or is claimed in another tab BEFORE user taps Approve.
+      expiredMidSession = true;
+      const approve1 = screen.getByRole('button', { name: /approve/i });
+      await waitFor(() => expect(approve1).toBeEnabled());
+      fireEvent.click(approve1);
+
+      // Returns to 'request', clears stale badge + probe cache cleanly.
+      expect(await screen.findByRole('alert')).toHaveTextContent(/Could not claim your cloud storage handoff/i);
+      expect(screen.queryByText('Cloud storage ready to add')).not.toBeInTheDocument();
+      expect(claimAttempts).toBe(1);
+
+      // Second Approve re-probes, sees null, skips /claim, and connects cleanly!
+      const approve2 = screen.getByRole('button', { name: /approve/i });
+      await waitFor(() => expect(approve2).toBeEnabled());
+      fireEvent.click(approve2);
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(claimAttempts).toBe(1);
+      expect(mocks.approveRedirectConnectRequest).toHaveBeenCalledTimes(1);
     } finally {
       fetchSpy.mockRestore();
     }
@@ -3352,29 +3432,49 @@ describe('AppConnectPage', () => {
     });
 
     try {
-      // Part 1: direct_post vault-import failure returns cleanly to 'request' and succeeds on in-place retry!
+      // Part 1: direct_post vault-import failure returns cleanly to 'request',
+      // does NOT clear the memoized handshake (preventing 409 Conflict on ConnectRelayDO),
+      // and succeeds on in-place retry reusing walletEpk1!
+      mocks.startRelayVerificationHandshake.mockClear();
+      mocks.clearRelayVerificationHandshake.mockClear();
       setPageUrl(`?st=inPlaceQrRetry123${DEEP_LINK_FRAGMENT}`);
       const { unmount: unmountInPlace } = renderWithProviders(<AppConnectPage />, {
         initialRoute: `/connect/app?st=inPlaceQrRetry123${DEEP_LINK_FRAGMENT}`,
       });
       expect(await screen.findByText('Cloud storage ready to add')).toBeInTheDocument();
-      fireEvent.click(screen.getByRole('button', { name: /approve/i }));
+      const approveInPlace1 = screen.getByRole('button', { name: /approve/i });
+      await waitFor(() => expect(approveInPlace1).toBeEnabled());
+      fireEvent.click(approveInPlace1);
       expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
       await confirmMatchingSymbols();
 
-      // Returns cleanly to 'request' (NOT 'error'!) with error alert and handoff still ready.
+      // Returns cleanly to 'request' (NOT 'error'!) with error alert, handoff still ready,
+      // and clearRelayVerificationHandshake NOT called before Phase 1 succeeded!
       expect(await screen.findByRole('alert')).toHaveTextContent(/IndexedDB busy/i);
       expect(screen.getByText('Cloud storage ready to add')).toBeInTheDocument();
       expect(confirmCount).toBe(0);
       expect(mocks.approveConnectRequest).not.toHaveBeenCalled();
+      expect(mocks.clearRelayVerificationHandshake).not.toHaveBeenCalled();
+      expect(mocks.startRelayVerificationHandshake).toHaveBeenCalledTimes(1);
 
-      // Retry Approve in-place without reloading/unmounting -> fresh SAS handshake -> connects!
-      fireEvent.click(screen.getByRole('button', { name: /approve/i }));
-      expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
-      await confirmMatchingSymbols();
+      // Retry Approve in-place -> reuses already-verified walletEpk1 without re-posting
+      // a new handshake (avoiding ConnectRelayDO 409 Conflict) -> connects!
+      const approveInPlace2 = screen.getByRole('button', { name: /approve/i });
+      await waitFor(() => expect(approveInPlace2).toBeEnabled());
+      fireEvent.click(approveInPlace2);
       expect(await screen.findByText('Connected!')).toBeInTheDocument();
       expect(confirmCount).toBe(1);
-      expect(mocks.approveConnectRequest).toHaveBeenCalledTimes(1);
+      expect(mocks.startRelayVerificationHandshake).toHaveBeenCalledTimes(1);
+      expect(mocks.clearRelayVerificationHandshake).toHaveBeenCalledTimes(1);
+      expect(mocks.approveConnectRequest).toHaveBeenCalledWith(
+        'did:dht:alice',
+        connectRequest,
+        HANDSHAKE_KEY,
+        expect.any(Number),
+        existingAgent,
+        expect.any(Array),
+        expect.any(Object),
+      );
       unmountInPlace();
 
       // Part 2: Try Again (resetCeremonyForRetry) clears abandoned ?st= so a subsequent QR scan without ?st= does NOT claim it,
@@ -3404,9 +3504,10 @@ describe('AppConnectPage', () => {
       mocks.fetchConnectRequest.mockResolvedValueOnce(connectRequest);
       const fileInput2 = container.querySelector('input[type="file"]') as HTMLInputElement;
       fireEvent.change(fileInput2, { target: { files: [new File(['qr2'], 'qr2.png', { type: 'image/png' })] } });
-      expect(await screen.findByRole('button', { name: /approve/i })).toBeInTheDocument();
+      const approveQr2 = await screen.findByRole('button', { name: /approve/i });
+      await waitFor(() => expect(approveQr2).toBeEnabled());
       expect(screen.queryByText('Cloud storage ready to add')).not.toBeInTheDocument();
-      fireEvent.click(screen.getByRole('button', { name: /approve/i }));
+      fireEvent.click(approveQr2);
       expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
       await confirmMatchingSymbols();
       expect(await screen.findByText('Connected!')).toBeInTheDocument();
@@ -3423,7 +3524,9 @@ describe('AppConnectPage', () => {
       const freshInput = thirdContainer.querySelector('input[type="file"]') as HTMLInputElement;
       fireEvent.change(freshInput, { target: { files: [new File(['qr3'], 'qr3.png', { type: 'image/png' })] } });
       expect(await screen.findByText('Cloud storage ready to add')).toBeInTheDocument();
-      fireEvent.click(screen.getByRole('button', { name: /approve/i }));
+      const approveQr3 = screen.getByRole('button', { name: /approve/i });
+      await waitFor(() => expect(approveQr3).toBeEnabled());
+      fireEvent.click(approveQr3);
       expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
       await confirmMatchingSymbols();
       // Storage handoff #1 claimed (starterHandoffClaimedRef became true), then relay failed -> Try Again.
@@ -3439,7 +3542,9 @@ describe('AppConnectPage', () => {
       const retryInput = thirdContainer.querySelector('input[type="file"]') as HTMLInputElement;
       fireEvent.change(retryInput, { target: { files: [new File(['qr4'], 'qr4.png', { type: 'image/png' })] } });
       expect(await screen.findByText('Cloud storage ready to add')).toBeInTheDocument();
-      fireEvent.click(screen.getByRole('button', { name: /approve/i }));
+      const approveQr4 = screen.getByRole('button', { name: /approve/i });
+      await waitFor(() => expect(approveQr4).toBeEnabled());
+      fireEvent.click(approveQr4);
       expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
       await confirmMatchingSymbols();
       expect(await screen.findByText('Connected!')).toBeInTheDocument();

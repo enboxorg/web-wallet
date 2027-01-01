@@ -922,4 +922,73 @@ describe('starter-storage-handoff', () => {
       }),
     ).rejects.toThrow(/does not include storage tokens for all selected cloud nodes/i);
   });
+
+  it('supports separate owner dwnEndpoints and agentDwnEndpoints without registering ownerDid on agent-only nodes', async () => {
+    const refreshIdentityRouting = vi.fn(async () => {});
+    const agent = {
+      agentDid: { uri: 'did:dht:agent-separate' },
+      sync: { refreshIdentityRouting },
+    } as any;
+
+    vi.mocked(getVaultSummary).mockResolvedValue({
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokensByAudience: {
+        'dwn-cf-east': {
+          audience: 'dwn-cf-east',
+          count: 2,
+          byUnit: { [STORAGE_UNIT_1GB_1YR]: 1, [STORAGE_UNIT_50MB_1YR]: 1 },
+          totalBytes: 1024 ** 3 + 50 * 1024 * 1024,
+        },
+      },
+      serviceTokensByUnit: {
+        'dwn-cf-east': { [STORAGE_UNIT_1GB_1YR]: 1, [STORAGE_UNIT_50MB_1YR]: 1 },
+      },
+      totalServiceTokenCount: 2,
+      expiredServiceTokenCount: 0,
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'https://custom.dwn.example/info') {
+        return new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 });
+      }
+      if (url === 'https://cf-east.dwn.enbox.id/info') {
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: 'dwn-cf-east',
+            issuerUrls: ['https://mint.enbox.id'],
+            units: [
+              { unit: STORAGE_UNIT_1GB_1YR, bytes: 1024 ** 3, durationSeconds: 31_536_000 },
+              { unit: STORAGE_UNIT_50MB_1YR, bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+            ],
+          },
+        }), { status: 200 });
+      }
+      return new Response('missing', { status: 404 });
+    });
+
+    const result = await applyHeldStorageTokensToExistingWallet(agent, {
+      ownerDid: 'did:dht:owner-custom-node',
+      dwnEndpoints: ['https://custom.dwn.example'],
+      agentDwnEndpoints: ['https://cf-east.dwn.enbox.id'],
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(result.errors).toEqual([]);
+    expect(result.appliedOwner).toEqual([]);
+    expect(result.appliedAgent).toHaveLength(1);
+    expect(result.appliedAgent[0]).toMatchObject({
+      endpoint: 'https://cf-east.dwn.enbox.id',
+      did: 'did:dht:agent-separate',
+      unit: STORAGE_UNIT_50MB_1YR,
+    });
+    expect(redeemStorageTokenForDid).toHaveBeenCalledTimes(1);
+    expect(redeemStorageTokenForDid).toHaveBeenCalledWith(agent, expect.objectContaining({
+      did: 'did:dht:agent-separate',
+      endpoint: 'https://cf-east.dwn.enbox.id',
+      preferredUnit: STORAGE_UNIT_50MB_1YR,
+      strictUnit: true,
+    }));
+  });
 });
