@@ -228,6 +228,8 @@ export interface CreateIdentityParams {
   storageBlocksPerEndpoint?: number;
   serverInfoByEndpoint?: Record<string, ServerInfo>;
   acceptedTermsHashesByEndpoint?: Record<string, string>;
+  signal?: AbortSignal;
+  onStatus?: (message: string) => void;
 }
 
 /** Validate gates (supported method, ToS hash, valid blindToken, credits) before identity.create. */
@@ -352,6 +354,9 @@ export function createIdentityEffect(params: CreateIdentityParams) {
       catch : sdkError('identity.validateDwnEndpoints'),
     });
     const resolvedServerInfo = yield* preflightIdentityCreationGatesEffect(dwnEndpoints, params);
+    if (params.signal?.aborted) {
+      return yield* Effect.fail(new DOMException('Registration cancelled.', 'AbortError'));
+    }
     // 1. Create the DID + identity
     const identity = yield* Effect.tryPromise({
       try: () =>
@@ -405,10 +410,13 @@ export function createIdentityEffect(params: CreateIdentityParams) {
         ...(params.acceptedTermsHashesByEndpoint
           ? { acceptedTermsHashesByEndpoint: params.acceptedTermsHashesByEndpoint }
           : {}),
+        ...(params.signal ? { signal: params.signal } : {}),
+        ...(params.onStatus ? { onStatus: params.onStatus } : {}),
       };
       yield* Object.keys(regOptions).length > 0
         ? ensureRegistrationEffect(dwnEndpoints, [did], regOptions)
         : ensureRegistrationEffect(dwnEndpoints, [did]);
+      params.onStatus?.('Setting up your profile...');
 
       // 3. Install modules locally before writing records. Remote propagation
       //    is handled by sync through replicated admission dependencies.
@@ -715,6 +723,8 @@ export interface UpdateDwnEndpointsParams {
   endpoints: string[];
   serverInfoByEndpoint?: Record<string, ServerInfo>;
   acceptedTermsHashesByEndpoint?: Record<string, string>;
+  signal?: AbortSignal;
+  onStatus?: (message: string) => void;
 }
 
 export async function updateDwnEndpoints(
@@ -740,6 +750,8 @@ export function updateDwnEndpointsEffect(params: UpdateDwnEndpointsParams) {
       ...(params.acceptedTermsHashesByEndpoint
         ? { acceptedTermsHashesByEndpoint: params.acceptedTermsHashesByEndpoint }
         : {}),
+      ...(params.signal ? { signal: params.signal } : {}),
+      ...(params.onStatus ? { onStatus: params.onStatus } : {}),
     };
     // Registration is idempotent and must complete before the DID document is
     // published. Do not subtract endpoints using an ordinary resolver-cache

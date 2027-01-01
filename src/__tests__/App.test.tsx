@@ -7,6 +7,8 @@ import { MemoryRouter } from 'react-router';
 import App from '../App';
 import type { WalletRestoreOptions } from '@/enbox/types';
 import { markJustOnboarded } from '@/lib/auto-identity';
+import { POW_REGISTRATION_STATUS } from '@/enbox/registration';
+import { POW_PROGRESS_DETAIL } from '@/features/connect/connect-progress';
 import { useAuthStore } from '@/stores/auth-store';
 
 const mocks = vi.hoisted(() => ({
@@ -439,6 +441,54 @@ describe('App auth restore flow', () => {
       await waitFor(() => {
         expect(screen.queryByRole('alert')).not.toBeInTheDocument();
       });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('shows PoW verification progress and lets the user cancel during standalone wallet setup', async () => {
+    const user = userEvent.setup();
+    const mockAgent = { agentDid: { uri: 'did:dht:agent' } } as never;
+    let observedSignal: AbortSignal | undefined;
+
+    mocks.authState.firstTime = true;
+    mocks.authState.dwnEndpoints = ['https://tos.example'];
+    mocks.connect.mockImplementation(async () => {
+      mocks.authState.unlocked = true;
+      mocks.authState.firstTime = false;
+      mocks.authState.agent = mockAgent;
+      useAuthStore.setState({ agent: mockAgent });
+      return 'seed phrase';
+    });
+    mocks.applyOnboardingStorageFunding.mockImplementation((params: {
+      signal?: AbortSignal;
+      onStatus?: (message: string) => void;
+    }) => {
+      observedSignal = params.signal;
+      params.onStatus?.(POW_REGISTRATION_STATUS);
+      return new Promise<undefined>((_resolve, reject) => {
+        params.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Registration cancelled.', 'AbortError'));
+        }, { once: true });
+      });
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 }),
+    );
+    try {
+      renderApp();
+      await user.click(screen.getByRole('button', { name: 'Complete ToS setup' }));
+
+      expect(await screen.findByText(POW_REGISTRATION_STATUS)).toBeInTheDocument();
+      expect(screen.getByText(POW_PROGRESS_DETAIL)).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Cancel' }));
+
+      expect(observedSignal?.aborted).toBe(true);
+      // Cancelling clears auto-identity onboarding and drops cleanly into interactive profile setup.
+      expect(await screen.findByRole('button', { name: 'Create first identity' })).toBeInTheDocument();
+      expect(mocks.autoCreateIdentity).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
     }

@@ -28,6 +28,11 @@ import {
   claimInviteForShortfall,
   detectBlindTokenEndpoints,
 } from '@/features/connect/starter-storage-handoff';
+import {
+  isRegistrationCancelledError,
+  POW_REGISTRATION_STATUS,
+} from '@/enbox/registration';
+import { POW_PROGRESS_DETAIL } from '@/features/connect/connect-progress';
 import { getVaultSummary, type BlindTokenVaultSummary } from '@/enbox/blind-token-vault';
 import type { InvitePreview } from '@/lib/blind-tokens';
 import { evaluateCreditNeeds } from '@/lib/dwn-gate';
@@ -88,10 +93,12 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
   const createIdentity = useCreateIdentity();
   const [isCreating, setIsCreating] = useState(false);
   const [autoMode, setAutoMode] = useState(() => consumeJustOnboarded());
+  const [autoStatusMessage, setAutoStatusMessage] = useState('Setting up your profile...');
   const [vaultSummary, setVaultSummary] = useState<BlindTokenVaultSummary | null>(null);
   const [inviteCode, setInviteCode] = useState('');
   const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
   const autoStartedRef = useRef(false);
+  const autoAbortRef = useRef<AbortController | null>(null);
 
   const seed = agent?.agentDid?.uri ?? 'default-seed';
   const gates = useDwnEndpointGates(dwnEndpoints, { enabled: !autoMode });
@@ -115,24 +122,32 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
   useEffect(() => {
     if (!autoMode || !agent || autoStartedRef.current) return;
     autoStartedRef.current = true;
+    const abortController = new AbortController();
+    autoAbortRef.current = abortController;
     const storageBlocksPerEndpoint = consumePendingInitialStorageBlocks();
     const pendingCtx = consumePendingRegistrationContext();
     const opts = {
       ...(storageBlocksPerEndpoint ? { storageBlocksPerEndpoint } : {}),
       ...(pendingCtx?.serverInfoByEndpoint ? { serverInfoByEndpoint: pendingCtx.serverInfoByEndpoint } : {}),
       ...(pendingCtx?.acceptedTermsHashesByEndpoint ? { acceptedTermsHashesByEndpoint: pendingCtx.acceptedTermsHashesByEndpoint } : {}),
+      signal: abortController.signal,
+      onStatus: setAutoStatusMessage,
     };
-    const creation = Object.keys(opts).length > 0
-      ? autoCreateIdentity(agent, dwnEndpoints, opts)
-      : autoCreateIdentity(agent, dwnEndpoints);
-    creation
+    autoCreateIdentity(agent, dwnEndpoints, opts)
       .then(() => { queryClient.invalidateQueries({ queryKey: queryKeys.identities.all }); onDone(); })
       .catch((err) => {
-        console.warn('Auto identity creation failed:', err);
-        toast.error('We could not set up your profile automatically — create it below.');
+        if (isRegistrationCancelledError(err)) {
+          toast.info('Profile setup cancelled — you can create your profile below.');
+        } else {
+          console.warn('Auto identity creation failed:', err);
+          toast.error('We could not set up your profile automatically — create it below.');
+        }
         setAutoMode(false);
       })
-      .finally(() => { clearJustOnboarded(); });
+      .finally(() => {
+        if (autoAbortRef.current === abortController) autoAbortRef.current = null;
+        clearJustOnboarded();
+      });
   }, [autoMode, agent, dwnEndpoints, onDone]);
 
   const handleCreate = useCallback(
@@ -165,7 +180,24 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
     [agent, createIdentity, gates, inviteCode, invitePreview, onDone, vaultSummary],
   );
 
-  if (autoMode) return <Loader message="Setting up your profile..." fullScreen />;
+  if (autoMode) {
+    return (
+      <Loader
+        message={autoStatusMessage}
+        detail={autoStatusMessage === POW_REGISTRATION_STATUS ? POW_PROGRESS_DETAIL : undefined}
+        action={(
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => autoAbortRef.current?.abort(new DOMException('Registration cancelled.', 'AbortError'))}
+          >
+            Cancel
+          </Button>
+        )}
+        fullScreen
+      />
+    );
+  }
   const creditBlock = creditNeeds.incompatibleMintMessage ?? creditNeeds.priceUnavailableMessage;
   const gateAlert = gates.blockingMessage ?? creditBlock;
   const retryableEntries = gates.entries.filter((e) => e.status === 'unreachable' || e.blindTariffStatus === 'unavailable');
@@ -282,6 +314,11 @@ function AuthGate() {
   const [showRestore, setShowRestore] = useState(false);
   const [forgotPin, setForgotPin] = useState(false);
   const [setupFinalizingMessage, setSetupFinalizingMessage] = useState<string | null>(null);
+  const setupAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => {
+    setupAbortRef.current?.abort(new DOMException('Registration cancelled.', 'AbortError'));
+  }, []);
   // Allow user to skip identity creation and go straight to the app
   const [identitySkipped, setIdentitySkipped] = useState(false);
   const [authUiError, setAuthUiError] = useState<string | null>(null);
@@ -314,22 +351,32 @@ function AuthGate() {
   const handleSetup = useCallback(
     async (pin: string, dwnEndpoints: string[], inviteCode?: string, registrationContext?: WelcomeSetupRegistrationContext) => {
       setAuthUiError(null);
+      const abortController = new AbortController();
+      setupAbortRef.current = abortController;
       setSetupFinalizingMessage(inviteCode ? 'Applying storage invite...' : 'Setting up your wallet...');
       try {
         const recoveryPhrase = await connect(pin, dwnEndpoints);
         if (recoveryPhrase) setPhrase(recoveryPhrase);
+        if (abortController.signal.aborted) {
+          throw new DOMException('Registration cancelled.', 'AbortError');
+        }
         const liveAgent = useAuthStore.getState().agent;
         if (inviteCode && !liveAgent) {
           throw new Error('Wallet was created, but applying your storage invite requires an unlocked agent.');
         }
         if (liveAgent) {
-          const blindEndpoints = registrationContext?.blindEndpoints ?? await detectBlindTokenEndpoints(dwnEndpoints);
+          const blindEndpoints = registrationContext?.blindEndpoints ?? await detectBlindTokenEndpoints(dwnEndpoints, undefined, abortController.signal);
+          if (abortController.signal.aborted) {
+            throw new DOMException('Registration cancelled.', 'AbortError');
+          }
           const identityBlocks = await applyOnboardingStorageFunding({
             agent: liveAgent, dwnEndpoints, blindEndpointsCount: blindEndpoints.length, blindEndpoints,
             creditsPerBlockRound: registrationContext?.creditsPerBlockRound,
             funding: inviteCode ? { source: 'invite', inviteCode } : { source: 'none' },
             ...(registrationContext?.serverInfoByEndpoint ? { serverInfoByEndpoint: registrationContext.serverInfoByEndpoint } : {}),
             ...(registrationContext?.acceptedTermsHashesByEndpoint ? { acceptedTermsHashesByEndpoint: registrationContext.acceptedTermsHashesByEndpoint } : {}),
+            signal: abortController.signal,
+            onStatus: setSetupFinalizingMessage,
           });
           setPendingInitialStorageBlocks(inviteCode ? (identityBlocks ?? 0) : 0);
           setPendingRegistrationContext(registrationContext ?? null);
@@ -339,11 +386,15 @@ function AuthGate() {
         }
         return recoveryPhrase;
       } catch (err) {
-        if (inviteCode || useAuthStore.getState().agent !== null) {
+        if (isRegistrationCancelledError(err)) {
+          clearJustOnboarded();
+          toast.info('Server verification cancelled.');
+        } else if (inviteCode || useAuthStore.getState().agent !== null) {
           toast.error(err instanceof Error ? err.message : (inviteCode ? 'Failed to apply storage invite.' : 'Failed to finish wallet setup.'));
         }
         throw err;
       } finally {
+        if (setupAbortRef.current === abortController) setupAbortRef.current = null;
         setSetupFinalizingMessage(null);
       }
     },
@@ -507,7 +558,22 @@ function AuthGate() {
   }
 
   if (setupFinalizingMessage) {
-    return <Loader message={setupFinalizingMessage} fullScreen />;
+    return (
+      <Loader
+        message={setupFinalizingMessage}
+        detail={setupFinalizingMessage === POW_REGISTRATION_STATUS ? POW_PROGRESS_DETAIL : undefined}
+        action={(
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => setupAbortRef.current?.abort(new DOMException('Registration cancelled.', 'AbortError'))}
+          >
+            Cancel
+          </Button>
+        )}
+        fullScreen
+      />
+    );
   }
 
   const mountBackgroundServices = location.pathname !== '/connect/app';

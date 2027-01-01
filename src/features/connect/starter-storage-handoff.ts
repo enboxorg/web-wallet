@@ -249,13 +249,27 @@ export async function registerAgentDidForOnboarding(params: {
   totalBlocksPerEndpoint?: number;
   serverInfoByEndpoint?: Record<string, ServerInfo>;
   acceptedTermsHashesByEndpoint?: Record<string, string>;
+  signal?: AbortSignal;
+  onStatus?: (message: string) => void;
 }): Promise<number | undefined> {
-  const { agent, dwnEndpoints, blindEndpointsCount, blindEndpoints, totalBlocksPerEndpoint, serverInfoByEndpoint, acceptedTermsHashesByEndpoint } = params;
+  const {
+    agent,
+    dwnEndpoints,
+    blindEndpointsCount,
+    blindEndpoints,
+    totalBlocksPerEndpoint,
+    serverInfoByEndpoint,
+    acceptedTermsHashesByEndpoint,
+    signal,
+    onStatus,
+  } = params;
   if (dwnEndpoints.length === 0 || !agent.agentDid?.uri || typeof agent.rpc?.getServerInfo !== 'function') return totalBlocksPerEndpoint;
 
   const baseOptions: RegistrationExecutionOptions = {
     ...(serverInfoByEndpoint ? { serverInfoByEndpoint } : {}),
     ...(acceptedTermsHashesByEndpoint ? { acceptedTermsHashesByEndpoint } : {}),
+    ...(signal ? { signal } : {}),
+    ...(onStatus ? { onStatus } : {}),
   };
   const register = async (eps: string[], extra?: RegistrationExecutionOptions) => {
     const opts = { ...baseOptions, ...extra };
@@ -286,6 +300,7 @@ export async function applyOnboardingStorageFunding(params: {
   funding: OnboardingStorageFundingInput;
   serverInfoByEndpoint?: Record<string, ServerInfo>;
   acceptedTermsHashesByEndpoint?: Record<string, string>;
+  signal?: AbortSignal;
   onStatus?: (message: string) => void;
 }): Promise<number | undefined> {
   const { agent, blindEndpointsCount, funding, onStatus } = params;

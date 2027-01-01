@@ -4,7 +4,8 @@ import { Effect } from 'effect';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import DWebConnectPage from '../DWebConnectPage';
-import { SLOW_APPROVAL_HINT } from '../connect-progress';
+import { POW_PROGRESS_DETAIL, SLOW_APPROVAL_HINT } from '../connect-progress';
+import { POW_REGISTRATION_STATUS } from '@/enbox/registration';
 import { useAuthStore } from '@/stores/auth-store';
 
 /** The wallet approves for 7 days unless the owner picks another duration. */
@@ -1595,6 +1596,71 @@ describe('DWebConnectPage', () => {
       expect(screen.queryByText(/50 MiB/i)).not.toBeInTheDocument();
     } finally {
       mocks.dwnEndpoints = ['https://dwn.example'];
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('shows proof-of-work progress copy instead of the slow-storage hint and lets the user cancel', async () => {
+    mocks.firstTime = true;
+    useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
+    mocks.createPasskeyVault.mockImplementation(
+      async (activate: (password: string) => Promise<void>) => activate('wrapped-vault-password'),
+    );
+    mocks.connectVault.mockImplementation(async () => {
+      useAuthStore.setState({ agent: mocks.agent as never, firstTime: false });
+      return 'recovery phrase words';
+    });
+
+    let observedSignal: AbortSignal | undefined;
+    mocks.ensureRegistrationForDids.mockImplementation((_agent, _eps, _dids, options) => {
+      observedSignal = options?.signal;
+      options?.onStatus?.(POW_REGISTRATION_STATUS);
+      return new Promise<void>((_resolve, reject) => {
+        options?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Registration cancelled.', 'AbortError'));
+        }, { once: true });
+      });
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ registrationRequirements: ['proof-of-work-sha256-v0'] }), { status: 200 }),
+    );
+    try {
+      render(<DWebConnectPage />);
+      const createBtn = await screen.findByRole('button', { name: /create wallet & connect/i });
+      await waitFor(() => expect(fetchSpy).toHaveBeenCalled());
+      await waitFor(() => expect(createBtn).toBeEnabled());
+
+      vi.useFakeTimers();
+      try {
+        fireEvent.click(createBtn);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+
+        expect(screen.getByText(POW_REGISTRATION_STATUS)).toBeInTheDocument();
+        expect(screen.getByText(POW_PROGRESS_DETAIL)).toBeInTheDocument();
+
+        // Even past the 5s slow-storage threshold, PoW shows active PoW copy rather than "waiting on your storage server".
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(6_000);
+        });
+        expect(screen.queryByText(SLOW_APPROVAL_HINT)).not.toBeInTheDocument();
+        expect(screen.getByText(POW_PROGRESS_DETAIL)).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+
+        expect(observedSignal?.aborted).toBe(true);
+        expect(screen.getByText('Server verification cancelled.')).toBeInTheDocument();
+        expect(mocks.autoCreateIdentity).not.toHaveBeenCalled();
+        expect(mocks.approvePopupConnectRequest).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
       fetchSpy.mockRestore();
     }
   });

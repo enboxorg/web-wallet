@@ -4,10 +4,18 @@ import { DwnRegistrar } from '@enbox/dwn-clients';
 
 import {
   checkBlindTokenTenantStatus,
+  DEFAULT_POW_REGISTRATION_TIMEOUT_MS,
   ensureRegistrationEffect,
+  isRegistrationCancelledError,
   parseValidatedQuotaResponse,
+  POW_REGISTRATION_STATUS,
   type RegistrationExecutionOptions,
 } from '../registration';
+import {
+  DEFAULT_NETWORK_POLICY_OPTIONS,
+  makeNetworkPolicy,
+  NetworkPolicy,
+} from '../effect/network-policy';
 import { countAvailableCreditsForEndpoint } from '../blind-token-vault';
 import { runEnboxPromise } from '../effect/runtime';
 import {
@@ -111,7 +119,11 @@ describe('ensureRegistrationEffect', () => {
 
     expect(agent.identity.list).not.toHaveBeenCalled();
     expect(agent.rpc.getServerInfo).toHaveBeenCalledWith('https://dwn.example');
-    const powOpts = { serverInfo: { registrationRequirements: ['proof-of-work-sha256-v0'] }, requireTermsOfService: false };
+    const powOpts = {
+      serverInfo: { registrationRequirements: ['proof-of-work-sha256-v0'] },
+      requireTermsOfService: false,
+      signal: expect.any(AbortSignal),
+    };
     expect(DwnRegistrar.registerTenant).toHaveBeenCalledWith('https://dwn.example', 'did:dht:agent', powOpts);
     expect(DwnRegistrar.registerTenant).toHaveBeenCalledWith('https://dwn.example', 'did:dht:owner', powOpts);
     expect(DwnRegistrar.registerTenant).toHaveBeenCalledWith('https://dwn.example', 'did:dht:bob', powOpts);
@@ -934,6 +946,115 @@ describe('ensureRegistrationEffect', () => {
     await expect(pow1).rejects.toThrow();
     await expect(pow2).resolves.toEqual({ failed: 0, succeeded: 1 });
     expect(seenPow).toEqual([hashA, hashB]);
+  });
+
+  it('uses a dedicated generous PoW timeout independent of the 15s network policy and notifies onStatus', async () => {
+    expect(DEFAULT_NETWORK_POLICY_OPTIONS.timeout).toBe('15 seconds');
+    expect(DEFAULT_POW_REGISTRATION_TIMEOUT_MS).toBe(120_000);
+
+    const agent = createAgent();
+    const tokenStore = createTokenStore();
+    const statuses: string[] = [];
+    let observedSignal: AbortSignal | undefined;
+
+    vi.mocked(DwnRegistrar.registerTenant).mockImplementation(async (_ep, _did, opts) => {
+      observedSignal = (opts as { signal?: AbortSignal } | undefined)?.signal;
+      await new Promise((resolve) => setTimeout(resolve, 35));
+    });
+
+    // Even with a tiny 10ms NetworkPolicy timeout, PoW registration must use its
+    // own timeout budget instead of being cut off by withNetworkPolicy.
+    const tightPolicyLayer = Layer.succeed(NetworkPolicy, makeNetworkPolicy({ timeout: '10 millis' }));
+    await expect(runEnboxPromise(
+      ensureRegistrationEffect(
+        ['https://pow-slow.example'],
+        ['did:dht:agent'],
+        {
+          serverInfoByEndpoint: { 'https://pow-slow.example': { registrationRequirements: ['proof-of-work-sha256-v0'] } as never },
+          powTimeoutMs: 500,
+          onStatus: (msg) => { statuses.push(msg); },
+        },
+      ).pipe(
+        Effect.provide(Layer.mergeAll(currentAgentLayer(agent), tokenStore.layer, tightPolicyLayer)),
+      ),
+    )).resolves.toEqual({ failed: 0, succeeded: 1 });
+
+    expect(statuses).toEqual([POW_REGISTRATION_STATUS]);
+    expect(observedSignal).toBeInstanceOf(AbortSignal);
+    expect(observedSignal?.aborted).toBe(false);
+  });
+
+  it('aborts the PoW AbortSignal without retrying when powTimeoutMs elapses', async () => {
+    const agent = createAgent();
+    const tokenStore = createTokenStore();
+    let observedSignal: AbortSignal | undefined;
+
+    vi.mocked(DwnRegistrar.registerTenant).mockImplementation((_ep, _did, opts) => {
+      observedSignal = (opts as { signal?: AbortSignal } | undefined)?.signal;
+      return new Promise<void>((_resolve, reject) => {
+        observedSignal?.addEventListener('abort', () => {
+          reject(observedSignal?.reason ?? new DOMException('Timed out', 'TimeoutError'));
+        }, { once: true });
+      });
+    });
+
+    let caught: unknown;
+    try {
+      await runWithAgentAndStore(agent, tokenStore, ['https://pow-timeout.example'], ['did:dht:agent'], {
+        serverInfoByEndpoint: { 'https://pow-timeout.example': { registrationRequirements: ['proof-of-work-sha256-v0'] } as never },
+        powTimeoutMs: 25,
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(DwnRegistrar.registerTenant).toHaveBeenCalledTimes(1);
+    expect(observedSignal?.aborted).toBe(true);
+    expect(isRegistrationCancelledError(caught)).toBe(false);
+    const err = caught as Error & { cause?: { failures?: Array<{ message?: string }> } };
+    expect(err.cause?.failures?.[0]?.message).toMatch(/Proof-of-work registration.*timed out/i);
+  });
+
+  it('propagates user cancellation via signal immediately and stops registering remaining DIDs', async () => {
+    const agent = createAgent();
+    const tokenStore = createTokenStore();
+    const controller = new AbortController();
+    let observedSignal: AbortSignal | undefined;
+
+    vi.mocked(DwnRegistrar.registerTenant).mockImplementation((_ep, _did, opts) => {
+      observedSignal = (opts as { signal?: AbortSignal } | undefined)?.signal;
+      return new Promise<void>((_resolve, reject) => {
+        observedSignal?.addEventListener('abort', () => {
+          reject(observedSignal?.reason ?? new DOMException('Registration cancelled.', 'AbortError'));
+        }, { once: true });
+      });
+    });
+
+    const pending = runWithAgentAndStore(
+      agent,
+      tokenStore,
+      ['https://pow-cancel.example'],
+      ['did:dht:agent', 'did:dht:alice'],
+      {
+        serverInfoByEndpoint: { 'https://pow-cancel.example': { registrationRequirements: ['proof-of-work-sha256-v0'] } as never },
+        signal: controller.signal,
+      },
+    );
+
+    await vi.waitFor(() => expect(DwnRegistrar.registerTenant).toHaveBeenCalledTimes(1));
+    controller.abort(new DOMException('Registration cancelled.', 'AbortError'));
+
+    let caught: unknown;
+    try {
+      await pending;
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(observedSignal?.aborted).toBe(true);
+    expect(DwnRegistrar.registerTenant).toHaveBeenCalledTimes(1);
+    expect(isRegistrationCancelledError(caught)).toBe(true);
+    expect((caught as Error).message).toBe('Registration cancelled.');
   });
 
   it('persists pending registration tokens across reload, reconciles lost 502 to 0 remaining credits, retries 503 with same token, handles 409 reservation, and enforces bounded paid timeout', async () => {

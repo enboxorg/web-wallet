@@ -109,6 +109,8 @@ export async function autoCreateIdentity(
     storageBlocksPerEndpoint?: number;
     serverInfoByEndpoint?: Record<string, ServerInfo>;
     acceptedTermsHashesByEndpoint?: Record<string, string>;
+    signal?: AbortSignal;
+    onStatus?: (message: string) => void;
   },
 ) {
   const seed = agent.agentDid.uri;
@@ -126,5 +128,7 @@ export async function autoCreateIdentity(
     ...(options?.acceptedTermsHashesByEndpoint
       ? { acceptedTermsHashesByEndpoint: options.acceptedTermsHashesByEndpoint }
       : {}),
+    ...(options?.signal ? { signal: options.signal } : {}),
+    ...(options?.onStatus ? { onStatus: options.onStatus } : {}),
   });
 }
