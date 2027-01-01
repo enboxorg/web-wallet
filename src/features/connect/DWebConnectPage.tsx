@@ -4,6 +4,7 @@ import { Globe, Check, AlertCircle, Fingerprint } from 'lucide-react';
 import { WalletPostMessageTransport } from '@enbox/browser';
 import type { ConnectPermissionRequest, ConnectRequest } from '@enbox/connect';
 
+import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Loader } from '@/components/ui/Loader';
 import { NetworkOptionsDisclosure } from '@/components/ui/DwnEndpointEditor';
@@ -90,11 +91,12 @@ import {
 import type { InvitePreview } from '@/lib/blind-tokens';
 import {
   applyOnboardingStorageFunding,
-  claimOpenerStarterCredits,
+  applyStarterClaimToExistingWallet,
+  claimOpenerStarterStorage,
   isMatchingValidInvitePreview,
-  probeOpenerStarterCredits,
+  probeOpenerStarterStorage,
   validateStarterInviteCode,
-  type OpenerStarterAvailability,
+  type OpenerStarterStorageAvailability,
 } from './starter-storage-handoff';
 import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 import { hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
@@ -145,7 +147,8 @@ export default function DWebConnectPage() {
   const [onboardError, setOnboardError] = useState<string | null>(null);
   const [onboardBusy, setOnboardBusy] = useState(false);
   const onboardAbortRef = useRef<AbortController | null>(null);
-  const [openerStarter, setOpenerStarter] = useState<OpenerStarterAvailability | null>(null);
+  const openerStarterClaimedRef = useRef(false);
+  const [openerStarter, setOpenerStarter] = useState<OpenerStarterStorageAvailability | null>(null);
   const [openerProbeCheckedKey, setOpenerProbeCheckedKey] = useState<string | null>(null);
   const [starterInviteCode, setStarterInviteCode] = useState('');
   const [starterInvitePreview, setStarterInvitePreview] = useState<InvitePreview | null>(null);
@@ -358,6 +361,26 @@ export default function DWebConnectPage() {
         throw new Error('This profile uses an ID type the app does not support.');
       }
 
+      if (openerStarter && origin && !openerStarterClaimedRef.current && !isRefresh) {
+        openerStarterClaimedRef.current = true;
+        try {
+          setStatusMessage('Importing cloud storage tokens...');
+          const claim = await claimOpenerStarterStorage(origin, openerStarter.summary.nodeCount || 2);
+          const profileEndpoints = await liveAgent.identity
+            .getDwnEndpoints({ didUri: approveAsDid })
+            .catch(() => defaultDwnEndpoints);
+          await applyStarterClaimToExistingWallet(liveAgent, {
+            claim,
+            ownerDid: approveAsDid,
+            dwnEndpoints: profileEndpoints.length > 0 ? profileEndpoints : defaultDwnEndpoints,
+            onStatus: setStatusMessage,
+          });
+          setOpenerStarter(null);
+        } catch (storageErr) {
+          console.warn('Failed to apply opener starter storage during popup connect:', storageErr);
+        }
+      }
+
       // The agent ceremony owns module preparation end to end:
       // install, explicitly approved definition replacement, encryption
       // upgrades, and fail-closed remote verification across reachable owner
@@ -449,7 +472,6 @@ export default function DWebConnectPage() {
   type OnboardingFundingBase = {
     endpoints: string[];
     blindEndpoints: string[];
-    creditsPerBlockRound: number;
     registrationOptions?: { serverInfoByEndpoint?: Record<string, any>; acceptedTermsHashesByEndpoint?: Record<string, string> };
   };
 
@@ -466,25 +488,28 @@ export default function DWebConnectPage() {
     const { snapshot, registrationOptions } = verified;
     const base: OnboardingFundingBase = {
       endpoints: snapshot.confirmedEndpoints,
-      blindEndpoints: snapshot.creditEndpoints,
-      creditsPerBlockRound: snapshot.requiredCredits,
+      blindEndpoints: snapshot.blindEndpoints,
       registrationOptions,
     };
-    const resolvedBlindEndpoints = snapshot.creditEndpoints;
+    const resolvedBlindEndpoints = snapshot.blindEndpoints;
     if (resolvedBlindEndpoints.length === 0) return { ...base, source: 'none', blindEndpointsCount: 0 };
 
     let resolvedOpenerStarter = openerStarter;
     const probeKey = `${origin}|${resolvedBlindEndpoints.length}`;
     if (!resolvedOpenerStarter && origin && openerProbeCheckedKey !== probeKey) {
-      resolvedOpenerStarter = await probeOpenerStarterCredits(origin, resolvedBlindEndpoints.length);
+      resolvedOpenerStarter = await probeOpenerStarterStorage(origin, resolvedBlindEndpoints.length);
       setOpenerStarter(resolvedOpenerStarter);
       setOpenerProbeCheckedKey(probeKey);
     }
-    if (snapshot.priceUnavailableMessage) throw new Error(snapshot.priceUnavailableMessage);
     if (resolvedOpenerStarter && origin) return { ...base, source: 'opener', blindEndpointsCount: resolvedBlindEndpoints.length };
     if (snapshot.incompatibleMintMessage) throw new Error(snapshot.incompatibleMintMessage);
     try {
-      const validated = await validateStarterInviteCode({ inviteCode: starterInviteCode, blindEndpointsCount: snapshot.requiredCredits, cachedPreview: starterInvitePreview });
+      const validated = await validateStarterInviteCode({
+        inviteCode: starterInviteCode,
+        blindDescriptors: snapshot.blindDescriptors,
+        requiredEndpoints: snapshot.blindEndpoints,
+        cachedPreview: starterInvitePreview,
+      });
       setStarterInvitePreview(validated.preview);
       return { ...base, source: 'manual', inviteCode: validated.inviteCode, blindEndpointsCount: resolvedBlindEndpoints.length };
     } catch (err) { setStarterInvitePreview(null); throw err; }
@@ -519,20 +544,21 @@ export default function DWebConnectPage() {
 
       let storageFunding: Parameters<typeof applyOnboardingStorageFunding>[0]['funding'] = { source: 'none' };
       if (funding.source === 'opener') {
-        setStatusMessage('Adding storage credits...');
-        const claim = await claimOpenerStarterCredits(origin, funding.blindEndpointsCount);
+        setStatusMessage('Importing cloud storage tokens...');
+        const claim = await claimOpenerStarterStorage(origin, funding.blindEndpointsCount);
+        openerStarterClaimedRef.current = true;
+        setOpenerStarter(null);
         storageFunding = { source: 'tokens', claim };
       } else if (funding.source === 'manual') {
         storageFunding = { source: 'invite', inviteCode: funding.inviteCode };
       }
-      // Do not abort between claimOpenerStarterCredits and applyOnboardingStorageFunding:
+      // Do not abort between claimOpenerStarterStorage and applyOnboardingStorageFunding:
       // applyOnboardingStorageFunding persists any claimed tokens into the vault
       // first, then honors abortController.signal before tenant registration.
 
-      const storageBlocksPerEndpoint = await applyOnboardingStorageFunding({
+      await applyOnboardingStorageFunding({
         agent: liveAgent, dwnEndpoints: targetEndpoints,
-        blindEndpointsCount: funding.blindEndpointsCount, blindEndpoints: funding.blindEndpoints,
-        creditsPerBlockRound: funding.creditsPerBlockRound,
+        blindEndpoints: funding.blindEndpoints,
         funding: storageFunding, ...funding.registrationOptions,
         signal: abortController.signal,
         onStatus: setStatusMessage,
@@ -541,7 +567,6 @@ export default function DWebConnectPage() {
 
       setStatusMessage('Setting up your profile...');
       const identityOpts = {
-        ...(storageBlocksPerEndpoint ? { storageBlocksPerEndpoint } : {}),
         ...funding.registrationOptions,
         signal: abortController.signal,
         onStatus: setStatusMessage,
@@ -687,30 +712,36 @@ export default function DWebConnectPage() {
       || connectRequest.supportedDidMethods.includes('did:dht'));
 
   const onboardGates = useDwnEndpointGates(onboardDwnEndpoints, { enabled: onboardingSupported });
-  const blindEndpoints = onboardGates.creditEndpoints;
+  const blindEndpoints = onboardGates.blindEndpoints;
   const manualIncompatibleMint = !openerStarter ? onboardGates.incompatibleMintMessage : null;
-  const creditBlock = manualIncompatibleMint ?? onboardGates.priceUnavailableMessage;
-  const onboardGateAlert = onboardGates.blockingMessage ?? creditBlock;
+  const storageBlock = manualIncompatibleMint;
+  const onboardGateAlert = onboardGates.blockingMessage ?? storageBlock;
   const onboardSubmitDisabled =
-    onboardGates.hasBlockingIssues || Boolean(creditBlock) || onboardGates.unacceptedTerms;
+    onboardGates.hasBlockingIssues || Boolean(storageBlock) || onboardGates.unacceptedTerms;
+  const hasExistingUnlockedWallet = !needsOnboarding && Boolean(agent);
+  const openerProbeEndpointCount = onboardingSupported ? blindEndpoints.length : (hasExistingUnlockedWallet && !isRefresh ? Math.max(1, defaultDwnEndpoints.length) : 0);
 
   useEffect(() => {
-    if (!onboardingSupported || !origin || blindEndpoints.length === 0) {
+    if (!origin || openerProbeEndpointCount <= 0) {
       setOpenerStarter((prev) => (prev === null ? prev : null));
       setOpenerProbeCheckedKey(null);
       return;
     }
     let cancelled = false;
-    const probeKey = `${origin}|${blindEndpoints.length}`;
+    const controller = new AbortController();
+    const probeKey = `${origin}|${openerProbeEndpointCount}`;
     setOpenerStarter(null);
-    void probeOpenerStarterCredits(origin, blindEndpoints.length).then((avail) => {
+    void probeOpenerStarterStorage(origin, openerProbeEndpointCount, undefined, controller.signal).then((avail) => {
       if (!cancelled) {
         setOpenerStarter(avail);
         setOpenerProbeCheckedKey(probeKey);
       }
     });
-    return () => { cancelled = true; };
-  }, [onboardingSupported, origin, blindEndpoints.length]);
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [origin, openerProbeEndpointCount]);
   const checkedModuleSetup = useModuleSetupInspection(
     approvalDid,
     agent as NonNullable<typeof agent>,
@@ -928,13 +959,13 @@ export default function DWebConnectPage() {
                       disabled={onboardBusy}
                       onToggle={(ep, hash, acc) => { setOnboardError(null); onboardGates.toggleTerms(ep, hash, acc); }}
                     />
-                    {!creditBlock && (
+                    {!storageBlock && (
                       <StarterStorageOnboardingSection
                         blindEndpointCount={blindEndpoints.length}
-                        creditEndpoints={blindEndpoints}
+                        blindEndpoints={blindEndpoints}
+                        blindDescriptors={onboardGates.blindDescriptors}
                         inConnectFlow
-                        requiredCredits={onboardGates.requiredCredits}
-                        starterStorageMbPerNode={openerStarter?.storageMbPerNode}
+                        starterStorageSummary={openerStarter?.summary}
                         appLabel={displayAppName ?? requesterLabel}
                         inviteCode={starterInviteCode}
                         onInviteCodeChange={(code) => {
@@ -954,14 +985,31 @@ export default function DWebConnectPage() {
                     />
                   </div>
                 ) : identityOptions.length > 0 ? (
-                  <ConsentProfilePicker
-                    id="dweb-connect-identity"
-                    heading={authenticationOnly ? 'Sign in as' : 'Approve as'}
-                    options={identityOptions}
-                    value={nonRefreshApprovalDid}
-                    disabled={expectedAuthenticationDid !== undefined}
-                    onChange={setSelectedDid}
-                  />
+                  <div className="space-y-3">
+                    <ConsentProfilePicker
+                      id="dweb-connect-identity"
+                      heading={authenticationOnly ? 'Sign in as' : 'Approve as'}
+                      options={identityOptions}
+                      value={nonRefreshApprovalDid}
+                      disabled={expectedAuthenticationDid !== undefined}
+                      onChange={setSelectedDid}
+                    />
+                    {hasExistingUnlockedWallet && openerStarter && (
+                      <div className="rounded-2xl border border-border-default bg-surface-1 p-3.5 text-left">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-text-primary">
+                            Cloud storage ready to add
+                          </span>
+                          <Badge tone="success" icon={<Check />}>
+                            {openerStarter.summary.shortBadge}
+                          </Badge>
+                        </div>
+                        <p className="mt-1 text-xs leading-relaxed text-text-tertiary">
+                          {openerStarter.summary.detailSummary} — will be imported and applied when you approve.
+                        </p>
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   <ConsentNotice tone="warning">
                     No profiles here yet. Close this window, create a profile first, then try again.
@@ -1057,7 +1105,10 @@ export default function DWebConnectPage() {
                   && isMatchingValidInvitePreview(
                     starterInvitePreview,
                     starterInviteCode,
-                    onboardGates.requiredCredits,
+                    {
+                      blindDescriptors: onboardGates.blindDescriptors,
+                      requiredEndpoints: blindEndpoints,
+                    },
                   );
                 return getOnboardingDecisionHint({
                   intro: `New to Enbox? This sets up a wallet and profile on this device, then connects it to ${displayAppName ?? requesterLabel}.`,
@@ -1065,7 +1116,7 @@ export default function DWebConnectPage() {
                   hasValidatedInvite,
                   needsTerms: onboardGates.unacceptedTerms,
                   hasAcceptedTerms: onboardGates.termsEndpoints.length > 0 && !onboardGates.unacceptedTerms,
-                  isEnboxCloudCredit: hasEnboxCloudEndpoint(blindEndpoints),
+                  isEnboxCloudStorage: hasEnboxCloudEndpoint(blindEndpoints),
                   isChecking: onboardGates.isChecking,
                   hasGateError: Boolean(onboardGateAlert),
                 });

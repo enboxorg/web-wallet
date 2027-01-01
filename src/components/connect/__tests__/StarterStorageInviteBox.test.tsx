@@ -2,14 +2,26 @@ import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 
-import type { InvitePreview } from '@/lib/blind-tokens';
+import {
+  type InvitePreview,
+  NON_DWN_INVITE_MESSAGE,
+  STORAGE_UNIT_1GB_1YR,
+  STORAGE_UNIT_50MB_1YR,
+} from '@/lib/blind-tokens';
 import { areAllEnboxCloudEndpoints, hasEnboxCloudEndpoint, isEnboxCloudEndpoint } from '@/lib/dwn-gate';
 import { getOnboardingDecisionHint } from '../onboarding-hint';
 import { StarterStorageInviteBox } from '../StarterStorageInviteBox';
 
+const sample4Grants = [
+  { aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+  { aud: 'dwn-cf-east', unit: STORAGE_UNIT_50MB_1YR, count: 1 },
+  { aud: 'dwn-cf-west', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+  { aud: 'dwn-cf-west', unit: STORAGE_UNIT_50MB_1YR, count: 1 },
+];
+
 function StatefulInviteBox(props: {
   blindEndpointCount: number;
-  creditEndpoints?: readonly string[];
+  blindEndpoints?: readonly string[];
   inConnectFlow?: boolean;
 }) {
   const [inviteCode, setInviteCode] = useState('');
@@ -17,7 +29,7 @@ function StatefulInviteBox(props: {
   return (
     <StarterStorageInviteBox
       blindEndpointCount={props.blindEndpointCount}
-      creditEndpoints={props.creditEndpoints}
+      blindEndpoints={props.blindEndpoints}
       inConnectFlow={props.inConnectFlow}
       inviteCode={inviteCode}
       onInviteCodeChange={setInviteCode}
@@ -46,24 +58,32 @@ describe('StarterStorageInviteBox & onboarding hint copy', () => {
     expect(areAllEnboxCloudEndpoints([])).toBe(false);
   });
 
-  it('renders Enbox Cloud invite-portal coming-soon guidance with a safe dev-wallet.enbox.id link outside connect flows', () => {
+  it('derives unit-based storage summary without credit copy and shows safe dev-wallet link outside connect flows', () => {
     render(
       <StarterStorageInviteBox
         blindEndpointCount={2}
-        creditEndpoints={['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id']}
+        blindEndpoints={['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id']}
         inviteCode="ENBOX-GOOD"
         onInviteCodeChange={vi.fn()}
-        preview={{ valid: true, credits: 2, remainingUses: 1, expiresAt: null, checkedCode: 'ENBOX-GOOD' }}
+        preview={{
+          valid: true,
+          template: 'dwn-storage-1gb-1yr',
+          grants: sample4Grants,
+          remainingUses: 1,
+          expiresAt: null,
+          checkedCode: 'ENBOX-GOOD',
+        }}
         onPreviewChange={vi.fn()}
       />,
     );
 
     expect(screen.getByText('Enbox Cloud storage invite')).toBeInTheDocument();
-    expect(screen.getByText(/2 credit min, 50 MiB\/yr per credit/i)).toBeInTheDocument();
-    expect(screen.getByText('2 cr · 50 MiB/yr')).toBeInTheDocument();
+    expect(screen.getByText('1 GiB/yr')).toBeInTheDocument();
+    expect(screen.getByText('1 GiB + 50 MiB sync per node (1 year)')).toBeInTheDocument();
     expect(
       screen.getByText(/invite-only during preview — an invite portal is coming soon/i),
     ).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/\bcr\b|credit/i);
 
     const devLink = screen.getByRole('link', { name: 'dev-wallet.enbox.id' });
     expect(devLink).toHaveAttribute('href', 'https://dev-wallet.enbox.id');
@@ -75,7 +95,7 @@ describe('StarterStorageInviteBox & onboarding hint copy', () => {
     render(
       <StarterStorageInviteBox
         blindEndpointCount={2}
-        creditEndpoints={['https://cf-east.dwn.enbox.id']}
+        blindEndpoints={['https://cf-east.dwn.enbox.id']}
         inConnectFlow
         inviteCode=""
         onInviteCodeChange={vi.fn()}
@@ -93,45 +113,63 @@ describe('StarterStorageInviteBox & onboarding hint copy', () => {
     expect(screen.queryByRole('link', { name: /dev-wallet/i })).not.toBeInTheDocument();
   });
 
-  it('uses generic credit copy without Enbox Cloud, invite-portal, or 50 MiB claims for third-party and mixed credit nodes', () => {
-    const view = render(
-      <StarterStorageInviteBox
-        blindEndpointCount={2}
-        creditEndpoints={['https://paid.example.com']}
-        inConnectFlow
-        inviteCode="THIRD-PARTY-2CR"
-        onInviteCodeChange={vi.fn()}
-        preview={{ valid: true, credits: 2, remainingUses: 1, expiresAt: null, checkedCode: 'THIRD-PARTY-2CR' }}
-        onPreviewChange={vi.fn()}
-      />,
-    );
-
-    expect(screen.getByText('Storage credit invite')).toBeInTheDocument();
-    expect(screen.getByText('These DWN endpoints require storage credits (2 credit min).')).toBeInTheDocument();
-    expect(screen.getByText('2 credits')).toBeInTheDocument();
-    expect(
-      screen.getByText(/Storage credits for these nodes require an invite code from their operator/i),
-    ).toBeInTheDocument();
-    expect(screen.queryByText(/50 MiB/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/Enbox Cloud/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/invite portal/i)).not.toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: /dev-wallet/i })).not.toBeInTheDocument();
-    view.unmount();
-
-    // Mixed Enbox Cloud + third-party nodes must also omit hardcoded 50 MiB/yr claims.
+  it('uses generic cloud storage invite copy without Enbox Cloud or credit claims for third-party nodes', () => {
     render(
       <StarterStorageInviteBox
-        blindEndpointCount={3}
-        creditEndpoints={['https://cf-east.dwn.enbox.id', 'https://paid.example.com']}
-        inviteCode="MIXED-3CR"
+        blindEndpointCount={1}
+        blindEndpoints={['https://paid.example.com']}
+        inConnectFlow
+        inviteCode="THIRD-PARTY-1"
         onInviteCodeChange={vi.fn()}
-        preview={{ valid: true, credits: 3, remainingUses: 1, expiresAt: null, checkedCode: 'MIXED-3CR' }}
+        preview={{
+          valid: true,
+          template: 'custom-storage',
+          grants: [{ aud: 'dwn-custom', unit: STORAGE_UNIT_1GB_1YR, count: 1 }],
+          remainingUses: 1,
+          expiresAt: null,
+          checkedCode: 'THIRD-PARTY-1',
+        }}
         onPreviewChange={vi.fn()}
       />,
     );
-    expect(screen.getByText('These DWN endpoints require storage credits (3 credit min).')).toBeInTheDocument();
-    expect(screen.getByText('3 credits')).toBeInTheDocument();
-    expect(screen.queryByText(/50 MiB/i)).not.toBeInTheDocument();
+
+    expect(screen.getByText('Cloud storage invite')).toBeInTheDocument();
+    expect(screen.getByText('These DWN endpoints require a storage invite across 1 node.')).toBeInTheDocument();
+    expect(screen.getByText('1 GiB/yr')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Cloud storage for these nodes requires an invite code from their operator/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Enbox Cloud/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/invite portal/i)).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/credit/i);
+  });
+
+  it('surfaces the calm app-agnostic message when checking a non-DWN app invite', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          valid: true,
+          template: 'app-bundle',
+          grants: [...sample4Grants, { aud: 'partner-app', unit: 'plan-13w', count: 1 }],
+          remainingUses: 1,
+          expiresAt: null,
+        }),
+        { status: 200 },
+      ),
+    );
+    try {
+      render(
+        <StatefulInviteBox
+          blindEndpointCount={2}
+          blindEndpoints={['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id']}
+        />,
+      );
+      fireEvent.change(screen.getByLabelText('Storage invite code'), { target: { value: 'APP-BUNDLE' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Check' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(NON_DWN_INVITE_MESSAGE);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it('ignores stale Check responses when the input is cleared or replaced while validation is in flight', async () => {
@@ -149,7 +187,7 @@ describe('StarterStorageInviteBox & onboarding hint copy', () => {
         await secondGate;
       }
       return new Response(
-        JSON.stringify({ valid: true, credits: 2, remainingUses: 1, expiresAt: null }),
+        JSON.stringify({ valid: true, template: 'dwn-storage-1gb-1yr', grants: sample4Grants, remainingUses: 1, expiresAt: null }),
         { status: 200 },
       );
     });
@@ -158,29 +196,27 @@ describe('StarterStorageInviteBox & onboarding hint copy', () => {
       render(
         <StatefulInviteBox
           blindEndpointCount={2}
-          creditEndpoints={['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id']}
+          blindEndpoints={['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id']}
         />,
       );
 
       const input = screen.getByLabelText('Storage invite code');
 
-      // (a) Clear input while Check is pending -> stale response must be ignored.
       fireEvent.change(input, { target: { value: 'ENBOX-OLD' } });
       fireEvent.click(screen.getByRole('button', { name: 'Check' }));
       fireEvent.change(input, { target: { value: '' } });
       releaseFirst();
       await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
       await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(screen.queryByText(/2 cr ·/i)).not.toBeInTheDocument();
+      expect(screen.queryByText('1 GiB/yr')).not.toBeInTheDocument();
 
-      // (b) Replace input with a different code while Check is pending -> stale response must be ignored.
       fireEvent.change(input, { target: { value: 'ENBOX-FIRST' } });
       fireEvent.click(screen.getByRole('button', { name: 'Check' }));
       fireEvent.change(input, { target: { value: 'ENBOX-DIFFERENT' } });
       releaseSecond();
       await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2));
       await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(screen.queryByText(/2 cr ·/i)).not.toBeInTheDocument();
+      expect(screen.queryByText('1 GiB/yr')).not.toBeInTheDocument();
     } finally {
       fetchSpy.mockRestore();
     }
@@ -190,14 +226,14 @@ describe('StarterStorageInviteBox & onboarding hint copy', () => {
     render(
       <StarterStorageInviteBox
         blindEndpointCount={2}
-        creditEndpoints={['https://cf-east.dwn.enbox.id']}
+        blindEndpoints={['https://cf-east.dwn.enbox.id']}
         inviteCode="ENBOX-NEW"
         onInviteCodeChange={vi.fn()}
-        preview={{ valid: true, credits: 2, remainingUses: 1, expiresAt: null, checkedCode: 'ENBOX-OLD' }}
+        preview={{ valid: true, template: 'dwn-storage-1gb-1yr', grants: sample4Grants, remainingUses: 1, expiresAt: null, checkedCode: 'ENBOX-OLD' }}
         onPreviewChange={vi.fn()}
       />,
     );
-    expect(screen.queryByText(/2 cr ·/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('1 GiB/yr')).not.toBeInTheDocument();
   });
 
   it('updates onboarding decision hint cleanly across free, invite, ToS, third-party, completed, checking, and error states', () => {
@@ -208,17 +244,17 @@ describe('StarterStorageInviteBox & onboarding hint copy', () => {
     })).toBe(`${intro} Nothing else to fill in.`);
 
     const enboxInviteHint = getOnboardingDecisionHint({
-      intro, needsInvite: true, needsTerms: false, isEnboxCloudCredit: true, isChecking: false, hasGateError: false,
+      intro, needsInvite: true, needsTerms: false, isEnboxCloudStorage: true, isChecking: false, hasGateError: false,
     });
     expect(enboxInviteHint).not.toMatch(/Nothing else to fill in/i);
     expect(enboxInviteHint).toMatch(/Enter your invite code above to activate Enbox Cloud storage/i);
     expect(enboxInviteHint).toMatch(/Network options/i);
 
     const thirdPartyInviteHint = getOnboardingDecisionHint({
-      intro, needsInvite: true, needsTerms: false, isEnboxCloudCredit: false, isChecking: false, hasGateError: false,
+      intro, needsInvite: true, needsTerms: false, isEnboxCloudStorage: false, isChecking: false, hasGateError: false,
     });
-    expect(thirdPartyInviteHint).not.toMatch(/Enbox Cloud/i);
-    expect(thirdPartyInviteHint).toMatch(/Enter your invite code above to activate storage credits/i);
+    expect(thirdPartyInviteHint).not.toMatch(/Enbox Cloud|credit/i);
+    expect(thirdPartyInviteHint).toMatch(/Enter your invite code above to activate cloud storage/i);
 
     const validatedInviteHint = getOnboardingDecisionHint({
       intro, needsInvite: false, hasValidatedInvite: true, needsTerms: false, isChecking: false, hasGateError: false,
@@ -237,15 +273,15 @@ describe('StarterStorageInviteBox & onboarding hint copy', () => {
     expect(acceptedTermsHint).toBe('Everything above is ready — create your wallet to continue.');
 
     const bothEnboxHint = getOnboardingDecisionHint({
-      intro, needsInvite: true, needsTerms: true, isEnboxCloudCredit: true, isChecking: false, hasGateError: false,
+      intro, needsInvite: true, needsTerms: true, isEnboxCloudStorage: true, isChecking: false, hasGateError: false,
     });
     expect(bothEnboxHint).toMatch(/invite code and accept the node terms above to activate Enbox Cloud storage/i);
 
     const bothThirdPartyHint = getOnboardingDecisionHint({
-      intro, needsInvite: true, needsTerms: true, isEnboxCloudCredit: false, isChecking: false, hasGateError: false,
+      intro, needsInvite: true, needsTerms: true, isEnboxCloudStorage: false, isChecking: false, hasGateError: false,
     });
-    expect(bothThirdPartyHint).not.toMatch(/Enbox Cloud/i);
-    expect(bothThirdPartyHint).toMatch(/invite code and accept the node terms above to activate storage credits/i);
+    expect(bothThirdPartyHint).not.toMatch(/Enbox Cloud|credit/i);
+    expect(bothThirdPartyHint).toMatch(/invite code and accept the node terms above to activate cloud storage/i);
 
     expect(getOnboardingDecisionHint({
       intro, needsInvite: false, needsTerms: false, isChecking: true, hasGateError: false,

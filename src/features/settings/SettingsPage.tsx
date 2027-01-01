@@ -1,5 +1,5 @@
 import { useNavigate } from 'react-router';
-import { Shield, KeyRound, ChevronRight, Lock, Coins } from 'lucide-react';
+import { Shield, KeyRound, ChevronRight, Lock, HardDrive } from 'lucide-react';
 import { useAuth } from '@/enbox/hooks/use-auth';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { cn } from '@/lib/utils';
@@ -21,10 +21,10 @@ const settingsLinks = [
     icon: KeyRound,
   },
   {
-    path: '/settings/credits',
-    label: 'Credits & Storage',
-    description: 'Invite credits, blind tokens, and DWN storage leases',
-    icon: Coins,
+    path: '/settings/storage',
+    label: 'Storage',
+    description: 'Storage invites, blind tokens, and DWN storage leases',
+    icon: HardDrive,
   },
 ];
 

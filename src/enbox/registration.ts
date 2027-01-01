@@ -57,7 +57,10 @@ const DEFAULT_QUOTA_RETRY_DELAYS_MS = [150, 300] as const;
 const DEFAULT_POST_RETRY_DELAYS_MS = [200] as const;
 
 export interface RegistrationExecutionOptions {
-  storageBlocksPerEndpoint?: number;
+  /** Preferred typed storage unit (e.g. `'storage-50mb-1yr'` for agentDid sync). */
+  preferredStorageUnit?: string;
+  /** When true, require `preferredStorageUnit` strictly without falling back to larger tokens. */
+  strictStorageUnit?: boolean;
   serverInfoByEndpoint?: Record<string, ServerInfo>;
   acceptedTermsHashesByEndpoint?: Record<string, string>;
   preferBlindToken?: boolean;
@@ -157,8 +160,8 @@ export function formatUnknownQuotaError(endpoint: string, error: unknown): strin
       ? error.message
       : undefined;
   return detail
-    ? `Could not verify existing registration status on ${endpoint}: ${detail}. No storage credit was spent.`
-    : `Could not verify existing registration status on ${endpoint}. No storage credit was spent.`;
+    ? `Could not verify existing registration status on ${endpoint}: ${detail}. No storage token was spent.`
+    : `Could not verify existing registration status on ${endpoint}. No storage token was spent.`;
 }
 
 export function parseValidatedQuotaResponse(raw: unknown, expectedDid: string): DwnQuotaResponse | null {
@@ -268,7 +271,8 @@ async function executeBlindTokenRegistration(
   const paidTimeoutMs = options?.paidTimeoutMs ?? DEFAULT_PAID_REGISTRATION_TIMEOUT_MS;
   const quotaRetryDelaysMs = options?.quotaRetryDelaysMs ?? DEFAULT_QUOTA_RETRY_DELAYS_MS;
   const postRetryDelaysMs = options?.registrationRetryDelaysMs ?? DEFAULT_POST_RETRY_DELAYS_MS;
-  const requestedBlocks = Math.max(1, Math.min(32, options?.storageBlocksPerEndpoint ?? 1));
+  const preferredUnit = options?.preferredStorageUnit;
+  const strictUnit = options?.strictStorageUnit;
 
   throwIfRegistrationAborted(options?.signal);
 
@@ -284,7 +288,7 @@ async function executeBlindTokenRegistration(
       await finalizePendingRegistration(agent, did, dwnEndpoint, 'spent');
       return;
     }
-    if (status.state === 'suspended') throw new Error(`Account is suspended on ${dwnEndpoint}. No storage credit was spent.`);
+    if (status.state === 'suspended') throw new Error(`Account is suspended on ${dwnEndpoint}. No storage token was spent.`);
     if (status.state === 'unknown') throw new Error(formatUnknownQuotaError(dwnEndpoint, status.error));
 
     const registrationUrl = resolveSameOriginEndpointUrl(
@@ -294,7 +298,11 @@ async function executeBlindTokenRegistration(
     let prepared: Awaited<ReturnType<typeof prepareRegistrationAttemptTokens>> | undefined;
     try {
       prepared = await prepareRegistrationAttemptTokens(agent, {
-        did, endpoint: dwnEndpoint, descriptor, requestedBlocks, signal: deadline.signal,
+        did,
+        endpoint: dwnEndpoint,
+        descriptor,
+        preferredUnit,
+        strictUnit,
       });
       const blindTokens = prepared.tokens.map(({ kid, msg, sig }) => ({ kid, msg, sig }));
       let hadAmbiguousAttempt = false;
@@ -328,7 +336,7 @@ async function executeBlindTokenRegistration(
             }
             // Temporary cf-dwn reservation or unknown quota: preserve pending record for safe retry.
             prepared.releaseInFlight();
-            throw new Error(`Storage credit is temporarily reserved or unresolved on ${dwnEndpoint}: ${error.detail}. Retry shortly.`);
+            throw new Error(`Storage token is temporarily reserved or unresolved on ${dwnEndpoint}: ${error.detail}. Retry shortly.`);
           }
           if (!isTransientBlindTokenError(error)) {
             if (!hadAmbiguousAttempt) await finalizePendingRegistration(agent, did, dwnEndpoint, 'release');
@@ -361,7 +369,7 @@ async function executeBlindTokenRegistration(
     } finally {
       deadline.cleanup();
     }
-  }, JSON.stringify(['blind-token', requestedBlocks]));
+  }, JSON.stringify(['blind-token', preferredUnit ?? null, Boolean(strictUnit)]));
 }
 
 function isTokenExpired(token: RegistrationTokenData): boolean {

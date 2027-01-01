@@ -3,8 +3,12 @@ import { RSABSSA } from '@cloudflare/blindrsa-ts';
 export const DEFAULT_MINT_URL = 'https://mint.enbox.id';
 export const RSA_MODULUS_BYTES = 256;
 export const RAW_TOKEN_BYTES = 32;
-export const MAX_EXCHANGE_INPUTS = 32;
 export const KID_REGEX = /^([a-z0-9-]+):([a-z0-9-]+):(\d{4}-Q[1-4])$/;
+export const STORAGE_UNIT_1GB_1YR = 'storage-1gb-1yr';
+export const STORAGE_UNIT_50MB_1YR = 'storage-50mb-1yr';
+export const SECONDS_PER_YEAR = 365 * 24 * 60 * 60;
+export const NON_DWN_INVITE_MESSAGE =
+  'This invite includes app-specific benefits — redeem it directly in the app that issued it.';
 
 export interface ParsedKeyId {
   kid: string;
@@ -28,25 +32,31 @@ export interface BlindIssuerJwk {
   active: boolean;
 }
 
-export interface MintDenomination {
-  unit: string;
-  credits: number;
-}
-
-export interface TariffEntry {
+export interface MintUnitSpec {
   aud: string;
   unit: string;
-  credits: number;
   description?: string;
 }
 
+export interface InviteGrantItem {
+  aud: string;
+  unit: string;
+  count: number;
+}
+
+export interface InviteTemplateDefinition {
+  id?: string;
+  label?: string;
+  description?: string;
+  grants: InviteGrantItem[];
+}
+
 export interface MintConfigDocument {
-  version: 1;
+  version: 2;
   issuer: string;
   suite: 'RSABSSA-SHA384-PSS-Randomized';
-  creditValueUsdCents: number;
-  mintDenominations: MintDenomination[];
-  tariffs: TariffEntry[];
+  units: MintUnitSpec[];
+  templates: Record<string, InviteTemplateDefinition | InviteGrantItem[]> | InviteTemplateDefinition[];
   currentEpoch: string;
   keys: BlindIssuerJwk[];
   issuedAt: string;
@@ -54,7 +64,9 @@ export interface MintConfigDocument {
 
 export interface InvitePreview {
   valid: boolean;
-  credits: number;
+  template: string | null;
+  label?: string | null;
+  grants: InviteGrantItem[];
   remainingUses: number;
   expiresAt: string | null;
   /** Normalized (trimmed) invite code that this preview was validated against. */
@@ -84,10 +96,28 @@ export interface PreparedBlindState {
   inv: Uint8Array;
 }
 
-export interface ExchangeTargetRequest {
-  aud: string;
-  unit: string;
-  count?: number;
+export interface SerializedPreparedBlindState {
+  kid: string;
+  preparedMsg: string;
+  blindedMsg: string;
+  inv: string;
+}
+
+export interface PendingInviteRedemption {
+  inviteCodeHash: string;
+  mintUrl: string;
+  grants: InviteGrantItem[];
+  template?: string | null;
+  label?: string | null;
+  createdAt: string;
+  attemptedAt?: string;
+  states: SerializedPreparedBlindState[];
+}
+
+export interface PendingInvitePersistence {
+  load(inviteCodeHash: string): Promise<PendingInviteRedemption | null>;
+  save(record: PendingInviteRedemption): Promise<void>;
+  clear(inviteCodeHash: string): Promise<void>;
 }
 
 export interface StorageLeaseUnitSpec {
@@ -151,6 +181,20 @@ export interface DidPopAgentLike {
   };
 }
 
+export interface StorageGrantsSummary {
+  dwnGrants: InviteGrantItem[];
+  nonDwnAudiences: string[];
+  hasNonDwnGrants: boolean;
+  audiences: string[];
+  nodeCount: number;
+  totalTokenCount: number;
+  primaryBytesPerNode: number;
+  syncBytesPerNode: number;
+  durationLabel: string;
+  shortBadge: string;
+  detailSummary: string;
+}
+
 export class BlindTokenHttpError extends Error {
   readonly status: number;
   readonly code?: string;
@@ -165,29 +209,238 @@ export class BlindTokenHttpError extends Error {
   }
 }
 
-export class InsufficientCreditsError extends Error {
-  readonly required: number;
-  readonly available: number;
+export class InsufficientStorageTokensError extends Error {
+  readonly audience?: string;
 
-  constructor(required: number, available: number, message?: string) {
-    super(message ?? `Insufficient credits: need ${required}, have ${available}`);
-    this.name = 'InsufficientCreditsError';
-    this.required = required;
-    this.available = available;
+  constructor(message?: string, audience?: string) {
+    super(message ?? 'Storage invite tokens are required to register with this DWN.');
+    this.name = 'InsufficientStorageTokensError';
+    this.audience = audience;
   }
 }
 
-export class UnsupportedStorageTariffError extends Error {
+export class NonDwnInviteError extends Error {
+  readonly nonDwnAudiences: string[];
+
+  constructor(nonDwnAudiences: string[], message = NON_DWN_INVITE_MESSAGE) {
+    super(message);
+    this.name = 'NonDwnInviteError';
+    this.nonDwnAudiences = nonDwnAudiences;
+  }
+}
+
+export class UnsupportedStorageUnitError extends Error {
   readonly audience: string;
 
   constructor(audience: string) {
-    super(`No active storage tariff found for ${audience}`);
-    this.name = 'UnsupportedStorageTariffError';
+    super(`No active storage unit found for ${audience}`);
+    this.name = 'UnsupportedStorageUnitError';
     this.audience = audience;
   }
 }
 
 const LOCAL_SERVICE_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+const KNOWN_STORAGE_UNIT_BYTES: Record<string, number> = {
+  [STORAGE_UNIT_1GB_1YR]: 1024 ** 3,
+  [STORAGE_UNIT_50MB_1YR]: 50 * 1024 * 1024,
+};
+
+const STORAGE_UNIT_PATTERN = /^storage-(\d+)(kb|mb|gb|tb)-(\d+)(yr|d)$/i;
+
+export function isDwnAudience(aud: string): boolean {
+  return typeof aud === 'string' && aud.startsWith('dwn-');
+}
+
+export function isDwnStorageToken(token: Pick<BlindToken, 'kid'>): boolean {
+  const parsed = parseKeyId(token.kid);
+  return parsed !== null && isDwnAudience(parsed.aud);
+}
+
+export function getStorageUnitBytes(unit: string): number {
+  const known = KNOWN_STORAGE_UNIT_BYTES[unit];
+  if (known !== undefined) return known;
+  const match = STORAGE_UNIT_PATTERN.exec(unit.trim());
+  if (!match) return 0;
+  const amount = Number.parseInt(match[1]!, 10);
+  if (!Number.isFinite(amount) || amount <= 0) return 0;
+  switch (match[2]!.toLowerCase()) {
+    case 'kb': return amount * 1024;
+    case 'mb': return amount * 1024 ** 2;
+    case 'gb': return amount * 1024 ** 3;
+    case 'tb': return amount * 1024 ** 4;
+    default: return 0;
+  }
+}
+
+export function getStorageUnitDurationSeconds(unit: string): number {
+  const match = STORAGE_UNIT_PATTERN.exec(unit.trim());
+  if (!match) return SECONDS_PER_YEAR;
+  const amount = Number.parseInt(match[3]!, 10);
+  if (!Number.isFinite(amount) || amount <= 0) return SECONDS_PER_YEAR;
+  return match[4]!.toLowerCase() === 'yr' ? amount * SECONDS_PER_YEAR : amount * 86_400;
+}
+
+export function formatStorageBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  const exp = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const scaled = bytes / 1024 ** exp;
+  const isWhole = Math.abs(scaled - Math.round(scaled)) < 0.05;
+  return `${isWhole || scaled >= 10 || exp === 0 ? Math.round(scaled).toString() : scaled.toFixed(1)} ${units[exp]}`;
+}
+
+export function formatStorageDuration(durationSeconds: number): string {
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) return '1 year';
+  const days = Math.round(durationSeconds / 86_400);
+  if (days >= 365 && days % 365 <= 2) {
+    const years = Math.max(1, Math.round(days / 365));
+    return years === 1 ? '1 year' : `${years} years`;
+  }
+  return days === 1 ? '1 day' : `${days} days`;
+}
+
+export function formatStorageUnitLabel(unitOrSpec: string | StorageLeaseUnitSpec): string {
+  if (typeof unitOrSpec === 'string') {
+    const bytes = getStorageUnitBytes(unitOrSpec);
+    if (bytes <= 0) return unitOrSpec;
+    return `${formatStorageBytes(bytes)} (${formatStorageDuration(getStorageUnitDurationSeconds(unitOrSpec))})`;
+  }
+  return `${formatStorageBytes(unitOrSpec.bytes)} (${formatStorageDuration(unitOrSpec.durationSeconds)})`;
+}
+
+export function normalizeInviteGrants(raw: unknown): InviteGrantItem[] {
+  if (!Array.isArray(raw)) return [];
+  const grants: InviteGrantItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as Partial<InviteGrantItem>;
+    const aud = typeof candidate.aud === 'string' ? candidate.aud.trim() : '';
+    const unit = typeof candidate.unit === 'string' ? candidate.unit.trim() : '';
+    const count = candidate.count;
+    if (!aud || !unit || typeof count !== 'number' || !Number.isInteger(count) || count <= 0) {
+      continue;
+    }
+    grants.push({ aud, unit, count });
+  }
+  return grants;
+}
+
+export function findNonDwnAudiences(grants: readonly InviteGrantItem[]): string[] {
+  const seen = new Set<string>();
+  for (const grant of grants) {
+    if (!isDwnAudience(grant.aud)) {
+      seen.add(grant.aud);
+    }
+  }
+  return [...seen];
+}
+
+export function grantsFromBlindTokens(tokens: readonly Pick<BlindToken, 'kid'>[]): InviteGrantItem[] {
+  const counts = new Map<string, InviteGrantItem>();
+  for (const token of tokens) {
+    const parsed = parseKeyId(token.kid);
+    if (!parsed) continue;
+    const key = `${parsed.aud}:${parsed.unit}`;
+    const existing = counts.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      counts.set(key, { aud: parsed.aud, unit: parsed.unit, count: 1 });
+    }
+  }
+  return [...counts.values()];
+}
+
+export function expandGrants(grants: readonly InviteGrantItem[]): Array<{ aud: string; unit: string }> {
+  const expanded: Array<{ aud: string; unit: string }> = [];
+  for (const grant of grants) {
+    if (!Number.isInteger(grant.count) || grant.count <= 0) {
+      throw new Error(`Invalid grant count for ${grant.aud}:${grant.unit}: ${grant.count}`);
+    }
+    for (let i = 0; i < grant.count; i += 1) {
+      expanded.push({ aud: grant.aud, unit: grant.unit });
+    }
+  }
+  return expanded;
+}
+
+export function summarizeStorageGrants(grants: readonly InviteGrantItem[]): StorageGrantsSummary {
+  const dwnGrants = grants.filter((g) => isDwnAudience(g.aud) && g.count > 0);
+  const nonDwnAudiences = findNonDwnAudiences(grants);
+  const byAudience = new Map<string, Array<{ unit: string; bytes: number; durationSeconds: number }>>();
+  let totalTokenCount = 0;
+
+  for (const grant of dwnGrants) {
+    totalTokenCount += grant.count;
+    const list = byAudience.get(grant.aud) ?? [];
+    const bytes = getStorageUnitBytes(grant.unit);
+    const durationSeconds = getStorageUnitDurationSeconds(grant.unit);
+    for (let i = 0; i < grant.count; i += 1) {
+      list.push({ unit: grant.unit, bytes, durationSeconds });
+    }
+    byAudience.set(grant.aud, list);
+  }
+
+  const audiences = [...byAudience.keys()];
+  const nodeCount = audiences.length;
+
+  let primaryBytesPerNode = 0;
+  let syncBytesPerNode = 0;
+  let durationSeconds = SECONDS_PER_YEAR;
+
+  if (nodeCount > 0) {
+    const perNodeSummaries = audiences.map((aud) => {
+      const items = [...(byAudience.get(aud) ?? [])].sort((a, b) => b.bytes - a.bytes);
+      const primary = items[0];
+      const sync = items.length > 1 ? items[items.length - 1] : undefined;
+      const primaryTotal = items.length >= 2 && items[0]!.unit !== items[items.length - 1]!.unit
+        ? items.slice(0, -1).reduce((sum, item) => sum + item.bytes, 0)
+        : items.reduce((sum, item) => sum + item.bytes, 0);
+      const syncTotal = items.length >= 2 && items[0]!.unit !== items[items.length - 1]!.unit
+        ? (sync?.bytes ?? 0)
+        : 0;
+      return {
+        primaryBytes: primaryTotal,
+        syncBytes: syncTotal,
+        durationSeconds: primary?.durationSeconds ?? SECONDS_PER_YEAR,
+      };
+    });
+
+    primaryBytesPerNode = Math.min(...perNodeSummaries.map((s) => s.primaryBytes));
+    syncBytesPerNode = Math.min(...perNodeSummaries.map((s) => s.syncBytes));
+    durationSeconds = perNodeSummaries[0]?.durationSeconds ?? SECONDS_PER_YEAR;
+  }
+
+  const durationLabel = formatStorageDuration(durationSeconds);
+  const shortDuration = durationLabel === '1 year' ? 'yr' : durationLabel;
+  const shortBadge = primaryBytesPerNode > 0
+    ? `${formatStorageBytes(primaryBytesPerNode)}/${shortDuration}`
+    : `${totalTokenCount} storage ${totalTokenCount === 1 ? 'token' : 'tokens'}`;
+
+  let detailSummary: string;
+  if (primaryBytesPerNode > 0 && syncBytesPerNode > 0) {
+    detailSummary = `${formatStorageBytes(primaryBytesPerNode)} + ${formatStorageBytes(syncBytesPerNode)} sync per node (${durationLabel})`;
+  } else if (primaryBytesPerNode > 0) {
+    detailSummary = `${formatStorageBytes(primaryBytesPerNode)} per node (${durationLabel})`;
+  } else {
+    detailSummary = `${totalTokenCount} storage ${totalTokenCount === 1 ? 'token' : 'tokens'}`;
+  }
+
+  return {
+    dwnGrants,
+    nonDwnAudiences,
+    hasNonDwnGrants: nonDwnAudiences.length > 0,
+    audiences,
+    nodeCount,
+    totalTokenCount,
+    primaryBytesPerNode,
+    syncBytesPerNode,
+    durationLabel,
+    shortBadge,
+    detailSummary,
+  };
+}
 
 export function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
@@ -334,6 +587,11 @@ export function fromBase64Url(input: string): Uint8Array {
   return out;
 }
 
+export async function hashInviteCode(inviteCode: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(inviteCode.trim()));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 export function formatKeyId(aud: string, unit: string, epoch: string): string {
   const kid = `${aud}:${unit}:${epoch}`;
   if (!KID_REGEX.test(kid)) {
@@ -358,137 +616,25 @@ export function parseKeyId(kid: string): ParsedKeyId | null {
   };
 }
 
-export function decomposeCredits(
-  totalCredits: number,
-  denominations: readonly MintDenomination[],
-): MintDenomination[] {
-  if (!Number.isInteger(totalCredits) || totalCredits < 0) {
-    throw new Error(`Credit total must be a non-negative integer, received ${totalCredits}`);
-  }
-  if (totalCredits === 0) {
-    return [];
-  }
-
-  const sorted = [...denominations]
-    .filter((d) => Number.isInteger(d.credits) && d.credits > 0)
-    .sort((a, b) => b.credits - a.credits);
-
-  if (sorted.length === 0) {
-    throw new Error('No positive mint denominations configured');
-  }
-
-  const result: MintDenomination[] = [];
-  let remaining = totalCredits;
-
-  for (const denom of sorted) {
-    while (remaining >= denom.credits) {
-      result.push(denom);
-      remaining -= denom.credits;
-    }
-  }
-
-  if (remaining !== 0) {
-    throw new Error(`Cannot decompose ${totalCredits} credits cleanly with configured denominations`);
-  }
-
-  return result;
+export function serializePreparedBlindState(state: PreparedBlindState): SerializedPreparedBlindState {
+  return {
+    kid: state.kid,
+    preparedMsg: toBase64Url(state.preparedMsg),
+    blindedMsg: toBase64Url(state.blindedMsg),
+    inv: toBase64Url(state.inv),
+  };
 }
 
-/**
- * Selects the fewest / tightest universal `mint` tokens covering `targetCredits`.
- * Prefers exact subsets (zero change) up to bounded DP threshold before falling back
- * to minimal overshoot.
- */
-export function selectMintInputs<T extends BlindToken>(
-  tokens: readonly T[],
-  targetCredits: number,
-  denominations: readonly MintDenomination[],
-): T[] {
-  if (!Number.isInteger(targetCredits) || targetCredits < 0) {
-    throw new Error(`Target credits must be a non-negative integer, received ${targetCredits}`);
+export function deserializePreparedBlindState(raw: SerializedPreparedBlindState): PreparedBlindState {
+  if (!parseKeyId(raw.kid)) {
+    throw new Error(`Invalid persisted key ID: ${raw.kid}`);
   }
-  if (targetCredits === 0) {
-    return [];
-  }
-
-  const creditsByUnit = new Map(denominations.map((d) => [d.unit, d.credits]));
-  const priced = tokens
-    .map((token) => {
-      const parsed = parseKeyId(token.kid);
-      const credits = parsed?.aud === 'mint' ? (creditsByUnit.get(parsed.unit) ?? 0) : 0;
-      return { token, credits };
-    })
-    .filter((item) => Number.isInteger(item.credits) && item.credits > 0);
-
-  const totalAvailable = priced.reduce((sum, item) => sum + item.credits, 0);
-  if (totalAvailable < targetCredits) {
-    throw new InsufficientCreditsError(targetCredits, totalAvailable);
-  }
-
-  // Exact single-token match first.
-  const exactSingle = priced.find((item) => item.credits === targetCredits);
-  if (exactSingle) {
-    return [exactSingle.token];
-  }
-
-  // Sort descending so fewer large tokens are preferred for equal sums.
-  const sortedDesc = [...priced].sort((a, b) => b.credits - a.credits);
-
-  if (targetCredits <= 512) {
-    // DP tracking the minimum token count to reach each exact sum <= targetCredits.
-    const counts = new Array<number>(targetCredits + 1).fill(Infinity);
-    const prevSum = new Array<number>(targetCredits + 1).fill(-1);
-    const chosenIdx = new Array<number>(targetCredits + 1).fill(-1);
-    counts[0] = 0;
-
-    for (let i = 0; i < sortedDesc.length; i += 1) {
-      const weight = sortedDesc[i]!.credits;
-      if (weight > targetCredits) continue;
-      for (let sum = targetCredits; sum >= weight; sum -= 1) {
-        const candidateCount = counts[sum - weight]! + 1;
-        if (candidateCount < counts[sum]!) {
-          counts[sum] = candidateCount;
-          prevSum[sum] = sum - weight;
-          chosenIdx[sum] = i;
-        }
-      }
-    }
-
-    if (Number.isFinite(counts[targetCredits]!) && counts[targetCredits]! <= MAX_EXCHANGE_INPUTS) {
-      const exact: T[] = [];
-      let cur = targetCredits;
-      while (cur > 0) {
-        const idx = chosenIdx[cur]!;
-        exact.push(sortedDesc[idx]!.token);
-        cur = prevSum[cur]!;
-      }
-      return exact;
-    }
-  }
-
-  // Fallback 1: smallest single token strictly greater than targetCredits (only 1 input + clean change).
-  const singleLarger = [...priced]
-    .filter((item) => item.credits > targetCredits)
-    .sort((a, b) => a.credits - b.credits)[0];
-
-  // Fallback 2: greedy descending cover (minimizes input token count when target exceeds any single note).
-  const greedy: T[] = [];
-  let accumulated = 0;
-  for (const item of sortedDesc) {
-    greedy.push(item.token);
-    accumulated += item.credits;
-    if (accumulated >= targetCredits) {
-      break;
-    }
-  }
-
-  const chosen = singleLarger && greedy.length > 1 ? [singleLarger.token] : greedy;
-  if (chosen.length > MAX_EXCHANGE_INPUTS) {
-    throw new Error(
-      `Need ${chosen.length} small tokens to cover ${targetCredits} credits (max ${MAX_EXCHANGE_INPUTS}); refresh credits to consolidate denominations`,
-    );
-  }
-  return chosen;
+  return {
+    kid: raw.kid,
+    preparedMsg: fromBase64Url(raw.preparedMsg),
+    blindedMsg: fromBase64Url(raw.blindedMsg),
+    inv: fromBase64Url(raw.inv),
+  };
 }
 
 export async function importPublicIssuerKey(jwk: BlindIssuerJwk): Promise<CryptoKey> {
@@ -580,14 +726,31 @@ async function readErrorPayload(res: Response, signal?: AbortSignal): Promise<{ 
   }
 }
 
+export function isValidMintConfigV2(raw: unknown): raw is MintConfigDocument {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const candidate = raw as Partial<MintConfigDocument>;
+  return (
+    candidate.version === 2 &&
+    typeof candidate.issuer === 'string' &&
+    Array.isArray(candidate.units) &&
+    Array.isArray(candidate.keys) &&
+    typeof candidate.currentEpoch === 'string'
+  );
+}
+
 export async function fetchMintConfig(
   mintUrl: string = DEFAULT_MINT_URL,
   fetchFn: typeof fetch = fetch,
   signal?: AbortSignal,
+  options?: { cache?: RequestCache },
 ): Promise<MintConfigDocument> {
   const validatedMintUrl = validateBlindTokenServiceUrl(mintUrl, 'Mint URL');
+  const init: RequestInit = {};
+  if (signal) init.signal = signal;
+  if (options?.cache) init.cache = options.cache;
+  const url = `${validatedMintUrl}/.well-known/mint-config.json`;
   const res = await raceAbort(
-    signal ? fetchFn(`${validatedMintUrl}/.well-known/mint-config.json`, { signal }) : fetchFn(`${validatedMintUrl}/.well-known/mint-config.json`),
+    Object.keys(init).length > 0 ? fetchFn(url, init) : fetchFn(url),
     signal,
   );
   if (!res.ok) {
@@ -597,237 +760,26 @@ export async function fetchMintConfig(
       { status: res.status, code: err.code, detail: err.detail },
     );
   }
-  return (await raceAbort(res.json(), signal)) as MintConfigDocument;
+  const parsed = await raceAbort(res.json(), signal);
+  if (!isValidMintConfigV2(parsed)) {
+    throw new Error('Mint config is invalid or uses an unsupported version (expected Mint v2).');
+  }
+  return parsed;
 }
 
 export async function previewInvite(params: {
   mintUrl?: string;
   inviteCode: string;
   fetchFn?: typeof fetch;
+  signal?: AbortSignal;
 }): Promise<InvitePreview> {
   const fetchFn = params.fetchFn ?? fetch;
   const mintUrl = resolveMintUrl(undefined, params.mintUrl);
-  const res = await fetchFn(`${mintUrl}/v1/invites/info`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ inviteCode: params.inviteCode.trim() }),
-  });
-  if (!res.ok) {
-    const err = await readErrorPayload(res);
-    throw new BlindTokenHttpError(
-      `Invite check failed (${res.status}): ${err.detail}`,
-      { status: res.status, code: err.code, detail: err.detail },
-    );
-  }
-  return (await res.json()) as InvitePreview;
-}
-
-interface PreparedSlot {
-  state: PreparedBlindState;
-  request: BlindedRequestItem;
-  publicKey: CryptoKey;
-}
-
-function findActiveKey(
-  config: MintConfigDocument,
-  aud: string,
-  unit: string,
-  epoch: string,
-): BlindIssuerJwk {
-  const kid = formatKeyId(aud, unit, epoch);
-  const jwk = config.keys.find((entry) => entry.kid === kid && entry.active);
-  if (!jwk) {
-    throw new Error(`Mint config does not contain an active signing key for ${kid}`);
-  }
-  return jwk;
-}
-
-async function prepareOutputs(
-  specs: ReadonlyArray<{ aud: string; unit: string }>,
-  config: MintConfigDocument,
-): Promise<PreparedSlot[]> {
-  const keyCache = new Map<string, CryptoKey>();
-  const slots: PreparedSlot[] = [];
-
-  for (const spec of specs) {
-    const kid = formatKeyId(spec.aud, spec.unit, config.currentEpoch);
-    let publicKey = keyCache.get(kid);
-    if (!publicKey) {
-      const jwk = findActiveKey(config, spec.aud, spec.unit, config.currentEpoch);
-      publicKey = await importPublicIssuerKey(jwk);
-      keyCache.set(kid, publicKey);
-    }
-    const { state, request } = await createBlindedToken(publicKey, kid);
-    slots.push({ state, request, publicKey });
-  }
-
-  return slots;
-}
-
-async function finalizeSlots(
-  slots: readonly PreparedSlot[],
-  signatures: readonly BlindSignatureItem[],
-): Promise<BlindToken[]> {
-  if (signatures.length !== slots.length) {
-    throw new Error(`Expected ${slots.length} blind signatures, received ${signatures.length}`);
-  }
-
-  const tokens: BlindToken[] = [];
-  for (let i = 0; i < slots.length; i += 1) {
-    const slot = slots[i]!;
-    const sigItem = signatures[i]!;
-    if (sigItem.kid !== slot.state.kid) {
-      throw new Error(`Signature kid mismatch at index ${i}: expected ${slot.state.kid}, got ${sigItem.kid}`);
-    }
-    tokens.push(await finalizeBlindToken(slot.publicKey, slot.state, sigItem.blindSig));
-  }
-  return tokens;
-}
-
-function resolveUnitCredits(config: MintConfigDocument, aud: string, unit: string): number {
-  if (aud === 'mint') {
-    const denom = config.mintDenominations.find((d) => d.unit === unit);
-    if (!denom) {
-      throw new Error(`Unknown mint denomination unit: ${unit}`);
-    }
-    return denom.credits;
-  }
-  const tariff = config.tariffs.find((t) => t.aud === aud && t.unit === unit);
-  if (!tariff) {
-    throw new Error(`Unknown service tariff: ${aud}:${unit}`);
-  }
-  return tariff.credits;
-}
-
-export async function claimInvite(params: {
-  mintUrl?: string;
-  inviteCode: string;
-  credits?: number;
-  config?: MintConfigDocument;
-  fetchFn?: typeof fetch;
-}): Promise<{ tokens: BlindToken[]; credits: number; config: MintConfigDocument }> {
-  const fetchFn = params.fetchFn ?? fetch;
-  const mintUrl = resolveMintUrl(undefined, params.mintUrl);
-  const inviteCode = params.inviteCode.trim();
-  const config = params.config ?? (await fetchMintConfig(mintUrl, fetchFn));
-
-  let credits = params.credits;
-  if (credits === undefined) {
-    const preview = await previewInvite({ mintUrl, inviteCode, fetchFn });
-    if (!preview.valid || preview.remainingUses <= 0) {
-      throw new Error('Invite is invalid, exhausted, or expired');
-    }
-    credits = preview.credits;
-  }
-
-  const denominations = decomposeCredits(credits, config.mintDenominations);
-  const slots = await prepareOutputs(
-    denominations.map((denom) => ({ aud: 'mint', unit: denom.unit })),
-    config,
-  );
-
-  const res = await fetchFn(`${mintUrl}/v1/invites/redeem`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      inviteCode,
-      outputs: slots.map((s) => s.request),
-    }),
-  });
-  if (!res.ok) {
-    const err = await readErrorPayload(res);
-    throw new BlindTokenHttpError(
-      `Invite redemption failed (${res.status}): ${err.detail}`,
-      { status: res.status, code: err.code, detail: err.detail },
-    );
-  }
-
-  const body = (await res.json()) as { signatures: BlindSignatureItem[] };
-  const tokens = await finalizeSlots(slots, body.signatures);
-  return { tokens, credits, config };
-}
-
-export async function exchangeTokens(params: {
-  mintUrl?: string;
-  inputs: readonly BlindToken[];
-  targetOutputs?: readonly ExchangeTargetRequest[];
-  config?: MintConfigDocument;
-  fetchFn?: typeof fetch;
-  signal?: AbortSignal;
-}): Promise<{ tokens: BlindToken[]; change: BlindToken[]; config: MintConfigDocument }> {
-  if (params.inputs.length === 0) {
-    throw new Error('exchangeTokens requires at least one input token');
-  }
-  if (params.inputs.length > MAX_EXCHANGE_INPUTS) {
-    throw new Error(
-      `exchangeTokens accepts at most ${MAX_EXCHANGE_INPUTS} input tokens per swap, received ${params.inputs.length}`,
-    );
-  }
-
-  const fetchFn = params.fetchFn ?? fetch;
-  const mintUrl = resolveMintUrl(undefined, params.mintUrl);
-  const config = params.config ?? (await fetchMintConfig(mintUrl, fetchFn, params.signal));
-
-  let inputCredits = 0;
-  for (const input of params.inputs) {
-    const parsed = parseKeyId(input.kid);
-    if (!parsed || parsed.aud !== 'mint') {
-      throw new Error(`Exchange input must be a universal mint token, received ${input.kid}`);
-    }
-    inputCredits += resolveUnitCredits(config, 'mint', parsed.unit);
-  }
-
-  const targetSpecs: Array<{ aud: string; unit: string }> = [];
-  const nonMintAudiences = new Set<string>();
-  let targetCredits = 0;
-
-  for (const target of params.targetOutputs ?? []) {
-    const count = target.count ?? 1;
-    if (!Number.isInteger(count) || count <= 0) {
-      throw new Error(`Target output count must be a positive integer, received ${count}`);
-    }
-    if (target.aud !== 'mint') {
-      nonMintAudiences.add(target.aud);
-    }
-    const unitCredits = resolveUnitCredits(config, target.aud, target.unit);
-    targetCredits += unitCredits * count;
-    for (let i = 0; i < count; i += 1) {
-      targetSpecs.push({ aud: target.aud, unit: target.unit });
-    }
-  }
-
-  if (nonMintAudiences.size > 1) {
-    throw new Error(
-      'exchangeTokens allows at most one target service audience per swap to prevent cross-service correlation',
-    );
-  }
-
-  const changeCredits = inputCredits - targetCredits;
-  if (changeCredits < 0) {
-    throw new Error(`Insufficient input credits (${inputCredits}) for requested outputs (${targetCredits})`);
-  }
-
-  const changeSpecs = decomposeCredits(changeCredits, config.mintDenominations).map((d) => ({
-    aud: 'mint',
-    unit: d.unit,
-  }));
-
-  const targetSlots = await prepareOutputs(targetSpecs, config);
-  const changeSlots = await prepareOutputs(changeSpecs, config);
-  const allSlots = [...targetSlots, ...changeSlots];
-
-  if (allSlots.length === 0) {
-    throw new Error('exchangeTokens requires at least one requested output or change output');
-  }
-
   const res = await raceAbort(
-    fetchFn(`${mintUrl}/v1/exchange`, {
+    fetchFn(`${mintUrl}/v1/invites/info`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        inputs: params.inputs,
-        outputs: allSlots.map((s) => s.request),
-      }),
+      body: JSON.stringify({ inviteCode: params.inviteCode.trim() }),
       ...(params.signal ? { signal: params.signal } : {}),
     }),
     params.signal,
@@ -835,57 +787,376 @@ export async function exchangeTokens(params: {
   if (!res.ok) {
     const err = await readErrorPayload(res, params.signal);
     throw new BlindTokenHttpError(
-      `Token exchange failed (${res.status}): ${err.detail}`,
+      `Invite check failed (${res.status}): ${err.detail}`,
+      { status: res.status, code: err.code, detail: err.detail },
+    );
+  }
+  const raw = (await raceAbort(res.json(), params.signal)) as Partial<InvitePreview> | null;
+  return {
+    valid: Boolean(raw?.valid),
+    template: typeof raw?.template === 'string' ? raw.template : null,
+    ...(typeof raw?.label === 'string' ? { label: raw.label } : {}),
+    grants: normalizeInviteGrants(raw?.grants),
+    remainingUses: typeof raw?.remainingUses === 'number' && Number.isFinite(raw.remainingUses) ? raw.remainingUses : 0,
+    expiresAt: typeof raw?.expiresAt === 'string' ? raw.expiresAt : null,
+  };
+}
+
+function findActiveKeyForGrant(
+  config: MintConfigDocument,
+  aud: string,
+  unit: string,
+  nowMs: number = Date.now(),
+): BlindIssuerJwk | undefined {
+  const currentKid = formatKeyId(aud, unit, config.currentEpoch);
+  const exact = config.keys.find(
+    (entry) =>
+      entry.kid === currentKid &&
+      entry.active &&
+      (!entry.notAfter || Date.parse(entry.notAfter) > nowMs),
+  );
+  if (exact) return exact;
+  return config.keys.find(
+    (entry) =>
+      entry.aud === aud &&
+      entry.unit === unit &&
+      entry.active &&
+      (!entry.notAfter || Date.parse(entry.notAfter) > nowMs),
+  );
+}
+
+export function hasActiveKeysForGrants(
+  config: MintConfigDocument,
+  grants: readonly InviteGrantItem[],
+  nowMs: number = Date.now(),
+): boolean {
+  return grants.every((grant) => findActiveKeyForGrant(config, grant.aud, grant.unit, nowMs) !== undefined);
+}
+
+export async function prepareTypedBlindRequests(
+  grants: readonly InviteGrantItem[],
+  config: MintConfigDocument,
+  nowMs: number = Date.now(),
+): Promise<{ states: PreparedBlindState[]; requests: BlindedRequestItem[] }> {
+  const expanded = expandGrants(grants);
+  if (expanded.length === 0) {
+    throw new Error('Invite contains no token grants to redeem');
+  }
+
+  // Verify ALL grants have active signing keys BEFORE blinding any output.
+  const jwkByPair = new Map<string, BlindIssuerJwk>();
+  for (const spec of expanded) {
+    const pairKey = `${spec.aud}:${spec.unit}`;
+    if (!jwkByPair.has(pairKey)) {
+      const jwk = findActiveKeyForGrant(config, spec.aud, spec.unit, nowMs);
+      if (!jwk) {
+        throw new Error(`Mint config does not contain an active signing key for ${spec.aud}:${spec.unit}`);
+      }
+      jwkByPair.set(pairKey, jwk);
+    }
+  }
+
+  const keyCache = new Map<string, CryptoKey>();
+  const states: PreparedBlindState[] = [];
+  const requests: BlindedRequestItem[] = [];
+
+  for (const spec of expanded) {
+    const jwk = jwkByPair.get(`${spec.aud}:${spec.unit}`)!;
+    let publicKey = keyCache.get(jwk.kid);
+    if (!publicKey) {
+      publicKey = await importPublicIssuerKey(jwk);
+      keyCache.set(jwk.kid, publicKey);
+    }
+    const { state, request } = await createBlindedToken(publicKey, jwk.kid);
+    states.push(state);
+    requests.push(request);
+  }
+
+  return { states, requests };
+}
+
+function isInvalidOutputKeyError(error: unknown): boolean {
+  if (!(error instanceof BlindTokenHttpError)) return false;
+  return (
+    error.status === 400 &&
+    (error.code === 'InvalidOutputKey' || /InvalidOutputKey|inactive|expired/i.test(error.detail))
+  );
+}
+
+function isExhaustedAfterRetryError(error: unknown): boolean {
+  if (!(error instanceof BlindTokenHttpError)) return false;
+  return (
+    error.status === 409 ||
+    (error.status === 400 &&
+      (error.code === 'InviteExhausted' ||
+        error.code === 'InviteAlreadyUsed' ||
+        error.code === 'InviteExpired' ||
+        /exhausted|already\s+used|no\s+remaining\s+uses/i.test(error.detail)))
+  );
+}
+
+export async function redeemPreparedTypedInvite(params: {
+  mintUrl?: string;
+  inviteCode: string;
+  states: readonly PreparedBlindState[];
+  config: MintConfigDocument;
+  fetchFn?: typeof fetch;
+  signal?: AbortSignal;
+}): Promise<{ tokens: BlindToken[]; config: MintConfigDocument }> {
+  const fetchFn = params.fetchFn ?? fetch;
+  const mintUrl = resolveMintUrl(undefined, params.mintUrl);
+  const inviteCode = params.inviteCode.trim();
+  const outputs: BlindedRequestItem[] = params.states.map((s) => ({
+    kid: s.kid,
+    blindedMsg: toBase64Url(s.blindedMsg),
+  }));
+
+  const res = await raceAbort(
+    fetchFn(`${mintUrl}/v1/invites/redeem`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ inviteCode, outputs }),
+      ...(params.signal ? { signal: params.signal } : {}),
+    }),
+    params.signal,
+  );
+  if (!res.ok) {
+    const err = await readErrorPayload(res, params.signal);
+    throw new BlindTokenHttpError(
+      `Invite redemption failed (${res.status}): ${err.detail}`,
       { status: res.status, code: err.code, detail: err.detail },
     );
   }
 
-  const body = (await raceAbort(res.json(), params.signal)) as { signatures: BlindSignatureItem[] };
-  const allTokens = await finalizeSlots(allSlots, body.signatures);
+  const body = (await raceAbort(res.json(), params.signal)) as { signatures?: BlindSignatureItem[] };
+  const signatures = Array.isArray(body?.signatures) ? body.signatures : [];
+  if (signatures.length !== params.states.length) {
+    throw new Error(`Expected ${params.states.length} blind signatures, received ${signatures.length}`);
+  }
 
-  return {
-    tokens: allTokens.slice(0, targetSlots.length),
-    change: allTokens.slice(targetSlots.length),
-    config,
+  let activeConfig = params.config;
+  const missingKey = params.states.some((s) => !activeConfig.keys.some((k) => k.kid === s.kid));
+  if (missingKey) {
+    activeConfig = await fetchMintConfig(mintUrl, fetchFn, params.signal, { cache: 'no-store' });
+  }
+
+  const jwkByKid = new Map(activeConfig.keys.map((k) => [k.kid, k]));
+  const keyCache = new Map<string, CryptoKey>();
+  const tokens: BlindToken[] = [];
+
+  for (let i = 0; i < params.states.length; i += 1) {
+    const state = params.states[i]!;
+    const sigItem = signatures[i]!;
+    if (sigItem.kid !== state.kid) {
+      throw new Error(`Signature kid mismatch at index ${i}: expected ${state.kid}, got ${sigItem.kid}`);
+    }
+    let publicKey = keyCache.get(state.kid);
+    if (!publicKey) {
+      const jwk = jwkByKid.get(state.kid);
+      if (!jwk) {
+        throw new Error(`Mint config does not contain public key for ${state.kid}`);
+      }
+      publicKey = await importPublicIssuerKey(jwk);
+      keyCache.set(state.kid, publicKey);
+    }
+    tokens.push(await finalizeBlindToken(publicKey, state, sigItem.blindSig));
+  }
+
+  return { tokens, config: activeConfig };
+}
+
+export async function claimTypedInvite(params: {
+  mintUrl?: string;
+  inviteCode: string;
+  grants?: readonly InviteGrantItem[];
+  template?: string | null;
+  label?: string | null;
+  config?: MintConfigDocument;
+  fetchFn?: typeof fetch;
+  signal?: AbortSignal;
+  requireDwnOnly?: boolean;
+  persistence?: PendingInvitePersistence;
+  keepPendingUntilCommitted?: boolean;
+  nowMs?: number;
+}): Promise<{
+  tokens: BlindToken[];
+  grants: InviteGrantItem[];
+  template: string | null;
+  label?: string | null;
+  config: MintConfigDocument;
+  inviteCodeHash: string;
+}> {
+  const fetchFn = params.fetchFn ?? fetch;
+  const mintUrl = resolveMintUrl(undefined, params.mintUrl);
+  const inviteCode = params.inviteCode.trim();
+  if (!inviteCode) {
+    throw new Error('Enter an invite code first.');
+  }
+  const requireDwnOnly = params.requireDwnOnly ?? true;
+  const nowMs = params.nowMs ?? Date.now();
+  const inviteCodeHash = await hashInviteCode(inviteCode);
+
+  const persisted = params.persistence ? await params.persistence.load(inviteCodeHash) : null;
+  const matchingPersisted = persisted && normalizeBaseUrl(persisted.mintUrl) === mintUrl ? persisted : null;
+
+  let grants: InviteGrantItem[];
+  let template: string | null = params.template ?? matchingPersisted?.template ?? null;
+  let label: string | null | undefined = params.label ?? matchingPersisted?.label;
+
+  if (matchingPersisted) {
+    grants = normalizeInviteGrants(matchingPersisted.grants);
+    if (grants.length === 0) {
+      grants = grantsFromBlindTokens(matchingPersisted.states.map((s) => ({ kid: s.kid })));
+    }
+  } else if (params.grants && params.grants.length > 0) {
+    grants = normalizeInviteGrants(params.grants);
+  } else {
+    const preview = await previewInvite({ mintUrl, inviteCode, fetchFn, signal: params.signal });
+    if (!preview.valid || preview.remainingUses <= 0) {
+      throw new Error('Invite is invalid, exhausted, or expired.');
+    }
+    grants = preview.grants;
+    template = preview.template;
+    label = preview.label;
+  }
+
+  if (grants.length === 0) {
+    throw new Error('Invite contains no storage grants.');
+  }
+
+  if (requireDwnOnly) {
+    const nonDwnAudiences = findNonDwnAudiences(grants);
+    if (nonDwnAudiences.length > 0) {
+      throw new NonDwnInviteError(nonDwnAudiences);
+    }
+  }
+
+  let config = params.config ?? (await fetchMintConfig(mintUrl, fetchFn, params.signal));
+
+  const prepareAndPersistFresh = async (freshConfig: MintConfigDocument): Promise<PreparedBlindState[]> => {
+    const { states } = await prepareTypedBlindRequests(grants, freshConfig, nowMs);
+    if (params.persistence) {
+      await params.persistence.save({
+        inviteCodeHash,
+        mintUrl,
+        grants,
+        template,
+        ...(label !== undefined ? { label } : {}),
+        createdAt: new Date(nowMs).toISOString(),
+        attemptedAt: new Date(nowMs).toISOString(),
+        states: states.map(serializePreparedBlindState),
+      });
+    }
+    return states;
   };
+
+  let states: PreparedBlindState[];
+  let reusedPersisted = false;
+
+  if (matchingPersisted && matchingPersisted.states.length > 0) {
+    states = matchingPersisted.states.map(deserializePreparedBlindState);
+    reusedPersisted = true;
+  } else {
+    if (!hasActiveKeysForGrants(config, grants, nowMs)) {
+      config = await fetchMintConfig(mintUrl, fetchFn, params.signal, { cache: 'no-store' });
+    }
+    states = await prepareAndPersistFresh(config);
+  }
+
+  try {
+    const redeemed = await redeemPreparedTypedInvite({
+      mintUrl,
+      inviteCode,
+      states,
+      config,
+      fetchFn,
+      signal: params.signal,
+    });
+    if (params.persistence && !params.keepPendingUntilCommitted) {
+      await params.persistence.clear(inviteCodeHash);
+    }
+    return {
+      tokens: redeemed.tokens,
+      grants,
+      template,
+      ...(label !== undefined ? { label } : {}),
+      config: redeemed.config,
+      inviteCodeHash,
+    };
+  } catch (err) {
+    // 400 InvalidOutputKey is checked AFTER server redeemIdempotency, so the invite
+    // has NOT been consumed — refetch mint-config.json with no-store, re-blind once, and retry.
+    if (isInvalidOutputKeyError(err)) {
+      const freshConfig = await fetchMintConfig(mintUrl, fetchFn, params.signal, { cache: 'no-store' });
+      const freshStates = await prepareAndPersistFresh(freshConfig);
+      const retried = await redeemPreparedTypedInvite({
+        mintUrl,
+        inviteCode,
+        states: freshStates,
+        config: freshConfig,
+        fetchFn,
+        signal: params.signal,
+      });
+      if (params.persistence && !params.keepPendingUntilCommitted) {
+        await params.persistence.clear(inviteCodeHash);
+      }
+      return {
+        tokens: retried.tokens,
+        grants,
+        template,
+        ...(label !== undefined ? { label } : {}),
+        config: retried.config,
+        inviteCodeHash,
+      };
+    }
+
+    if (reusedPersisted && matchingPersisted?.attemptedAt && isExhaustedAfterRetryError(err)) {
+      await params.persistence?.clear(inviteCodeHash);
+      throw new BlindTokenHttpError(
+        'This invite appears to have been redeemed during a previous interrupted attempt and its 5-minute retry window has expired. Check your storage or contact the invite issuer for a replacement.',
+        {
+          status: err instanceof BlindTokenHttpError ? err.status : 409,
+          code: err instanceof BlindTokenHttpError ? err.code : 'InviteRetryExpired',
+          detail: err instanceof BlindTokenHttpError ? err.detail : 'Retry window expired',
+        },
+      );
+    }
+
+    throw err;
+  }
 }
 
 /**
- * Selects the highest-capacity storage lease unit supported by both the DWN endpoint
- * and an active key+tariff on the mint.
+ * Selects the preferred or highest-capacity storage lease unit supported by both
+ * the DWN endpoint and an active signing key on the mint.
  */
 export function chooseStorageUnit(
   config: MintConfigDocument,
   descriptor: ServerBlindTokenDescriptor,
-): { tariff: TariffEntry; unitSpec: StorageLeaseUnitSpec } {
+  preferredUnit?: string,
+): { unitSpec: StorageLeaseUnitSpec } {
   const candidates = descriptor.units
-    .map((unitSpec) => {
-      const tariff = config.tariffs.find(
-        (t) => t.aud === descriptor.audience && t.unit === unitSpec.unit,
-      );
-      if (!tariff) {
-        return undefined;
-      }
-      const hasActiveKey = config.keys.some(
+    .filter((unitSpec) =>
+      config.keys.some(
         (k) =>
           k.aud === descriptor.audience &&
           k.unit === unitSpec.unit &&
           k.epoch === config.currentEpoch &&
           k.active,
-      );
-      if (!hasActiveKey) {
-        return undefined;
-      }
-      return { tariff, unitSpec };
-    })
-    .filter((entry): entry is { tariff: TariffEntry; unitSpec: StorageLeaseUnitSpec } => Boolean(entry))
-    .sort((a, b) => b.unitSpec.bytes - a.unitSpec.bytes);
+      ),
+    )
+    .sort((a, b) => b.bytes - a.bytes);
+
+  if (preferredUnit) {
+    const exact = candidates.find((u) => u.unit === preferredUnit);
+    if (exact) return { unitSpec: exact };
+  }
 
   const selected = candidates[0];
   if (!selected) {
-    throw new UnsupportedStorageTariffError(descriptor.audience);
+    throw new UnsupportedStorageUnitError(descriptor.audience);
   }
-  return selected;
+  return { unitSpec: selected };
 }
 
 export interface EndpointBlindTokenInfo {

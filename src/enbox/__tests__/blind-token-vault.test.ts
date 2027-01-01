@@ -4,22 +4,24 @@ import { RSABSSA } from '@cloudflare/blindrsa-ts';
 import {
   formatKeyId,
   fromBase64Url,
-  MAX_EXCHANGE_INPUTS,
   type MintConfigDocument,
-  parseKeyId,
+  NON_DWN_INVITE_MESSAGE,
+  NonDwnInviteError,
   type ServerBlindTokenDescriptor,
+  STORAGE_UNIT_1GB_1YR,
+  STORAGE_UNIT_50MB_1YR,
   toBase64Url,
 } from '@/lib/blind-tokens';
 import {
   BLIND_TOKENS_SECRET_KEY,
   claimAndStoreInvite,
-  countAvailableCreditsForEndpoint,
+  countAvailableTokensForEndpoint,
   getVaultSummary,
-  hasCreditsForEndpoint,
-  importMintCredits,
+  hasTokensForEndpoint,
+  importDwnStorageTokens,
   loadBlindTokenVault,
-  redeemStorageBlockForDid,
-  refreshMintCredits,
+  pruneExpiredServiceTokens,
+  redeemStorageTokenForDid,
   saveBlindTokenVault,
 } from '../blind-token-vault';
 
@@ -41,11 +43,10 @@ async function makeBackendMock() {
   const rsaKeys = new Map<string, CryptoKeyPair>();
   const keys = [];
   const specs = [
-    { aud: 'mint', unit: 'c1', epoch: '2026-Q4' },
-    { aud: 'mint', unit: 'c4', epoch: '2026-Q4' },
-    { aud: 'mint', unit: 'c16', epoch: '2026-Q4' },
-    { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', epoch: '2026-Q4' },
-    { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr', epoch: '2026-Q4' },
+    { aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, epoch: '2026-Q4' },
+    { aud: 'dwn-cf-east', unit: STORAGE_UNIT_50MB_1YR, epoch: '2026-Q4' },
+    { aud: 'dwn-cf-west', unit: STORAGE_UNIT_1GB_1YR, epoch: '2026-Q4' },
+    { aud: 'dwn-cf-west', unit: STORAGE_UNIT_50MB_1YR, epoch: '2026-Q4' },
   ];
 
   for (const spec of specs) {
@@ -66,26 +67,22 @@ async function makeBackendMock() {
       aud: spec.aud,
       unit: spec.unit,
       epoch: spec.epoch,
-      notAfter: '2027-01-01T00:00:00.000Z',
-      redeemBefore: '2028-01-01T00:00:00.000Z',
+      notAfter: '2028-01-01T00:00:00.000Z',
+      redeemBefore: '2029-01-01T00:00:00.000Z',
       active: true,
     });
   }
 
   const config: MintConfigDocument = {
-    version: 1,
+    version: 2,
     issuer: 'https://mint.enbox.id',
     suite: 'RSABSSA-SHA384-PSS-Randomized',
-    creditValueUsdCents: 25,
-    mintDenominations: [
-      { unit: 'c1', credits: 1 },
-      { unit: 'c4', credits: 4 },
-      { unit: 'c16', credits: 16 },
-    ],
-    tariffs: [
-      { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', credits: 1 },
-      { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr', credits: 1 },
-    ],
+    units: specs.map(({ aud, unit }) => ({ aud, unit })),
+    templates: {
+      'dwn-storage-1gb-1yr': {
+        grants: specs.map(({ aud, unit }) => ({ aud, unit, count: 1 })),
+      },
+    },
     currentEpoch: '2026-Q4',
     keys,
     issuedAt: '2026-10-01T00:00:00.000Z',
@@ -95,14 +92,20 @@ async function makeBackendMock() {
   const eastDescriptor: ServerBlindTokenDescriptor = {
     audience: 'dwn-cf-east',
     issuerUrls: ['https://mint.enbox.id'],
-    units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+    units: [
+      { unit: STORAGE_UNIT_1GB_1YR, bytes: 1024 ** 3, durationSeconds: 31_536_000 },
+      { unit: STORAGE_UNIT_50MB_1YR, bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+    ],
     registrationUrl: 'https://cf-east.dwn.enbox.id/registration',
     quotaUrl: 'https://cf-east.dwn.enbox.id/registration/quota',
   };
   const westDescriptor: ServerBlindTokenDescriptor = {
     audience: 'dwn-cf-west',
     issuerUrls: ['https://mint.enbox.id'],
-    units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+    units: [
+      { unit: STORAGE_UNIT_1GB_1YR, bytes: 1024 ** 3, durationSeconds: 31_536_000 },
+      { unit: STORAGE_UNIT_50MB_1YR, bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+    ],
     registrationUrl: 'https://cf-west.dwn.enbox.id/registration',
     quotaUrl: 'https://cf-west.dwn.enbox.id/registration/quota',
   };
@@ -110,31 +113,32 @@ async function makeBackendMock() {
   return { config, rsaKeys, suite, eastDescriptor, westDescriptor };
 }
 
-describe('blind-token-vault', () => {
+describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
   let backend: Awaited<ReturnType<typeof makeBackendMock>>;
 
   beforeAll(async () => {
     backend = await makeBackendMock();
   }, 30_000);
 
-  it('returns false from hasCreditsForEndpoint when agent.secrets is absent', async () => {
+  it('returns false from hasTokensForEndpoint when agent.secrets is absent', async () => {
     const bareAgent = { agentDid: { uri: 'did:dht:agent' } };
     expect(
-      await hasCreditsForEndpoint(bareAgent, {
-        audience: 'dwn-cf-east',
-        issuerUrls: ['https://mint.enbox.id'],
-        units: [],
-        registrationUrl: 'https://cf-east.dwn.enbox.id/registration',
-        quotaUrl: 'https://cf-east.dwn.enbox.id/registration/quota',
-      }),
+      await hasTokensForEndpoint(bareAgent, backend.eastDescriptor),
     ).toBe(false);
   });
 
-  it('claims invite credits, swaps on DWN registration, retains service tokens across 503, and clears 409', async () => {
+  it('claims a 4-token dwn-storage-1gb-1yr invite in 1 RT, prefers 1gb for ownerDid and 50mb for agentDid, retains on 503, and clears 409', async () => {
     const agent = createMemorySecretAgent();
     const { config, suite, rsaKeys, eastDescriptor } = backend;
     let dwnMode: 'ok' | 'fail503' | 'conflict409' = 'fail503';
-    let exchangeCalls = 0;
+    const seenKids: string[] = [];
+
+    const grants = [
+      { aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+      { aud: 'dwn-cf-east', unit: STORAGE_UNIT_50MB_1YR, count: 1 },
+      { aud: 'dwn-cf-west', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+      { aud: 'dwn-cf-west', unit: STORAGE_UNIT_50MB_1YR, count: 1 },
+    ];
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -143,12 +147,11 @@ describe('blind-token-vault', () => {
       }
       if (url.endsWith('/v1/invites/info')) {
         return new Response(
-          JSON.stringify({ valid: true, credits: 4, remainingUses: 1, expiresAt: null }),
+          JSON.stringify({ valid: true, template: 'dwn-storage-1gb-1yr', grants, remainingUses: 1, expiresAt: null }),
           { status: 200 },
         );
       }
-      if (url.endsWith('/v1/invites/redeem') || url.endsWith('/v1/exchange')) {
-        if (url.endsWith('/v1/exchange')) exchangeCalls += 1;
+      if (url.endsWith('/v1/invites/redeem')) {
         const body = JSON.parse(String(init?.body)) as {
           outputs: Array<{ kid: string; blindedMsg: string }>;
         };
@@ -162,17 +165,20 @@ describe('blind-token-vault', () => {
         return new Response(JSON.stringify({ signatures }), { status: 200 });
       }
       if (url === 'https://cf-east.dwn.enbox.id/registration') {
+        const body = JSON.parse(String(init?.body)) as { blindTokens: Array<{ kid: string }> };
+        seenKids.push(body.blindTokens[0]!.kid);
         if (dwnMode === 'fail503') {
           return new Response(JSON.stringify({ code: 'UpstreamError', message: 'try again' }), { status: 503 });
         }
         if (dwnMode === 'conflict409') {
           return new Response(JSON.stringify({ code: 'TokenAlreadySpent', message: 'spent' }), { status: 409 });
         }
+        const is1Gb = body.blindTokens[0]!.kid.includes(STORAGE_UNIT_1GB_1YR);
         return new Response(
           JSON.stringify({
             success: true,
-            grantedBytes: 50 * 1024 * 1024,
-            totalStorageBytes: 50 * 1024 * 1024,
+            grantedBytes: is1Gb ? 1024 ** 3 : 50 * 1024 * 1024,
+            totalStorageBytes: is1Gb ? 1024 ** 3 : 50 * 1024 * 1024,
             activeLeases: 1,
           }),
           { status: 200 },
@@ -182,63 +188,66 @@ describe('blind-token-vault', () => {
     });
 
     const claimed = await claimAndStoreInvite(agent, {
-      inviteCode: 'INV-4',
+      inviteCode: 'INV-STORAGE-1GB',
       fetchFn: fetchMock as unknown as typeof fetch,
     });
-    expect(claimed.addedCredits).toBe(4);
-    expect(claimed.summary.totalCredits).toBe(4);
+    expect(claimed.addedCount).toBe(4);
+    expect(claimed.summary.totalServiceTokenCount).toBe(4);
     expect(agent._store.has(BLIND_TOKENS_SECRET_KEY)).toBe(true);
-    expect(await hasCreditsForEndpoint(agent, eastDescriptor)).toBe(true);
+    expect(await countAvailableTokensForEndpoint(agent, eastDescriptor)).toBe(2);
 
-    // Attempt 1 fails with 503: swaps c4 -> dwn-cf-east + 3xc1 change, retains unspent dwn-cf-east token.
+    // Pending invite redemption state must be wiped atomically after saving unblinded tokens.
+    const savedVault = await loadBlindTokenVault(agent);
+    expect(savedVault.pendingInviteRedemptions).toBeUndefined();
+
+    // Attempt 1 fails with 503: selects storage-1gb-1yr first, retains token for safe retry.
     await expect(
-      redeemStorageBlockForDid(agent, {
+      redeemStorageTokenForDid(agent, {
         did: 'did:dht:alice',
         endpoint: 'https://cf-east.dwn.enbox.id',
         descriptor: eastDescriptor,
         fetchFn: fetchMock as unknown as typeof fetch,
       }),
     ).rejects.toThrow(/503/);
+    expect(seenKids[0]).toBe('dwn-cf-east:storage-1gb-1yr:2026-Q4');
+    expect(await countAvailableTokensForEndpoint(agent, eastDescriptor)).toBe(2);
 
-    expect(exchangeCalls).toBe(1);
-    const after503 = await loadBlindTokenVault(agent);
-    expect(after503.mintCredits.map((t) => parseKeyId(t.kid)?.unit)).toEqual(['c1', 'c1', 'c1']);
-    expect(after503.serviceTokens['dwn-cf-east']).toHaveLength(1);
-
-    // Retry succeeds on 200 OK WITHOUT another exchange call and removes the spent service token.
+    // Retry succeeds on 200 OK with storage-1gb-1yr and removes only the spent 1gb token.
     dwnMode = 'ok';
-    const registered = await redeemStorageBlockForDid(agent, {
+    const ownerRes = await redeemStorageTokenForDid(agent, {
       did: 'did:dht:alice',
       endpoint: 'https://cf-east.dwn.enbox.id',
       descriptor: eastDescriptor,
       fetchFn: fetchMock as unknown as typeof fetch,
     });
-    expect(registered.grantedBytes).toBe(50 * 1024 * 1024);
-    expect(exchangeCalls).toBe(1);
+    expect(ownerRes.unit).toBe(STORAGE_UNIT_1GB_1YR);
+    expect(ownerRes.grantedBytes).toBe(1024 ** 3);
+    expect(await countAvailableTokensForEndpoint(agent, eastDescriptor)).toBe(1);
 
-    const after200 = await getVaultSummary(agent);
-    expect(after200.totalCredits).toBe(3);
-    expect(after200.totalServiceTokenCount).toBe(0);
-
-    // 409 TokenAlreadySpent removes the dead service token cleanly after failed submit.
+    // Remaining token is storage-50mb-1yr -> 409 removes dead token cleanly.
     dwnMode = 'conflict409';
     await expect(
-      redeemStorageBlockForDid(agent, {
-        did: 'did:dht:alice',
+      redeemStorageTokenForDid(agent, {
+        did: 'did:dht:agent',
         endpoint: 'https://cf-east.dwn.enbox.id',
         descriptor: eastDescriptor,
+        preferredUnit: STORAGE_UNIT_50MB_1YR,
+        strictUnit: true,
         fetchFn: fetchMock as unknown as typeof fetch,
       }),
     ).rejects.toThrow(/409/);
-    const after409 = await getVaultSummary(agent);
-    expect(after409.totalCredits).toBe(2);
-    expect(after409.totalServiceTokenCount).toBe(0);
+    expect(await countAvailableTokensForEndpoint(agent, eastDescriptor)).toBe(0);
   }, 30_000);
 
-  it('serializes concurrent multi-endpoint registrations and supports refreshing credits', async () => {
+  it('persists PreparedBlindState inside encrypted vault across dropped redeem and replays identical outputs on retry', async () => {
     const agent = createMemorySecretAgent();
-    const { config, suite, rsaKeys, eastDescriptor, westDescriptor } = backend;
-    const exchangeInputsSeen = new Set<string>();
+    const { config, suite, rsaKeys } = backend;
+    const grants = [
+      { aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+      { aud: 'dwn-cf-west', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+    ];
+    let firstOutputs: string | null = null;
+    let calls = 0;
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -247,23 +256,20 @@ describe('blind-token-vault', () => {
       }
       if (url.endsWith('/v1/invites/info')) {
         return new Response(
-          JSON.stringify({ valid: true, credits: 4, remainingUses: 1, expiresAt: null }),
+          JSON.stringify({ valid: true, template: 'dwn-storage-1gb-1yr', grants, remainingUses: 1, expiresAt: null }),
           { status: 200 },
         );
       }
-      if (url.endsWith('/v1/invites/redeem') || url.endsWith('/v1/exchange')) {
+      if (url.endsWith('/v1/invites/redeem')) {
+        calls += 1;
         const body = JSON.parse(String(init?.body)) as {
-          inputs?: Array<{ kid: string; msg: string }>;
           outputs: Array<{ kid: string; blindedMsg: string }>;
         };
-        if (url.endsWith('/v1/exchange') && body.inputs) {
-          for (const inp of body.inputs) {
-            if (exchangeInputsSeen.has(inp.msg)) {
-              return new Response(JSON.stringify({ code: 'TokenAlreadySpent' }), { status: 409 });
-            }
-            exchangeInputsSeen.add(inp.msg);
-          }
+        if (calls === 1) {
+          firstOutputs = JSON.stringify(body.outputs);
+          throw new Error('socket closed');
         }
+        expect(JSON.stringify(body.outputs)).toBe(firstOutputs);
         const signatures = await Promise.all(
           body.outputs.map(async (out) => {
             const kp = rsaKeys.get(out.kid)!;
@@ -273,12 +279,99 @@ describe('blind-token-vault', () => {
         );
         return new Response(JSON.stringify({ signatures }), { status: 200 });
       }
+      return new Response('missing', { status: 404 });
+    });
+
+    await expect(
+      claimAndStoreInvite(agent, {
+        inviteCode: 'INV-RETRY-VAULT',
+        fetchFn: fetchMock as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/socket closed/);
+
+    const midVault = await loadBlindTokenVault(agent);
+    expect(Object.keys(midVault.pendingInviteRedemptions ?? {})).toHaveLength(1);
+
+    const recovered = await claimAndStoreInvite(agent, {
+      inviteCode: 'INV-RETRY-VAULT',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(recovered.addedCount).toBe(2);
+    const finalVault = await loadBlindTokenVault(agent);
+    expect(finalVault.pendingInviteRedemptions).toBeUndefined();
+  }, 30_000);
+
+  it('refuses non-DWN app bundle invites in claimAndStoreInvite without consuming the invite', async () => {
+    const agent = createMemorySecretAgent();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/v1/invites/info')) {
+        return new Response(
+          JSON.stringify({
+            valid: true,
+            template: 'partner-bundle',
+            grants: [
+              { aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+              { aud: 'partner-app', unit: 'plan-13w', count: 1 },
+            ],
+            remainingUses: 1,
+            expiresAt: null,
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Should not call ${String(input)}`);
+    });
+
+    await expect(
+      claimAndStoreInvite(agent, {
+        inviteCode: 'APP-BUNDLE',
+        fetchFn: fetchMock as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(new NonDwnInviteError(['partner-app'], NON_DWN_INVITE_MESSAGE));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('imports typed DWN tokens idempotently, rejects aud=mint tokens, and redeems 1gb for ownerDid and 50mb for agentDid on East and West', async () => {
+    const agent = createMemorySecretAgent();
+    const { config, suite, rsaKeys, eastDescriptor, westDescriptor } = backend;
+
+    const signToken = async (aud: string, unit: string) => {
+      const kid = formatKeyId(aud, unit, '2026-Q4');
+      const kp = rsaKeys.get(kid)!;
+      const msg = crypto.getRandomValues(new Uint8Array(32));
+      const blindReq = await suite.blind(kp.publicKey, msg);
+      const blindSig = await suite.blindSign(kp.privateKey, blindReq.blindedMsg);
+      const sig = await suite.finalize(kp.publicKey, msg, blindSig, blindReq.inv);
+      return { kid, msg: toBase64Url(msg), sig: toBase64Url(sig) };
+    };
+
+    // Must reject legacy aud=mint tokens cleanly.
+    await expect(
+      importDwnStorageTokens(agent, {
+        tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm', sig: 's' }],
+      }),
+    ).rejects.toThrow(/invalid DWN storage token/i);
+
+    const bundle = [
+      await signToken('dwn-cf-east', STORAGE_UNIT_1GB_1YR),
+      await signToken('dwn-cf-east', STORAGE_UNIT_50MB_1YR),
+      await signToken('dwn-cf-west', STORAGE_UNIT_1GB_1YR),
+      await signToken('dwn-cf-west', STORAGE_UNIT_50MB_1YR),
+    ];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/mint-config.json')) {
+        return new Response(JSON.stringify(config), { status: 200 });
+      }
       if (url.endsWith('/registration')) {
+        const body = JSON.parse(String(init?.body)) as { blindTokens: Array<{ kid: string }> };
+        const is1Gb = body.blindTokens[0]!.kid.includes(STORAGE_UNIT_1GB_1YR);
         return new Response(
           JSON.stringify({
             success: true,
-            grantedBytes: 50 * 1024 * 1024,
-            totalStorageBytes: 50 * 1024 * 1024,
+            grantedBytes: is1Gb ? 1024 ** 3 : 50 * 1024 * 1024,
+            totalStorageBytes: is1Gb ? 1024 ** 3 : 50 * 1024 * 1024,
             activeLeases: 1,
           }),
           { status: 200 },
@@ -287,59 +380,106 @@ describe('blind-token-vault', () => {
       return new Response('missing', { status: 404 });
     });
 
-    await claimAndStoreInvite(agent, {
-      inviteCode: 'INV-CONCURRENT',
+    const first = await importDwnStorageTokens(agent, {
+      tokens: bundle,
+      mintUrl: 'https://mint.enbox.id',
       fetchFn: fetchMock as unknown as typeof fetch,
     });
+    expect(first.addedCount).toBe(4);
 
-    // Register East and West simultaneously against one c4 credit note.
-    const [eastRes, westRes] = await Promise.all([
-      redeemStorageBlockForDid(agent, {
+    // Re-importing identical tokens is a no-op
+    const dup = await importDwnStorageTokens(agent, {
+      tokens: bundle,
+      mintUrl: 'https://mint.enbox.id',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(dup.addedCount).toBe(0);
+
+    // agentDid spends strict 50mb sync tokens on East & West
+    const agentEast = await redeemStorageTokenForDid(agent, {
+      did: 'did:dht:agent',
+      endpoint: 'https://cf-east.dwn.enbox.id',
+      descriptor: eastDescriptor,
+      preferredUnit: STORAGE_UNIT_50MB_1YR,
+      strictUnit: true,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(agentEast.unit).toBe(STORAGE_UNIT_50MB_1YR);
+
+    const agentWest = await redeemStorageTokenForDid(agent, {
+      did: 'did:dht:agent',
+      endpoint: 'https://cf-west.dwn.enbox.id',
+      descriptor: westDescriptor,
+      preferredUnit: STORAGE_UNIT_50MB_1YR,
+      strictUnit: true,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(agentWest.unit).toBe(STORAGE_UNIT_50MB_1YR);
+
+    // ownerDid spends 1gb tokens on East & West
+    const [ownerEast, ownerWest] = await Promise.all([
+      redeemStorageTokenForDid(agent, {
         did: 'did:dht:alice',
         endpoint: 'https://cf-east.dwn.enbox.id',
         descriptor: eastDescriptor,
         fetchFn: fetchMock as unknown as typeof fetch,
       }),
-      redeemStorageBlockForDid(agent, {
+      redeemStorageTokenForDid(agent, {
         did: 'did:dht:alice',
         endpoint: 'https://cf-west.dwn.enbox.id',
         descriptor: westDescriptor,
         fetchFn: fetchMock as unknown as typeof fetch,
       }),
     ]);
+    expect(ownerEast.unit).toBe(STORAGE_UNIT_1GB_1YR);
+    expect(ownerWest.unit).toBe(STORAGE_UNIT_1GB_1YR);
+    expect((await getVaultSummary(agent)).totalServiceTokenCount).toBe(0);
 
-    expect(eastRes.registration.success).toBe(true);
-    expect(westRes.registration.success).toBe(true);
-
-    const summary = await refreshMintCredits(agent, {
+    // Fallback check: when only a storage-50mb-1yr token is held, ownerDid falls back cleanly to 50mb!
+    const fallback50mb = await signToken('dwn-cf-east', STORAGE_UNIT_50MB_1YR);
+    await importDwnStorageTokens(agent, {
+      tokens: [fallback50mb],
+      mintUrl: 'https://mint.enbox.id',
       fetchFn: fetchMock as unknown as typeof fetch,
     });
-    expect(summary.totalCredits).toBe(2);
-    expect(summary.denominations).toEqual([
-      { unit: 'c1', count: 2, creditsPerToken: 1, totalCredits: 2 },
-    ]);
+    const fallbackRes = await redeemStorageTokenForDid(agent, {
+      did: 'did:dht:alice',
+      endpoint: 'https://cf-east.dwn.enbox.id',
+      descriptor: eastDescriptor,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(fallbackRes.unit).toBe(STORAGE_UNIT_50MB_1YR);
+    expect(fallbackRes.grantedBytes).toBe(50 * 1024 * 1024);
   }, 30_000);
 
-  it('rejects cross-origin registrationUrl without swapping or spending credits', async () => {
+  it('rejects cross-origin registrationUrl without spending tokens and prunes expired service tokens locally', async () => {
     const agent = createMemorySecretAgent();
     await saveBlindTokenVault(agent, {
-      version: 1,
+      version: 2,
       mintUrl: 'https://mint.enbox.id',
-      mintCredits: [
-        {
-          kid: 'mint:c4:2026-Q4',
-          msg: 'note-1',
-          sig: 'sig-1',
-          credits: 4,
-          addedAt: '2026-11-23T00:00:00.000Z',
-        },
-      ],
-      serviceTokens: {},
+      serviceTokens: {
+        'dwn-cf-east': [
+          {
+            kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4',
+            msg: 'active-1',
+            sig: 'sig-1',
+            addedAt: '2026-11-23T00:00:00.000Z',
+            redeemBefore: '2029-01-01T00:00:00.000Z',
+          },
+          {
+            kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q1',
+            msg: 'expired-1',
+            sig: 'sig-2',
+            addedAt: '2026-01-01T00:00:00.000Z',
+            redeemBefore: '2026-06-01T00:00:00.000Z',
+          },
+        ],
+      },
     });
 
     const fetchSpy = vi.fn();
     await expect(
-      redeemStorageBlockForDid(agent, {
+      redeemStorageTokenForDid(agent, {
         did: 'did:dht:alice',
         endpoint: 'https://cf-east.dwn.enbox.id',
         descriptor: {
@@ -349,259 +489,14 @@ describe('blind-token-vault', () => {
         fetchFn: fetchSpy as unknown as typeof fetch,
       }),
     ).rejects.toThrow(/origin/i);
-
     expect(fetchSpy).not.toHaveBeenCalled();
-    expect((await getVaultSummary(agent)).totalCredits).toBe(4);
+
+    const beforePrune = await getVaultSummary(agent, Date.parse('2026-11-24T00:00:00.000Z'));
+    expect(beforePrune.totalServiceTokenCount).toBe(1);
+    expect(beforePrune.expiredServiceTokenCount).toBe(1);
+
+    const pruned = await pruneExpiredServiceTokens(agent, Date.parse('2026-11-24T00:00:00.000Z'));
+    expect(pruned.totalServiceTokenCount).toBe(1);
+    expect(pruned.expiredServiceTokenCount).toBe(0);
   });
-
-  it('checks issuerUrls compatibility in hasCreditsForEndpoint', async () => {
-    const agent = createMemorySecretAgent();
-    await saveBlindTokenVault(agent, {
-      version: 1,
-      mintUrl: 'https://mint.enbox.id',
-      mintCredits: [
-        {
-          kid: 'mint:c1:2026-Q4',
-          msg: 'note-1',
-          sig: 'sig-1',
-          credits: 1,
-          addedAt: '2026-11-23T00:00:00.000Z',
-        },
-      ],
-      serviceTokens: {},
-    });
-
-    expect(await hasCreditsForEndpoint(agent, backend.eastDescriptor)).toBe(true);
-    expect(
-      await hasCreditsForEndpoint(agent, {
-        ...backend.eastDescriptor,
-        issuerUrls: ['https://other-mint.example'],
-      }),
-    ).toBe(false);
-
-    // An already-minted service token for the audience remains spendable even if issuerUrls changed.
-    await saveBlindTokenVault(agent, {
-      version: 1,
-      mintUrl: 'https://mint.enbox.id',
-      mintCredits: [],
-      serviceTokens: {
-        'dwn-cf-east': [
-          {
-            kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4',
-            msg: 'svc-1',
-            sig: 'sig-1',
-            credits: 1,
-            addedAt: '2026-11-23T00:00:00.000Z',
-          },
-        ],
-      },
-    });
-    expect(
-      await hasCreditsForEndpoint(agent, {
-        ...backend.eastDescriptor,
-        issuerUrls: ['https://other-mint.example'],
-      }),
-    ).toBe(true);
-  });
-
-  it('batches refreshMintCredits over MAX_EXCHANGE_INPUTS and cleans up expired-only vaults', async () => {
-    const agent = createMemorySecretAgent();
-    const { config, suite, rsaKeys } = backend;
-    const batchSizes: number[] = [];
-
-    const initialNotes = [
-      ...Array.from({ length: 31 }, (_, i) => ({
-        kid: 'mint:c1:2026-Q4',
-        msg: `c1-a-${i}`,
-        sig: 'sig',
-        credits: 1,
-        addedAt: '2026-11-23T00:00:00.000Z',
-        redeemBefore: '2028-01-01T00:00:00.000Z',
-      })),
-      {
-        kid: 'mint:c4:2026-Q4',
-        msg: 'c4-mid',
-        sig: 'sig',
-        credits: 4,
-        addedAt: '2026-11-23T00:00:00.000Z',
-        redeemBefore: '2028-01-01T00:00:00.000Z',
-      },
-      {
-        kid: 'mint:c1:2026-Q4',
-        msg: 'c1-tail',
-        sig: 'sig',
-        credits: 1,
-        addedAt: '2026-11-23T00:00:00.000Z',
-        redeemBefore: '2028-01-01T00:00:00.000Z',
-      },
-    ];
-
-    await saveBlindTokenVault(agent, {
-      version: 1,
-      mintUrl: 'https://mint.enbox.id',
-      mintCredits: initialNotes,
-      serviceTokens: {},
-    });
-
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith('/.well-known/mint-config.json')) {
-        return new Response(JSON.stringify(config), { status: 200 });
-      }
-      if (url.endsWith('/v1/exchange')) {
-        const body = JSON.parse(String(init?.body)) as {
-          inputs: Array<{ kid: string }>;
-          outputs: Array<{ kid: string; blindedMsg: string }>;
-        };
-        batchSizes.push(body.inputs.length);
-        const signatures = await Promise.all(
-          body.outputs.map(async (out) => {
-            const kp = rsaKeys.get(out.kid)!;
-            const blindSig = await suite.blindSign(kp.privateKey, fromBase64Url(out.blindedMsg));
-            return { kid: out.kid, blindSig: toBase64Url(blindSig) };
-          }),
-        );
-        return new Response(JSON.stringify({ signatures }), { status: 200 });
-      }
-      return new Response('missing', { status: 404 });
-    });
-
-    const consolidated = await refreshMintCredits(agent, {
-      fetchFn: fetchMock as unknown as typeof fetch,
-      nowMs: Date.parse('2026-11-24T00:00:00.000Z'),
-    });
-
-    expect(batchSizes.every((size) => size <= MAX_EXCHANGE_INPUTS)).toBe(true);
-    expect(batchSizes).toEqual([32, 1, 6]);
-    expect(consolidated.totalCredits).toBe(36);
-    expect(consolidated.mintTokenCount).toBe(3);
-    expect(consolidated.denominations).toEqual([
-      { unit: 'c16', count: 2, creditsPerToken: 16, totalCredits: 32 },
-      { unit: 'c4', count: 1, creditsPerToken: 4, totalCredits: 4 },
-    ]);
-
-    // Expired-only notes should be pruned locally without hitting /v1/exchange.
-    await saveBlindTokenVault(agent, {
-      version: 1,
-      mintUrl: 'https://mint.enbox.id',
-      mintCredits: [
-        {
-          kid: 'mint:c1:2026-Q1',
-          msg: 'expired-1',
-          sig: 'sig',
-          credits: 1,
-          addedAt: '2026-01-01T00:00:00.000Z',
-          redeemBefore: '2026-06-01T00:00:00.000Z',
-        },
-      ],
-      serviceTokens: {},
-    });
-    const fetchNoop = vi.fn();
-    const pruned = await refreshMintCredits(agent, {
-      fetchFn: fetchNoop as unknown as typeof fetch,
-      nowMs: Date.parse('2026-11-24T00:00:00.000Z'),
-    });
-    expect(fetchNoop).not.toHaveBeenCalled();
-    expect(pruned.totalCredits).toBe(0);
-    expect(pruned.expiredMintTokenCount).toBe(0);
-  }, 30_000);
-
-  it('imports aud=mint tokens idempotently, guards against mint switches, and redeems multiple storage blocks on cf-east and cf-west', async () => {
-    const agent = createMemorySecretAgent();
-    const { config, suite, rsaKeys, eastDescriptor, westDescriptor } = backend;
-    const seenRegistrationCounts: number[] = [];
-
-    const signMintToken = async (unit: 'c4' | 'c1') => {
-      const kid = formatKeyId('mint', unit, '2026-Q4');
-      const kp = rsaKeys.get(kid)!;
-      const msg = crypto.getRandomValues(new Uint8Array(32));
-      const blindReq = await suite.blind(kp.publicKey, msg);
-      const blindSig = await suite.blindSign(kp.privateKey, blindReq.blindedMsg);
-      const sig = await suite.finalize(kp.publicKey, msg, blindSig, blindReq.inv);
-      return { kid, msg: toBase64Url(msg), sig: toBase64Url(sig) };
-    };
-
-    const starterTokens = [await signMintToken('c4'), await signMintToken('c1')];
-
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith('/.well-known/mint-config.json')) {
-        return new Response(JSON.stringify(config), { status: 200 });
-      }
-      if (url.endsWith('/v1/exchange')) {
-        const body = JSON.parse(String(init?.body)) as {
-          outputs: Array<{ kid: string; blindedMsg: string }>;
-        };
-        const signatures = await Promise.all(
-          body.outputs.map(async (out) => {
-            const kp = rsaKeys.get(out.kid)!;
-            const blindSig = await suite.blindSign(kp.privateKey, fromBase64Url(out.blindedMsg));
-            return { kid: out.kid, blindSig: toBase64Url(blindSig) };
-          }),
-        );
-        return new Response(JSON.stringify({ signatures }), { status: 200 });
-      }
-      if (url.endsWith('/registration')) {
-        const body = JSON.parse(String(init?.body)) as { blindTokens?: unknown[] };
-        const count = Array.isArray(body.blindTokens) ? body.blindTokens.length : 1;
-        seenRegistrationCounts.push(count);
-        return new Response(
-          JSON.stringify({
-            success: true,
-            grantedBytes: count * 50 * 1024 * 1024,
-            totalStorageBytes: count * 50 * 1024 * 1024,
-            activeLeases: 1,
-          }),
-          { status: 200 },
-        );
-      }
-      return new Response('missing', { status: 404 });
-    });
-
-    const firstImport = await importMintCredits(agent, {
-      tokens: starterTokens,
-      fetchFn: fetchMock as unknown as typeof fetch,
-    });
-    expect(firstImport.addedCredits).toBe(5);
-    expect(await countAvailableCreditsForEndpoint(agent, eastDescriptor)).toBe(5);
-
-    // Re-importing the exact same tokens is a no-op
-    const duplicateImport = await importMintCredits(agent, {
-      tokens: starterTokens,
-      fetchFn: fetchMock as unknown as typeof fetch,
-    });
-    expect(duplicateImport.addedCredits).toBe(0);
-
-    // Importing from a different mint while active credits exist must fail rather than relabeling notes.
-    await expect(
-      importMintCredits(agent, {
-        tokens: starterTokens,
-        mintUrl: 'https://other-mint.example',
-        fetchFn: fetchMock as unknown as typeof fetch,
-      }),
-    ).rejects.toThrow(/belong to https:\/\/mint\.enbox\.id/i);
-
-    const eastRes = await redeemStorageBlockForDid(agent, {
-      did: 'did:dht:alice',
-      endpoint: 'https://cf-east.dwn.enbox.id',
-      descriptor: eastDescriptor,
-      count: 2,
-      fetchFn: fetchMock as unknown as typeof fetch,
-    });
-    expect(eastRes.grantedBytes).toBe(2 * 50 * 1024 * 1024);
-    expect(await countAvailableCreditsForEndpoint(agent, westDescriptor)).toBe(3);
-
-    const westRes = await redeemStorageBlockForDid(agent, {
-      did: 'did:dht:alice',
-      endpoint: 'https://cf-west.dwn.enbox.id',
-      descriptor: westDescriptor,
-      count: 2,
-      fetchFn: fetchMock as unknown as typeof fetch,
-    });
-    expect(westRes.grantedBytes).toBe(2 * 50 * 1024 * 1024);
-    expect(seenRegistrationCounts).toEqual([2, 2]);
-
-    const finalSummary = await getVaultSummary(agent);
-    expect(finalSummary.totalCredits).toBe(1);
-  }, 30_000);
 });

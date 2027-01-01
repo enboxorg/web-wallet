@@ -3,23 +3,35 @@ import type { ServerInfo } from '@enbox/dwn-clients';
 import {
   type BlindToken,
   DEFAULT_MINT_URL,
+  fetchEndpointBlindTokenInfo,
+  findNonDwnAudiences,
+  type InviteGrantItem,
   type InvitePreview,
+  isDwnAudience,
+  NonDwnInviteError,
+  normalizeInviteGrants,
   parseKeyId,
   previewInvite,
   type ServerBlindTokenDescriptor,
+  STORAGE_UNIT_50MB_1YR,
+  type StorageGrantsSummary,
+  summarizeStorageGrants,
 } from '@/lib/blind-tokens';
 import {
-  type EndpointTariffCost,
-  evaluateCreditNeeds,
+  evaluateStorageTokenNeeds,
   parseDwnRegistrationCapabilities,
   probeDwnEndpoint,
   selectPreferredRegistrationMethod,
+  validateBlindTokenDescriptor,
 } from '@/lib/dwn-gate';
+import { DEFAULT_DWN_ENDPOINTS, normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
 import {
   type BlindTokenVaultSummary,
   claimAndStoreInvite,
+  getReusablePendingRegistrationEndpoints,
   getVaultSummary,
-  importMintCredits,
+  importDwnStorageTokens,
+  redeemStorageTokenForDid,
 } from '@/enbox/blind-token-vault';
 import {
   ensureRegistrationForDids,
@@ -28,40 +40,37 @@ import {
 } from '@/enbox/registration';
 import type { EnboxAgent } from '@/enbox/types';
 
-export interface OpenerStarterAvailability {
-  credits: number;
-  blocksPerEndpoint: number;
-  storageMbPerNode: number;
+export interface OpenerStarterStorageAvailability {
+  mintUrl?: string;
+  grants: InviteGrantItem[];
+  summary: StorageGrantsSummary;
 }
 
-export interface OpenerStarterClaimResult {
+export interface StarterStorageClaimResult {
   mintUrl: string;
   tokens: BlindToken[];
-  blocksPerEndpoint: number;
 }
 
-export interface RemoteStarterAvailability {
+export interface RemoteStarterStorageAvailability {
   handoffId: string;
   apiBase: string;
-  credits: number;
-  blocksPerEndpoint: number;
-  storageMbPerNode: number;
+  mintUrl: string;
+  grants: InviteGrantItem[];
+  tokenCount: number;
+  summary: StorageGrantsSummary;
   expiresAt: string;
 }
 
 export type OnboardingStorageFundingInput =
   | { source: 'none' }
-  | { source: 'tokens'; claim: OpenerStarterClaimResult }
+  | { source: 'tokens'; claim: StarterStorageClaimResult }
   | { source: 'invite'; inviteCode: string };
 
-const DEFAULT_STARTER_HANDOFF_API_BASE = 'https://api.briand.app';
-const ALLOWED_STARTER_HANDOFF_ORIGINS = new Set([
-  'https://api.briand.app',
+export const DEFAULT_STARTER_HANDOFF_API_BASE = 'https://private-api.briand.app';
+export const ALLOWED_STARTER_HANDOFF_ORIGINS = new Set([
   'https://private-api.briand.app',
-  'https://briand-api.fly.dev',
 ]);
 const HANDOFF_ID_PATTERN = /^[A-Za-z0-9_-]{12,64}$/;
-const STARTER_MAX_BLOCKS_PER_ENDPOINT = 10;
 
 function decodeBase64Url(input: string): string | null {
   try {
@@ -93,33 +102,36 @@ function isAllowedStarterHandoffApiOrigin(origin: string): boolean {
   return false;
 }
 
-function parseStarterClaimPayload(data: Record<string, unknown> | null | undefined): OpenerStarterClaimResult {
-  const mintUrl = typeof data?.mintUrl === 'string' ? data.mintUrl : '';
+export function parseStarterClaimPayload(data: Record<string, unknown> | null | undefined): StarterStorageClaimResult {
+  const mintUrl = typeof data?.mintUrl === 'string' && data.mintUrl.trim()
+    ? data.mintUrl.trim()
+    : DEFAULT_MINT_URL;
   const rawTokens = Array.isArray(data?.tokens) ? data.tokens : [];
-  const rawBlocks = Number(data?.blocksPerEndpoint);
 
   const validTokens: BlindToken[] = [];
   for (const item of rawTokens) {
     if (!item || typeof item !== 'object') continue;
     const t = item as Partial<BlindToken>;
     const parsed = typeof t.kid === 'string' ? parseKeyId(t.kid) : null;
-    if (parsed?.aud === 'mint' && typeof t.msg === 'string' && typeof t.sig === 'string') {
+    if (
+      parsed &&
+      isDwnAudience(parsed.aud) &&
+      typeof t.msg === 'string' &&
+      t.msg.length > 0 &&
+      typeof t.sig === 'string' &&
+      t.sig.length > 0
+    ) {
       validTokens.push({ kid: t.kid!, msg: t.msg, sig: t.sig });
     }
   }
 
   if (validTokens.length === 0) {
-    throw new Error('No valid starter storage credits were received from the app.');
+    throw new Error('No valid DWN storage tokens were received from the handoff.');
   }
-
-  const blocksPerEndpoint = Number.isFinite(rawBlocks) && rawBlocks > 0
-    ? Math.min(STARTER_MAX_BLOCKS_PER_ENDPOINT, Math.floor(rawBlocks))
-    : 1;
 
   return {
     mintUrl,
     tokens: validTokens,
-    blocksPerEndpoint,
   };
 }
 
@@ -140,131 +152,202 @@ export function parseStarterHandoffToken(
   return { handoffId, apiBase: decoded };
 }
 
-export function computeInitialStorageBlocks(totalCredits: number, blindEndpointsCount: number): number {
-  if (!Number.isFinite(totalCredits) || totalCredits <= 0 || !Number.isFinite(blindEndpointsCount) || blindEndpointsCount <= 0) {
-    return 1;
+function inviteGrantsCoverDescriptors(
+  grants: readonly InviteGrantItem[],
+  descriptors?: Readonly<Record<string, ServerBlindTokenDescriptor>>,
+  endpoints?: readonly string[],
+): boolean {
+  if (!descriptors) return grants.some((g) => isDwnAudience(g.aud) && g.count > 0);
+  const targetEndpoints = endpoints ?? Object.keys(descriptors);
+  if (targetEndpoints.length === 0) return grants.some((g) => isDwnAudience(g.aud) && g.count > 0);
+
+  const remaining = new Map<string, Map<string, number>>();
+  for (const grant of grants) {
+    if (!isDwnAudience(grant.aud) || grant.count <= 0) continue;
+    const byUnit = remaining.get(grant.aud) ?? new Map<string, number>();
+    byUnit.set(grant.unit, (byUnit.get(grant.unit) ?? 0) + grant.count);
+    remaining.set(grant.aud, byUnit);
   }
-  return Math.min(STARTER_MAX_BLOCKS_PER_ENDPOINT, Math.max(1, Math.floor(totalCredits / blindEndpointsCount)));
+
+  for (const ep of targetEndpoints) {
+    const desc = descriptors[ep];
+    if (!desc) continue;
+    const byUnit = remaining.get(desc.audience);
+    if (!byUnit) return false;
+    const supported = desc.units.map((u) => u.unit);
+    const matchedUnit = supported.length > 0
+      ? supported.find((u) => (byUnit.get(u) ?? 0) > 0)
+      : [...byUnit.entries()].find(([, c]) => c > 0)?.[0];
+    if (!matchedUnit) return false;
+    byUnit.set(matchedUnit, (byUnit.get(matchedUnit) ?? 1) - 1);
+  }
+
+  return true;
 }
 
 /**
  * Returns true only when `preview` was validated against the exact normalized
- * `inviteCode`, is valid with remaining uses, and covers `requiredCredits`.
+ * `inviteCode`, is valid with remaining uses, contains strictly DWN grants,
+ * and covers every required endpoint descriptor.
  */
 export function isMatchingValidInvitePreview(
   preview: InvitePreview | null | undefined,
   inviteCode: string,
-  requiredCredits: number,
+  options?: {
+    blindDescriptors?: Readonly<Record<string, ServerBlindTokenDescriptor>>;
+    requiredEndpoints?: readonly string[];
+  },
 ): boolean {
   const trimmed = inviteCode.trim();
   if (!trimmed || !preview?.valid || preview.remainingUses <= 0) {
     return false;
   }
-  if (preview.credits < requiredCredits) {
+  if (preview.checkedCode !== trimmed) {
     return false;
   }
-  return preview.checkedCode === trimmed;
+  if (preview.grants.length === 0 || findNonDwnAudiences(preview.grants).length > 0) {
+    return false;
+  }
+  return inviteGrantsCoverDescriptors(
+    preview.grants,
+    options?.blindDescriptors,
+    options?.requiredEndpoints,
+  );
 }
 
 /**
  * Validates a manual storage invite code against the configured blind-token
- * endpoint count, reusing an already-verified preview only when it matches
- * the exact normalized invite code and still covers the required credits.
+ * endpoints, refusing to accept invites that include non-DWN app benefits.
  */
 export async function validateStarterInviteCode(params: {
   inviteCode: string;
-  blindEndpointsCount: number;
+  blindDescriptors?: Readonly<Record<string, ServerBlindTokenDescriptor>>;
+  requiredEndpoints?: readonly string[];
   cachedPreview?: InvitePreview | null;
+  mintUrl?: string;
   fetchFn?: typeof fetch;
 }): Promise<{ inviteCode: string; preview: InvitePreview }> {
   const trimmed = params.inviteCode.trim();
   if (!trimmed) {
-    throw new Error(
-      `Enter an Enbox Node storage invite code first (${params.blindEndpointsCount} credits minimum for cloud nodes).`,
-    );
+    throw new Error('Enter an Enbox cloud storage invite code first.');
   }
-  if (isMatchingValidInvitePreview(params.cachedPreview, trimmed, params.blindEndpointsCount)) {
+  if (
+    isMatchingValidInvitePreview(params.cachedPreview, trimmed, {
+      blindDescriptors: params.blindDescriptors,
+      requiredEndpoints: params.requiredEndpoints,
+    })
+  ) {
     return { inviteCode: trimmed, preview: params.cachedPreview! };
   }
   const preview = await previewInvite({
-    mintUrl: DEFAULT_MINT_URL,
+    mintUrl: params.mintUrl ?? DEFAULT_MINT_URL,
     inviteCode: trimmed,
     fetchFn: params.fetchFn,
   });
   if (!preview.valid || preview.remainingUses <= 0) {
     throw new Error('This storage invite code is invalid, already used, or expired.');
   }
-  if (preview.credits < params.blindEndpointsCount) {
-    throw new Error(
-      `This invite has ${preview.credits} credit${preview.credits === 1 ? '' : 's'}, but ${params.blindEndpointsCount} are needed for your cloud Enbox Nodes.`,
-    );
+  const nonDwn = findNonDwnAudiences(preview.grants);
+  if (nonDwn.length > 0) {
+    throw new NonDwnInviteError(nonDwn);
+  }
+  if (!inviteGrantsCoverDescriptors(preview.grants, params.blindDescriptors, params.requiredEndpoints)) {
+    throw new Error('This storage invite does not include storage tokens for all selected cloud nodes.');
   }
   return { inviteCode: trimmed, preview: { ...preview, checkedCode: trimmed } };
 }
 
-/** Check shared vault credits and claim `inviteCode` only when a compatible shortfall remains. */
-export async function claimInviteForShortfall(params: {
+/** Check shared vault tokens and claim `inviteCode` only when endpoints lack matching held DWN tokens. */
+export async function claimInviteForMissingEndpoints(params: {
   agent: EnboxAgent;
-  creditEndpoints: readonly string[];
+  blindEndpoints: readonly string[];
   blindDescriptors: Readonly<Record<string, ServerBlindTokenDescriptor>>;
-  blindTariffs?: Readonly<Record<string, EndpointTariffCost>>;
-  unavailableTariffEndpoints?: readonly string[];
   inviteCode: string;
   cachedPreview: InvitePreview | null;
   fallbackSummary?: BlindTokenVaultSummary | null;
 }): Promise<{ summary: BlindTokenVaultSummary | null; claimed: boolean }> {
   const summary = await getVaultSummary(params.agent).catch(() => params.fallbackSummary ?? null);
-  const needed = evaluateCreditNeeds(params.creditEndpoints, params.blindDescriptors, summary, {
-    tariffs: params.blindTariffs,
-    unavailableTariffEndpoints: params.unavailableTariffEndpoints,
-  });
+  const needed = evaluateStorageTokenNeeds(params.blindEndpoints, params.blindDescriptors, summary);
   if (needed.incompatibleMintMessage) throw new Error(needed.incompatibleMintMessage);
-  if (needed.priceUnavailableMessage) throw new Error(needed.priceUnavailableMessage);
-  if (needed.shortfall <= 0) return { summary, claimed: false };
-  const validated = await validateStarterInviteCode({ inviteCode: params.inviteCode, blindEndpointsCount: needed.shortfall, cachedPreview: params.cachedPreview });
-  const claimed = await claimAndStoreInvite(params.agent, { mintUrl: DEFAULT_MINT_URL, inviteCode: validated.inviteCode });
+  if (!needed.needsInvite) return { summary, claimed: false };
+  const validated = await validateStarterInviteCode({
+    inviteCode: params.inviteCode,
+    blindDescriptors: params.blindDescriptors,
+    requiredEndpoints: needed.missingEndpoints,
+    cachedPreview: params.cachedPreview,
+  });
+  const claimed = await claimAndStoreInvite(params.agent, {
+    mintUrl: DEFAULT_MINT_URL,
+    inviteCode: validated.inviteCode,
+  });
   return { summary: claimed.summary, claimed: true };
 }
 
-function identifyPaidEndpoints(dwnEndpoints: readonly string[], blindEndpoints?: readonly string[], serverInfoByEndpoint?: Record<string, ServerInfo>): Set<string> {
-  if (blindEndpoints !== undefined) return new Set(blindEndpoints);
+function identifyBlindEndpoints(
+  dwnEndpoints: readonly string[],
+  blindEndpoints?: readonly string[],
+  serverInfoByEndpoint?: Record<string, ServerInfo>,
+): Set<string> {
+  if (blindEndpoints !== undefined) return new Set(blindEndpoints.map(normalizeDwnEndpoint));
   const paid = new Set<string>();
   for (const ep of dwnEndpoints) {
-    const info = serverInfoByEndpoint?.[ep];
+    const normalized = normalizeDwnEndpoint(ep);
+    const info = serverInfoByEndpoint?.[normalized] ?? serverInfoByEndpoint?.[ep];
     if (!info) continue;
-    try { if (selectPreferredRegistrationMethod(parseDwnRegistrationCapabilities(info)) === 'blind-token') paid.add(ep); } catch { /* ignore */ }
+    try {
+      if (selectPreferredRegistrationMethod(parseDwnRegistrationCapabilities(info)) === 'blind-token') {
+        paid.add(normalized);
+      }
+    } catch { /* ignore */ }
   }
   return paid;
 }
 
+async function resolveEndpointAudience(
+  endpoint: string,
+  serverInfoByEndpoint?: Record<string, ServerInfo>,
+  fetchFn?: typeof fetch,
+): Promise<string | undefined> {
+  const normalized = normalizeDwnEndpoint(endpoint);
+  const info = serverInfoByEndpoint?.[normalized] ?? serverInfoByEndpoint?.[endpoint];
+  const inlineAud = (info as { blindToken?: { audience?: string } } | undefined)?.blindToken?.audience;
+  if (typeof inlineAud === 'string' && inlineAud.trim()) return inlineAud.trim();
+  try {
+    const fetched = await fetchEndpointBlindTokenInfo(normalized, { fetchFn });
+    return fetched.blindToken?.audience;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Register the agent/vault DID after vault creation & credit import. On 2+ blocks/node,
- * dedicate 1 block/node to the agent DID; on 1-block allocations, reserve paid credits
- * for the primary identity while still registering agentDid on non-credit endpoints.
+ * Register the wallet sync identity (`agentDid`) after vault creation & token import.
+ * - On free/PoW/provider-auth endpoints: always registers `agentDid`.
+ * - On blind-token endpoints: redeems a companion `storage-50mb-1yr` token for `agentDid`
+ *   when the vault holds at least one spare token for `ownerDid` (e.g. `1gb` + `50mb`),
+ *   keeping cross-device vault sync working cleanly without ever consuming `ownerDid`'s `1gb` token!
  */
 export async function registerAgentDidForOnboarding(params: {
   agent: EnboxAgent;
   dwnEndpoints: string[];
-  blindEndpointsCount: number;
   blindEndpoints?: readonly string[];
-  totalBlocksPerEndpoint?: number;
   serverInfoByEndpoint?: Record<string, ServerInfo>;
   acceptedTermsHashesByEndpoint?: Record<string, string>;
+  fetchFn?: typeof fetch;
   signal?: AbortSignal;
   onStatus?: (message: string) => void;
-}): Promise<number | undefined> {
+}): Promise<void> {
   const {
     agent,
     dwnEndpoints,
-    blindEndpointsCount,
     blindEndpoints,
-    totalBlocksPerEndpoint,
     serverInfoByEndpoint,
     acceptedTermsHashesByEndpoint,
+    fetchFn,
     signal,
     onStatus,
   } = params;
-  if (dwnEndpoints.length === 0 || !agent.agentDid?.uri || typeof agent.rpc?.getServerInfo !== 'function') return totalBlocksPerEndpoint;
+  if (dwnEndpoints.length === 0 || !agent.agentDid?.uri || typeof agent.rpc?.getServerInfo !== 'function') return;
 
   const baseOptions: RegistrationExecutionOptions = {
     ...(serverInfoByEndpoint ? { serverInfoByEndpoint } : {}),
@@ -272,7 +355,9 @@ export async function registerAgentDidForOnboarding(params: {
     ...(signal ? { signal } : {}),
     ...(onStatus ? { onStatus } : {}),
   };
+
   const register = async (eps: string[], extra?: RegistrationExecutionOptions) => {
+    if (eps.length === 0) return;
     const opts = { ...baseOptions, ...extra };
     await (Object.keys(opts).length > 0
       ? ensureRegistrationForDids(agent, eps, [agent.agentDid.uri], opts)
@@ -280,59 +365,298 @@ export async function registerAgentDidForOnboarding(params: {
     await agent.sync?.refreshIdentityRouting?.(agent.agentDid.uri).catch(() => {});
   };
 
-  if (blindEndpointsCount === 0) { await register(dwnEndpoints); return totalBlocksPerEndpoint; }
-  if (totalBlocksPerEndpoint && totalBlocksPerEndpoint >= 2) {
-    await register(dwnEndpoints, { storageBlocksPerEndpoint: 1 });
-    return totalBlocksPerEndpoint - 1;
+  const paidSet = identifyBlindEndpoints(dwnEndpoints, blindEndpoints, serverInfoByEndpoint);
+  if (paidSet.size === 0) {
+    await register(dwnEndpoints);
+    return;
   }
-  const paidSet = identifyPaidEndpoints(dwnEndpoints, blindEndpoints, serverInfoByEndpoint);
-  const freeEndpoints = paidSet.size > 0 ? dwnEndpoints.filter((ep) => !paidSet.has(ep)) : [];
-  if (freeEndpoints.length > 0) await register(freeEndpoints);
-  return totalBlocksPerEndpoint;
+
+  const freeEndpoints = dwnEndpoints.filter((ep) => !paidSet.has(normalizeDwnEndpoint(ep)));
+  if (freeEndpoints.length > 0) {
+    await register(freeEndpoints);
+  }
+
+  const paidEndpoints = dwnEndpoints.filter((ep) => paidSet.has(normalizeDwnEndpoint(ep)));
+  const summary = await getVaultSummary(agent).catch(() => null);
+  if (!summary) return;
+
+  const syncEligibleEndpoints: string[] = [];
+  for (const ep of paidEndpoints) {
+    const audience = await resolveEndpointAudience(ep, serverInfoByEndpoint, fetchFn);
+    if (!audience) continue;
+    const audSummary = summary.serviceTokensByAudience[audience];
+    const syncTokenCount = audSummary?.byUnit[STORAGE_UNIT_50MB_1YR] ?? 0;
+    // Spend a 50 MiB sync token for agentDid only when at least one other token
+    // (typically storage-1gb-1yr) remains for the primary ownerDid identity!
+    if (audSummary && audSummary.count >= 2 && syncTokenCount >= 1) {
+      syncEligibleEndpoints.push(ep);
+    }
+  }
+
+  if (syncEligibleEndpoints.length > 0) {
+    await register(syncEligibleEndpoints, {
+      preferredStorageUnit: STORAGE_UNIT_50MB_1YR,
+      strictStorageUnit: true,
+    });
+  }
 }
 
-/** Stores onboarding storage credits and registers the agent DID, returning blocks left for the primary identity. */
+/** Imports or claims typed DWN storage tokens and registers the agent sync DID. */
 export async function applyOnboardingStorageFunding(params: {
   agent: EnboxAgent;
   dwnEndpoints: string[];
-  blindEndpointsCount: number;
   blindEndpoints?: readonly string[];
-  creditsPerBlockRound?: number;
   funding: OnboardingStorageFundingInput;
   serverInfoByEndpoint?: Record<string, ServerInfo>;
   acceptedTermsHashesByEndpoint?: Record<string, string>;
+  fetchFn?: typeof fetch;
   signal?: AbortSignal;
   onStatus?: (message: string) => void;
-}): Promise<number | undefined> {
-  const { agent, blindEndpointsCount, funding, onStatus, signal } = params;
-  const creditsPerRound = Math.max(1, params.creditsPerBlockRound ?? Math.max(1, blindEndpointsCount));
-  let totalBlocksPerEndpoint: number | undefined;
+}): Promise<void> {
+  const { agent, blindEndpoints, funding, onStatus, signal, fetchFn } = params;
 
   if (funding.source === 'tokens') {
-    // Always persist already-claimed starter tokens into the vault before
-    // honoring cancellation so single-use starter credits are never discarded.
-    onStatus?.('Adding storage credits...');
-    const imported = await importMintCredits(agent, { tokens: funding.claim.tokens, mintUrl: funding.claim.mintUrl || DEFAULT_MINT_URL });
-    totalBlocksPerEndpoint = (imported?.addedCredits ?? 0) > 0 && blindEndpointsCount > 0
-      ? Math.min(funding.claim.blocksPerEndpoint, computeInitialStorageBlocks(imported.addedCredits, creditsPerRound))
-      : funding.claim.blocksPerEndpoint;
+    // Always persist already-claimed DWN storage tokens into the vault before
+    // honoring cancellation so single-use starter tokens are never discarded.
+    onStatus?.('Importing cloud storage tokens...');
+    await importDwnStorageTokens(agent, {
+      tokens: funding.claim.tokens,
+      mintUrl: funding.claim.mintUrl || DEFAULT_MINT_URL,
+      fetchFn,
+    });
     throwIfRegistrationAborted(signal);
-  } else if (funding.source === 'invite' && blindEndpointsCount > 0) {
+  } else if (funding.source === 'invite' && (blindEndpoints === undefined || blindEndpoints.length > 0)) {
     throwIfRegistrationAborted(signal);
     onStatus?.('Redeeming storage invite...');
-    const redeemed = await claimAndStoreInvite(agent, { mintUrl: DEFAULT_MINT_URL, inviteCode: funding.inviteCode });
-    totalBlocksPerEndpoint = computeInitialStorageBlocks(redeemed.addedCredits, creditsPerRound);
+    await claimAndStoreInvite(agent, {
+      mintUrl: DEFAULT_MINT_URL,
+      inviteCode: funding.inviteCode,
+      fetchFn,
+      signal,
+    });
     throwIfRegistrationAborted(signal);
   } else {
     throwIfRegistrationAborted(signal);
   }
 
-  return registerAgentDidForOnboarding({ ...params, totalBlocksPerEndpoint });
+  await registerAgentDidForOnboarding(params);
+}
+
+export interface AppliedLeaseEntry {
+  endpoint: string;
+  did: string;
+  unit: string;
+  grantedBytes: number;
+}
+
+export interface ApplyExistingWalletStorageResult {
+  appliedOwner: AppliedLeaseEntry[];
+  appliedAgent: AppliedLeaseEntry[];
+  errors: Array<{ endpoint: string; did: string; message: string }>;
+}
+
+/**
+ * Applies held DWN storage tokens in `vault.serviceTokens` to an existing unlocked
+ * wallet's profile (`ownerDid`, preferring `storage-1gb-1yr` then `storage-50mb-1yr`)
+ * and wallet sync identity (`agentDid`, redeeming companion `storage-50mb-1yr` tokens)
+ * across all matching blind-token endpoints (e.g. East & West).
+ */
+export async function applyHeldStorageTokensToExistingWallet(
+  agent: EnboxAgent,
+  params: {
+    ownerDid: string;
+    dwnEndpoints?: readonly string[];
+    descriptorsByEndpoint?: Readonly<Record<string, ServerBlindTokenDescriptor>>;
+    fetchFn?: typeof fetch;
+    signal?: AbortSignal;
+    onStatus?: (message: string) => void;
+  },
+): Promise<ApplyExistingWalletStorageResult> {
+  const { ownerDid, fetchFn, signal, onStatus } = params;
+  const rawEndpoints = params.dwnEndpoints && params.dwnEndpoints.length > 0
+    ? params.dwnEndpoints
+    : DEFAULT_DWN_ENDPOINTS;
+  const endpoints = [...new Set(rawEndpoints.map(normalizeDwnEndpoint))];
+  const agentDid = agent.agentDid?.uri;
+
+  const appliedOwner: AppliedLeaseEntry[] = [];
+  const appliedAgent: AppliedLeaseEntry[] = [];
+  const errors: Array<{ endpoint: string; did: string; message: string }> = [];
+
+  const pendingOwnerEndpoints = await getReusablePendingRegistrationEndpoints(agent, ownerDid);
+  const pendingAgentEndpoints = agentDid && agentDid !== ownerDid
+    ? await getReusablePendingRegistrationEndpoints(agent, agentDid)
+    : new Set<string>();
+
+  for (const endpoint of endpoints) {
+    throwIfRegistrationAborted(signal);
+    let descriptor = params.descriptorsByEndpoint?.[endpoint];
+    if (!descriptor) {
+      try {
+        const info = await fetchEndpointBlindTokenInfo(endpoint, { fetchFn });
+        if (info.blindToken) {
+          const validated = validateBlindTokenDescriptor(info.blindToken, endpoint);
+          if (validated.ok) descriptor = validated.descriptor;
+        }
+      } catch {
+        continue;
+      }
+    }
+    if (!descriptor) continue;
+
+    // 1. Apply primary storage token (1 GiB preferred, fallback 50 MiB) to ownerDid.
+    const summaryBeforeOwner = await getVaultSummary(agent).catch(() => null);
+    const heldForAud = summaryBeforeOwner?.serviceTokensByAudience[descriptor.audience];
+    if (pendingOwnerEndpoints.has(endpoint)) {
+      try {
+        onStatus?.('Completing cloud storage registration...');
+        await ensureRegistrationForDids(agent, [endpoint], [ownerDid], {
+          serverInfoByEndpoint: {
+            [endpoint]: { registrationRequirements: ['blind-token-v1'], blindToken: descriptor } as never,
+          },
+          signal,
+        });
+      } catch (err) {
+        errors.push({
+          endpoint,
+          did: ownerDid,
+          message: err instanceof Error ? err.message : 'Failed to complete pending registration',
+        });
+      }
+    } else if (heldForAud && heldForAud.count > 0) {
+      try {
+        onStatus?.('Applying cloud storage lease...');
+        const redeemed = await redeemStorageTokenForDid(agent, {
+          did: ownerDid,
+          endpoint,
+          descriptor,
+          fetchFn,
+          signal,
+        });
+        appliedOwner.push({
+          endpoint,
+          did: ownerDid,
+          unit: redeemed.unit,
+          grantedBytes: redeemed.grantedBytes,
+        });
+      } catch (err) {
+        errors.push({
+          endpoint,
+          did: ownerDid,
+          message: err instanceof Error ? err.message : 'Failed to apply storage lease',
+        });
+      }
+    }
+
+    // 2. Apply companion 50 MiB sync storage token to agentDid if still held.
+    if (agentDid && agentDid !== ownerDid && !pendingAgentEndpoints.has(endpoint)) {
+      const summaryBeforeAgent = await getVaultSummary(agent).catch(() => null);
+      const syncCount = summaryBeforeAgent?.serviceTokensByUnit[descriptor.audience]?.[STORAGE_UNIT_50MB_1YR] ?? 0;
+      if (syncCount > 0) {
+        try {
+          const redeemed = await redeemStorageTokenForDid(agent, {
+            did: agentDid,
+            endpoint,
+            descriptor,
+            preferredUnit: STORAGE_UNIT_50MB_1YR,
+            strictUnit: true,
+            fetchFn,
+            signal,
+          });
+          appliedAgent.push({
+            endpoint,
+            did: agentDid,
+            unit: redeemed.unit,
+            grantedBytes: redeemed.grantedBytes,
+          });
+        } catch (err) {
+          errors.push({
+            endpoint,
+            did: agentDid,
+            message: err instanceof Error ? err.message : 'Failed to apply sync storage lease',
+          });
+        }
+      }
+    }
+  }
+
+  if (appliedOwner.length > 0) {
+    await agent.sync?.refreshIdentityRouting?.(ownerDid).catch(() => {});
+  }
+  if (appliedAgent.length > 0 && agentDid) {
+    await agent.sync?.refreshIdentityRouting?.(agentDid).catch(() => {});
+  }
+
+  return { appliedOwner, appliedAgent, errors };
+}
+
+/** Imports an already-claimed starter storage bundle and applies leases for an existing unlocked wallet. */
+export async function applyStarterClaimToExistingWallet(
+  agent: EnboxAgent,
+  params: {
+    claim: StarterStorageClaimResult;
+    ownerDid: string;
+    dwnEndpoints?: readonly string[];
+    descriptorsByEndpoint?: Readonly<Record<string, ServerBlindTokenDescriptor>>;
+    fetchFn?: typeof fetch;
+    signal?: AbortSignal;
+    onStatus?: (message: string) => void;
+  },
+): Promise<{
+  imported: Awaited<ReturnType<typeof importDwnStorageTokens>>;
+  applied: ApplyExistingWalletStorageResult;
+}> {
+  params.onStatus?.('Importing cloud storage tokens...');
+  const imported = await importDwnStorageTokens(agent, {
+    tokens: params.claim.tokens,
+    mintUrl: params.claim.mintUrl || DEFAULT_MINT_URL,
+    fetchFn: params.fetchFn,
+  });
+  const applied = await applyHeldStorageTokensToExistingWallet(agent, {
+    ownerDid: params.ownerDid,
+    dwnEndpoints: params.dwnEndpoints,
+    descriptorsByEndpoint: params.descriptorsByEndpoint,
+    fetchFn: params.fetchFn,
+    signal: params.signal,
+    onStatus: params.onStatus,
+  });
+  return { imported, applied };
+}
+
+/** Claims a `?st=<handoffId>` handoff, imports tokens into `vault.serviceTokens`, and applies leases on an existing unlocked wallet. */
+export async function claimAndApplyStarterStorageForExistingWallet(
+  agent: EnboxAgent,
+  params: {
+    handoffToken: string;
+    ownerDid: string;
+    dwnEndpoints?: readonly string[];
+    descriptorsByEndpoint?: Readonly<Record<string, ServerBlindTokenDescriptor>>;
+    fetchFn?: typeof fetch;
+    signal?: AbortSignal;
+    onStatus?: (message: string) => void;
+  },
+): Promise<{
+  claim: StarterStorageClaimResult;
+  imported: Awaited<ReturnType<typeof importDwnStorageTokens>>;
+  applied: ApplyExistingWalletStorageResult;
+}> {
+  params.onStatus?.('Claiming cloud storage handoff...');
+  const claim = await claimRemoteStarterStorage(params.handoffToken, params.fetchFn);
+  const { imported, applied } = await applyStarterClaimToExistingWallet(agent, {
+    claim,
+    ownerDid: params.ownerDid,
+    dwnEndpoints: params.dwnEndpoints,
+    descriptorsByEndpoint: params.descriptorsByEndpoint,
+    fetchFn: params.fetchFn,
+    signal: params.signal,
+    onStatus: params.onStatus,
+  });
+  return { claim, imported, applied };
 }
 
 /**
  * Queries `/info` on each configured endpoint and returns the subset that
- * requires `blind-token-v1` (without a non-credit method taking precedence).
+ * requires `blind-token-v1` (without a non-blind method taking precedence).
  * Fails soft per endpoint when unreachable or un-mocked in unit tests.
  */
 export async function detectBlindTokenEndpoints(
@@ -363,13 +687,15 @@ function isValidTargetOrigin(origin: string): boolean {
   }
 }
 
-export function probeOpenerStarterCredits(
+export function probeOpenerStarterStorage(
   targetOrigin: string,
   blindTokenEndpoints: number,
   timeoutMs = 1500,
-): Promise<OpenerStarterAvailability | null> {
+  signal?: AbortSignal,
+): Promise<OpenerStarterStorageAvailability | null> {
   if (
-    typeof window === 'undefined'
+    signal?.aborted
+    || typeof window === 'undefined'
     || !window.opener
     || !targetOrigin
     || !isValidTargetOrigin(targetOrigin)
@@ -382,43 +708,50 @@ export function probeOpenerStarterCredits(
     const requestId = `probe-${Math.random().toString(36).slice(2)}-${Date.now()}`;
     let settled = false;
 
-    const timer = window.setTimeout(() => {
+    const timer = globalThis.setTimeout(() => {
       cleanup();
       resolve(null);
     }, timeoutMs);
 
+    function onAbort() {
+      cleanup();
+      resolve(null);
+    }
+
     function cleanup() {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
-      window.removeEventListener('message', onMessage);
+      globalThis.clearTimeout(timer);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('message', onMessage);
+      }
+      signal?.removeEventListener('abort', onAbort);
     }
 
     function onMessage(event: MessageEvent) {
-      if (event.source !== window.opener || event.origin !== targetOrigin) return;
+      if (typeof window === 'undefined' || event.source !== window.opener || event.origin !== targetOrigin) return;
       const data = event.data as Record<string, unknown> | null;
       if (!data || data.requestId !== requestId) return;
-      if (data.type !== 'enbox:starter-storage-credits-available') return;
-      const credits = Number(data.credits);
-      const blocksPerEndpoint = Number(data.blocksPerEndpoint);
-      const storageMbPerNode = Number(data.storageMbPerNode);
+      if (data.type !== 'enbox:starter-storage-available') return;
+      const grants = normalizeInviteGrants(data.grants);
       cleanup();
-      if (!Number.isFinite(credits) || credits <= 0) {
+      if (grants.length === 0 || findNonDwnAudiences(grants).length > 0) {
         resolve(null);
         return;
       }
       resolve({
-        credits,
-        blocksPerEndpoint: Number.isFinite(blocksPerEndpoint) && blocksPerEndpoint > 0 ? blocksPerEndpoint : 1,
-        storageMbPerNode: Number.isFinite(storageMbPerNode) && storageMbPerNode > 0 ? storageMbPerNode : 50,
+        ...(typeof data.mintUrl === 'string' && data.mintUrl.trim() ? { mintUrl: data.mintUrl.trim() } : {}),
+        grants,
+        summary: summarizeStorageGrants(grants),
       });
     }
 
+    signal?.addEventListener('abort', onAbort, { once: true });
     window.addEventListener('message', onMessage);
     try {
       window.opener.postMessage(
         {
-          type: 'enbox:check-starter-storage-credits',
+          type: 'enbox:check-starter-storage',
           requestId,
           blindTokenEndpoints,
         },
@@ -431,61 +764,74 @@ export function probeOpenerStarterCredits(
   });
 }
 
-export function claimOpenerStarterCredits(
+export function claimOpenerStarterStorage(
   targetOrigin: string,
   blindTokenEndpoints: number,
   timeoutMs = 20_000,
-): Promise<OpenerStarterClaimResult> {
+  signal?: AbortSignal,
+): Promise<StarterStorageClaimResult> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('Starter storage claim was cancelled.'));
+  }
   if (
     typeof window === 'undefined'
     || !window.opener
     || !targetOrigin
     || !isValidTargetOrigin(targetOrigin)
   ) {
-    return Promise.reject(new Error('Parent app window is unavailable for starter storage credits.'));
+    return Promise.reject(new Error('Parent app window is unavailable for starter storage tokens.'));
   }
 
   return new Promise((resolve, reject) => {
     const requestId = `claim-${Math.random().toString(36).slice(2)}-${Date.now()}`;
     let settled = false;
 
-    const timer = window.setTimeout(() => {
+    const timer = globalThis.setTimeout(() => {
       cleanup();
-      reject(new Error('Timed out waiting for starter storage credits from the app.'));
+      reject(new Error('Timed out waiting for starter storage tokens from the app.'));
     }, timeoutMs);
+
+    function onAbort() {
+      cleanup();
+      reject(new Error('Starter storage claim was cancelled.'));
+    }
 
     function cleanup() {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
-      window.removeEventListener('message', onMessage);
+      globalThis.clearTimeout(timer);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('message', onMessage);
+      }
+      signal?.removeEventListener('abort', onAbort);
     }
 
     function onMessage(event: MessageEvent) {
-      if (event.source !== window.opener || event.origin !== targetOrigin) return;
+      if (typeof window === 'undefined' || event.source !== window.opener || event.origin !== targetOrigin) return;
       const data = event.data as Record<string, unknown> | null;
       if (!data || data.requestId !== requestId) return;
 
-      if (data.type === 'enbox:starter-storage-credits-error') {
+      if (data.type === 'enbox:starter-storage-error') {
         cleanup();
-        reject(new Error(typeof data.error === 'string' && data.error ? data.error : 'Failed to claim starter storage credits.'));
+        reject(new Error(typeof data.error === 'string' && data.error ? data.error : 'Failed to claim starter storage tokens.'));
         return;
       }
 
-      if (data.type !== 'enbox:starter-storage-credits') return;
+      if (data.type !== 'enbox:starter-storage-tokens') return;
       cleanup();
       try {
         resolve(parseStarterClaimPayload(data));
       } catch (err) {
-        reject(err instanceof Error ? err : new Error('No valid starter storage credits were received from the app.'));
+        reject(err instanceof Error ? err : new Error('No valid DWN storage tokens were received from the app.'));
       }
     }
 
+    signal?.addEventListener('abort', onAbort, { once: true });
     window.addEventListener('message', onMessage);
     try {
       window.opener.postMessage(
         {
-          type: 'enbox:claim-starter-storage-credits',
+          type: 'enbox:claim-starter-storage',
           requestId,
           blindTokenEndpoints,
         },
@@ -493,16 +839,16 @@ export function claimOpenerStarterCredits(
       );
     } catch (err) {
       cleanup();
-      reject(err instanceof Error ? err : new Error('Failed to request starter storage credits.'));
+      reject(err instanceof Error ? err : new Error('Failed to request starter storage tokens.'));
     }
   });
 }
 
-export async function probeRemoteStarterCredits(
+export async function probeRemoteStarterStorage(
   token: string,
   fetchFn: typeof fetch = fetch,
   signal?: AbortSignal,
-): Promise<RemoteStarterAvailability | null> {
+): Promise<RemoteStarterStorageAvailability | null> {
   const parsed = parseStarterHandoffToken(token);
   if (!parsed || signal?.aborted) return null;
   try {
@@ -513,17 +859,23 @@ export async function probeRemoteStarterCredits(
     if (!response.ok) return null;
     const data = await response.json() as Record<string, unknown> | null;
     if (!data || data.available !== true || data.claimed === true) return null;
-    const credits = Number(data.credits);
-    const blocksPerEndpoint = Number(data.blocksPerEndpoint);
-    const storageMbPerNode = Number(data.storageMbPerNode);
+    const grants = normalizeInviteGrants(data.grants);
+    if (grants.length === 0 || findNonDwnAudiences(grants).length > 0) return null;
+    const summary = summarizeStorageGrants(grants);
+    const mintUrl = typeof data.mintUrl === 'string' && data.mintUrl.trim()
+      ? data.mintUrl.trim()
+      : DEFAULT_MINT_URL;
+    const tokenCount = typeof data.tokenCount === 'number' && Number.isInteger(data.tokenCount) && data.tokenCount > 0
+      ? data.tokenCount
+      : summary.totalTokenCount;
     const expiresAt = typeof data.expiresAt === 'string' ? data.expiresAt : '';
-    if (!Number.isFinite(credits) || credits <= 0) return null;
     return {
       handoffId: parsed.handoffId,
       apiBase: parsed.apiBase,
-      credits,
-      blocksPerEndpoint: Number.isFinite(blocksPerEndpoint) && blocksPerEndpoint > 0 ? blocksPerEndpoint : 1,
-      storageMbPerNode: Number.isFinite(storageMbPerNode) && storageMbPerNode > 0 ? storageMbPerNode : 50,
+      mintUrl,
+      grants,
+      tokenCount,
+      summary,
       expiresAt,
     };
   } catch {
@@ -531,13 +883,13 @@ export async function probeRemoteStarterCredits(
   }
 }
 
-export async function claimRemoteStarterCredits(
+export async function claimRemoteStarterStorage(
   token: string,
   fetchFn: typeof fetch = fetch,
-): Promise<OpenerStarterClaimResult> {
+): Promise<StarterStorageClaimResult> {
   const parsed = parseStarterHandoffToken(token);
   if (!parsed) {
-    throw new Error('Starter storage credit link is invalid.');
+    throw new Error('Starter storage handoff link is invalid.');
   }
   const response = await fetchFn(
     `${parsed.apiBase}/api/onboarding/storage-handoff/${encodeURIComponent(parsed.handoffId)}/claim`,
@@ -548,7 +900,7 @@ export async function claimRemoteStarterCredits(
     },
   );
   if (!response.ok) {
-    throw new Error('Starter storage credits expired or are no longer available. Enter your invite code instead.');
+    throw new Error('Starter storage handoff expired or is no longer available. Enter your storage invite code instead.');
   }
   const data = await response.json() as Record<string, unknown> | null;
   return parseStarterClaimPayload(data);

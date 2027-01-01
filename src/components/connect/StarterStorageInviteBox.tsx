@@ -3,10 +3,14 @@ import { Check, CheckCircle2, Ticket } from 'lucide-react';
 
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
-import type { InvitePreview } from '@/lib/blind-tokens';
-import { areAllEnboxCloudEndpoints, hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
 import {
-  computeInitialStorageBlocks,
+  type InvitePreview,
+  type ServerBlindTokenDescriptor,
+  type StorageGrantsSummary,
+  summarizeStorageGrants,
+} from '@/lib/blind-tokens';
+import { hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
+import {
   isMatchingValidInvitePreview,
   validateStarterInviteCode,
 } from '@/features/connect/starter-storage-handoff';
@@ -14,7 +18,8 @@ import { cn } from '@/lib/utils';
 
 export interface StarterStorageInviteBoxProps {
   blindEndpointCount: number;
-  creditEndpoints?: readonly string[];
+  blindEndpoints?: readonly string[];
+  blindDescriptors?: Readonly<Record<string, ServerBlindTokenDescriptor>>;
   inConnectFlow?: boolean;
   inviteCode: string;
   onInviteCodeChange: (code: string) => void;
@@ -26,7 +31,8 @@ export interface StarterStorageInviteBoxProps {
 
 export function StarterStorageInviteBox({
   blindEndpointCount,
-  creditEndpoints,
+  blindEndpoints,
+  blindDescriptors,
   inConnectFlow = false,
   inviteCode,
   onInviteCodeChange,
@@ -54,10 +60,7 @@ export function StarterStorageInviteBox({
     };
   }, []);
 
-  const isEnboxCloud = creditEndpoints === undefined ? true : hasEnboxCloudEndpoint(creditEndpoints);
-  const showEnboxCloudCapacity = creditEndpoints === undefined
-    ? true
-    : areAllEnboxCloudEndpoints(creditEndpoints);
+  const isEnboxCloud = blindEndpoints === undefined ? true : hasEnboxCloudEndpoint(blindEndpoints);
 
   async function handleCheck() {
     const checkedCode = inviteCode.trim();
@@ -71,7 +74,8 @@ export function StarterStorageInviteBox({
     try {
       const validated = await validateStarterInviteCode({
         inviteCode: checkedCode,
-        blindEndpointsCount: blindEndpointCount,
+        blindDescriptors,
+        requiredEndpoints: blindEndpoints,
       });
       if (!mountedRef.current || reqSeq !== requestSeqRef.current || latestCodeRef.current !== checkedCode) {
         return;
@@ -90,13 +94,13 @@ export function StarterStorageInviteBox({
     }
   }
 
-  const activePreview = isMatchingValidInvitePreview(preview, inviteCode, blindEndpointCount)
+  const activePreview = isMatchingValidInvitePreview(preview, inviteCode, {
+    blindDescriptors,
+    requiredEndpoints: blindEndpoints,
+  })
     ? preview
     : null;
-  const blocksPerNode = showEnboxCloudCapacity && activePreview
-    ? computeInitialStorageBlocks(activePreview.credits, blindEndpointCount)
-    : 0;
-  const storageMbPerNode = blocksPerNode * 50;
+  const grantSummary = activePreview ? summarizeStorageGrants(activePreview.grants) : null;
 
   return (
     <div
@@ -108,22 +112,26 @@ export function StarterStorageInviteBox({
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-semibold text-text-primary">
           <Ticket className="size-3.5 text-accent" aria-hidden="true" />
-          <span>{isEnboxCloud ? 'Enbox Cloud storage invite' : 'Storage credit invite'}</span>
+          <span>{isEnboxCloud ? 'Enbox Cloud storage invite' : 'Cloud storage invite'}</span>
         </div>
-        {activePreview && (
+        {grantSummary && (
           <Badge tone="success" icon={<CheckCircle2 />}>
-            {showEnboxCloudCapacity
-              ? `${activePreview.credits} cr · ${storageMbPerNode} MiB/yr`
-              : `${activePreview.credits} ${activePreview.credits === 1 ? 'credit' : 'credits'}`}
+            {grantSummary.shortBadge}
           </Badge>
         )}
       </div>
 
       <p className="mt-1 text-xs leading-relaxed text-text-tertiary">
-        {hint ?? (showEnboxCloudCapacity
-          ? `Enbox Cloud storage requires credits (${blindEndpointCount} credit min, 50 MiB/yr per credit).`
-          : `These DWN endpoints require storage credits (${blindEndpointCount} credit min).`)}
+        {hint ?? (isEnboxCloud
+          ? `Enbox Cloud storage requires a storage invite across ${blindEndpointCount} cloud ${blindEndpointCount === 1 ? 'node' : 'nodes'}.`
+          : `These DWN endpoints require a storage invite across ${blindEndpointCount} ${blindEndpointCount === 1 ? 'node' : 'nodes'}.`)}
       </p>
+
+      {grantSummary && (
+        <p className="mt-1.5 text-xs font-medium text-text-secondary">
+          {grantSummary.detailSummary}
+        </p>
+      )}
 
       <div className="mt-2.5 flex items-center gap-2">
         <input
@@ -164,7 +172,7 @@ export function StarterStorageInviteBox({
       <p className="mt-2.5 text-xs leading-relaxed text-text-tertiary">
         {isEnboxCloud
           ? 'Managed Enbox Cloud storage is invite-only during preview — an invite portal is coming soon.'
-          : 'Storage credits for these nodes require an invite code from their operator.'}{' '}
+          : 'Cloud storage for these nodes requires an invite code from their operator.'}{' '}
         {inConnectFlow ? (
           'For free, no-invite development, switch endpoints in Network options or return to the app and choose Enbox Dev.'
         ) : (
@@ -194,10 +202,10 @@ export function StarterStorageInviteBox({
 
 export interface StarterStorageOnboardingSectionProps {
   blindEndpointCount: number;
-  creditEndpoints?: readonly string[];
+  blindEndpoints?: readonly string[];
+  blindDescriptors?: Readonly<Record<string, ServerBlindTokenDescriptor>>;
   inConnectFlow?: boolean;
-  requiredCredits?: number;
-  starterStorageMbPerNode?: number;
+  starterStorageSummary?: StorageGrantsSummary | null;
   appLabel: string;
   inviteCode: string;
   onInviteCodeChange: (code: string) => void;
@@ -207,14 +215,14 @@ export interface StarterStorageOnboardingSectionProps {
 
 /**
  * Renders either the automatic starter-storage readiness card (when the
- * requesting app supplies starter credits) or the compact manual invite input.
+ * requesting app supplies typed DWN storage tokens) or the compact manual invite input.
  */
 export function StarterStorageOnboardingSection({
   blindEndpointCount,
-  creditEndpoints,
+  blindEndpoints,
+  blindDescriptors,
   inConnectFlow = false,
-  requiredCredits,
-  starterStorageMbPerNode,
+  starterStorageSummary,
   appLabel,
   inviteCode,
   onInviteCodeChange,
@@ -224,7 +232,7 @@ export function StarterStorageOnboardingSection({
   if (blindEndpointCount <= 0) {
     return null;
   }
-  if (starterStorageMbPerNode !== undefined) {
+  if (starterStorageSummary) {
     return (
       <div className="rounded-2xl border border-border-default bg-surface-1 p-3.5 text-left">
         <div className="flex items-center justify-between gap-2">
@@ -232,11 +240,11 @@ export function StarterStorageOnboardingSection({
             Starter cloud storage ready
           </span>
           <Badge tone="success" icon={<Check />}>
-            {starterStorageMbPerNode} MiB/yr
+            {starterStorageSummary.shortBadge}
           </Badge>
         </div>
         <p className="mt-1 text-xs leading-relaxed text-text-tertiary">
-          Included with your {appLabel} invite across {blindEndpointCount} cloud Enbox {blindEndpointCount === 1 ? 'Node' : 'Nodes'}.
+          {starterStorageSummary.detailSummary} — included with your {appLabel} invite across {blindEndpointCount} cloud Enbox {blindEndpointCount === 1 ? 'Node' : 'Nodes'}.
         </p>
       </div>
     );
@@ -244,8 +252,9 @@ export function StarterStorageOnboardingSection({
   return (
     <StarterStorageInviteBox
       compact
-      blindEndpointCount={requiredCredits ?? blindEndpointCount}
-      creditEndpoints={creditEndpoints}
+      blindEndpointCount={blindEndpointCount}
+      blindEndpoints={blindEndpoints}
+      blindDescriptors={blindDescriptors}
       inConnectFlow={inConnectFlow}
       inviteCode={inviteCode}
       onInviteCodeChange={onInviteCodeChange}

@@ -81,7 +81,9 @@ const mocks = vi.hoisted(() => ({
   autoCreateIdentity: vi.fn(),
   createPasskeyVault: vi.fn(),
   publishWalletEvent: vi.fn(),
-  importMintCredits: vi.fn(),
+  importDwnStorageTokens: vi.fn(),
+  redeemStorageTokenForDid: vi.fn(),
+  getVaultSummary: vi.fn(),
   allPermissions: [] as any[],
   allPermissionsPending: false,
   allPermissionsError: false,
@@ -195,7 +197,9 @@ vi.mock('../module-install', async (importOriginal) => ({
 
 vi.mock('@/enbox/blind-token-vault', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/enbox/blind-token-vault')>(),
-  importMintCredits: mocks.importMintCredits,
+  importDwnStorageTokens: mocks.importDwnStorageTokens,
+  redeemStorageTokenForDid: mocks.redeemStorageTokenForDid,
+  getVaultSummary: mocks.getVaultSummary,
 }));
 
 vi.mock('@/enbox/registration', async (importOriginal) => ({
@@ -1372,51 +1376,83 @@ describe('AppConnectPage', () => {
       expect(screen.queryByRole('button', { name: /create wallet & connect/i })).not.toBeInTheDocument();
     });
 
-    it('auto-claims remote starter storage credits from ?st= handoff on QR onboarding without manual invite entry', async () => {
+    it('auto-claims 4-token typed DWN ?st= handoff on QR onboarding (registering ownerDid 1 GiB + agentDid 50 MiB on East & West) without manual invite entry', async () => {
       defaultFetchSpy.mockRestore();
+      const sample4Grants = [
+        { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 },
+        { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', count: 1 },
+        { aud: 'dwn-cf-west', unit: 'storage-1gb-1yr', count: 1 },
+        { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr', count: 1 },
+      ];
+      const sample4Tokens = [
+        { kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'm-e1', sig: 's-e1' },
+        { kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', msg: 'm-e50', sig: 's-e50' },
+        { kid: 'dwn-cf-west:storage-1gb-1yr:2026-Q4', msg: 'm-w1', sig: 's-w1' },
+        { kid: 'dwn-cf-west:storage-50mb-1yr:2026-Q4', msg: 'm-w50', sig: 's-w50' },
+      ];
+      mocks.dwnEndpoints = ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'];
+      const onboardingAgent = {
+        ...mocks.agent,
+        agentDid: { uri: 'did:dht:agent-new' },
+        rpc: { getServerInfo: vi.fn() },
+        sync: { refreshIdentityRouting: vi.fn(async () => {}) },
+      };
+      mocks.connectVault.mockImplementation(async () => {
+        useAuthStore.setState({ agent: onboardingAgent as never, firstTime: false });
+        return 'recovery phrase words';
+      });
+      mocks.getVaultSummary.mockResolvedValue({
+        mintUrl: 'https://mint.enbox.id',
+        serviceTokensByAudience: {
+          'dwn-cf-east': { audience: 'dwn-cf-east', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+          'dwn-cf-west': { audience: 'dwn-cf-west', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+        },
+        serviceTokensByUnit: {
+          'dwn-cf-east': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+          'dwn-cf-west': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+        },
+        totalServiceTokenCount: 4,
+        expiredServiceTokenCount: 0,
+      });
+
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
         const url = String(input);
-        if (url === 'https://dwn.example/info') {
+        if (url === 'https://cf-east.dwn.enbox.id/info' || url === 'https://cf-west.dwn.enbox.id/info') {
+          const aud = url.includes('west') ? 'dwn-cf-west' : 'dwn-cf-east';
           return new Response(
             JSON.stringify({
               registrationRequirements: ['blind-token-v1'],
               blindToken: {
-                audience: 'dwn-example',
+                audience: aud,
                 issuerUrls: ['https://mint.enbox.id'],
-                units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+                units: [
+                  { unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 },
+                  { unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+                ],
               },
             }),
             { status: 200 },
           );
         }
-        if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
-          return new Response(JSON.stringify({
-            version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
-            mintDenominations: [{ unit: 'c1', credits: 1 }],
-            tariffs: [{ aud: 'dwn-example', unit: 'storage-50mb-1yr', credits: 1 }],
-            currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
-            keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-example:storage-50mb-1yr:2026-Q4', aud: 'dwn-example', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
-          }), { status: 200 });
-        }
-        if (url === 'https://api.briand.app/api/onboarding/storage-handoff/handoffToken123456' && (!init?.method || init.method === 'GET')) {
+        if (url === 'https://private-api.briand.app/api/onboarding/storage-handoff/handoffToken123456' && (!init?.method || init.method === 'GET')) {
           return new Response(
             JSON.stringify({
               available: true,
               claimed: false,
-              credits: 4,
-              blocksPerEndpoint: 2,
-              storageMbPerNode: 100,
+              mintUrl: 'https://mint.enbox.id',
+              tokenCount: 4,
+              grants: sample4Grants,
+              storageSummary: '1 GiB + 50 MiB sync per node (1 year)',
               expiresAt: '2026-12-01T00:00:00.000Z',
             }),
             { status: 200 },
           );
         }
-        if (url === 'https://api.briand.app/api/onboarding/storage-handoff/handoffToken123456/claim' && init?.method === 'POST') {
+        if (url === 'https://private-api.briand.app/api/onboarding/storage-handoff/handoffToken123456/claim' && init?.method === 'POST') {
           return new Response(
             JSON.stringify({
               mintUrl: 'https://mint.enbox.id',
-              blocksPerEndpoint: 2,
-              tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
+              tokens: sample4Tokens,
             }),
             { status: 200 },
           );
@@ -1424,7 +1460,7 @@ describe('AppConnectPage', () => {
         return new Response('Not found', { status: 404 });
       });
 
-      mocks.importMintCredits.mockResolvedValue(undefined);
+      mocks.importDwnStorageTokens.mockResolvedValue({ addedCount: 4, addedByAudience: {}, summary: {} });
       try {
         setPageUrl(`?st=handoffToken123456${DEEP_LINK_FRAGMENT}`);
         renderWithProviders(<AppConnectPage />, {
@@ -1432,23 +1468,157 @@ describe('AppConnectPage', () => {
         });
 
         expect(await screen.findByText('Starter cloud storage ready')).toBeInTheDocument();
-        expect(screen.getByText('100 MiB/yr')).toBeInTheDocument();
+        expect(screen.getByText('1 GiB/yr')).toBeInTheDocument();
+        expect(screen.getByText(/1 GiB \+ 50 MiB sync per node \(1 year\)/i)).toBeInTheDocument();
         expect(window.location.search).toBe('');
         expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
 
         fireEvent.click(screen.getByRole('button', { name: /create wallet & connect/i }));
 
         await waitFor(() => {
-          expect(mocks.importMintCredits).toHaveBeenCalledWith(mocks.agent, {
-            tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
+          expect(mocks.importDwnStorageTokens).toHaveBeenCalledWith(onboardingAgent, expect.objectContaining({
+            tokens: sample4Tokens,
             mintUrl: 'https://mint.enbox.id',
-          });
+          }));
         });
-        expect(mocks.autoCreateIdentity).toHaveBeenCalledWith(mocks.agent, ['https://dwn.example'], expect.objectContaining({
-          storageBlocksPerEndpoint: 2,
-        }));
+        expect(mocks.ensureRegistrationForDids).toHaveBeenCalledWith(
+          onboardingAgent,
+          ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
+          ['did:dht:agent-new'],
+          expect.objectContaining({ preferredStorageUnit: 'storage-50mb-1yr', strictStorageUnit: true }),
+        );
+        expect(mocks.autoCreateIdentity).toHaveBeenCalledWith(
+          onboardingAgent,
+          ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
+          expect.anything(),
+        );
         expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
         await confirmMatchingSymbols();
+        expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      } finally {
+        mocks.dwnEndpoints = ['https://dwn.example'];
+        fetchSpy.mockRestore();
+      }
+    });
+
+    it('claims ?st= handoff on an existing unlocked wallet and applies East & West leases when approving', async () => {
+      defaultFetchSpy.mockRestore();
+      const sample4Grants = [
+        { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 },
+        { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', count: 1 },
+        { aud: 'dwn-cf-west', unit: 'storage-1gb-1yr', count: 1 },
+        { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr', count: 1 },
+      ];
+      const sample4Tokens = [
+        { kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'm-e1', sig: 's-e1' },
+        { kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', msg: 'm-e50', sig: 's-e50' },
+        { kid: 'dwn-cf-west:storage-1gb-1yr:2026-Q4', msg: 'm-w1', sig: 's-w1' },
+        { kid: 'dwn-cf-west:storage-50mb-1yr:2026-Q4', msg: 'm-w50', sig: 's-w50' },
+      ];
+      mocks.authState.firstTime = false;
+      mocks.identities = [{ did: { uri: 'did:dht:alice' }, metadata: { name: 'Alice' } }];
+      const existingAgent = {
+        ...mocks.agent,
+        agentDid: { uri: 'did:dht:agent-existing' },
+        identity: { getDwnEndpoints: vi.fn(async () => ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id']) },
+        sync: { refreshIdentityRouting: vi.fn(async () => {}) },
+      };
+      useAuthStore.setState({ initialized: true, firstTime: false, agent: existingAgent as never });
+      mocks.importDwnStorageTokens.mockResolvedValue({ addedCount: 4, addedByAudience: {}, summary: {} });
+      mocks.getVaultSummary.mockResolvedValue({
+        mintUrl: 'https://mint.enbox.id',
+        serviceTokensByAudience: {
+          'dwn-cf-east': { audience: 'dwn-cf-east', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+          'dwn-cf-west': { audience: 'dwn-cf-west', count: 2, byUnit: { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 }, totalBytes: 1024 ** 3 + 50 * 1024 * 1024 },
+        },
+        serviceTokensByUnit: {
+          'dwn-cf-east': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+          'dwn-cf-west': { 'storage-1gb-1yr': 1, 'storage-50mb-1yr': 1 },
+        },
+        totalServiceTokenCount: 4,
+        expiredServiceTokenCount: 0,
+      });
+      mocks.redeemStorageTokenForDid.mockImplementation(async (_agent, params) => ({
+        registration: { success: true },
+        unit: params.preferredUnit ?? 'storage-1gb-1yr',
+        grantedBytes: params.preferredUnit === 'storage-50mb-1yr' ? 50 * 1024 * 1024 : 1024 ** 3,
+        durationSeconds: 31_536_000,
+      }));
+
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url === 'https://private-api.briand.app/api/onboarding/storage-handoff/existingHandoff1234' && (!init?.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify({
+              available: true,
+              claimed: false,
+              mintUrl: 'https://mint.enbox.id',
+              tokenCount: 4,
+              grants: sample4Grants,
+              expiresAt: '2026-12-01T00:00:00.000Z',
+            }),
+            { status: 200 },
+          );
+        }
+        if (url === 'https://private-api.briand.app/api/onboarding/storage-handoff/existingHandoff1234/claim' && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({ mintUrl: 'https://mint.enbox.id', tokens: sample4Tokens }),
+            { status: 200 },
+          );
+        }
+        if (url === 'https://cf-east.dwn.enbox.id/info' || url === 'https://cf-west.dwn.enbox.id/info') {
+          const aud = url.includes('west') ? 'dwn-cf-west' : 'dwn-cf-east';
+          return new Response(
+            JSON.stringify({
+              registrationRequirements: ['blind-token-v1'],
+              blindToken: {
+                audience: aud,
+                issuerUrls: ['https://mint.enbox.id'],
+                units: [
+                  { unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 },
+                  { unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+                ],
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('Not found', { status: 404 });
+      });
+
+      try {
+        setPageUrl(`?st=existingHandoff1234${DEEP_LINK_FRAGMENT}`);
+        renderWithProviders(<AppConnectPage />, {
+          initialRoute: `/connect/app?st=existingHandoff1234${DEEP_LINK_FRAGMENT}`,
+        });
+
+        expect(await screen.findByText('Cloud storage ready to add')).toBeInTheDocument();
+        expect(screen.getByText('1 GiB/yr')).toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: /approve/i }));
+        expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
+        await confirmMatchingSymbols();
+
+        await waitFor(() => {
+          expect(mocks.importDwnStorageTokens).toHaveBeenCalledWith(existingAgent, expect.objectContaining({
+            mintUrl: 'https://mint.enbox.id',
+            tokens: sample4Tokens,
+          }));
+        });
+        expect(mocks.redeemStorageTokenForDid).toHaveBeenCalledWith(existingAgent, expect.objectContaining({
+          did: 'did:dht:alice',
+          endpoint: 'https://cf-east.dwn.enbox.id',
+        }));
+        expect(mocks.redeemStorageTokenForDid).toHaveBeenCalledWith(existingAgent, expect.objectContaining({
+          did: 'did:dht:alice',
+          endpoint: 'https://cf-west.dwn.enbox.id',
+        }));
+        expect(mocks.redeemStorageTokenForDid).toHaveBeenCalledWith(existingAgent, expect.objectContaining({
+          did: 'did:dht:agent-existing',
+          endpoint: 'https://cf-east.dwn.enbox.id',
+          preferredUnit: 'storage-50mb-1yr',
+          strictUnit: true,
+        }));
         expect(await screen.findByText('Connected!')).toBeInTheDocument();
       } finally {
         fetchSpy.mockRestore();
@@ -1460,17 +1630,14 @@ describe('AppConnectPage', () => {
       let mode: 'free' | 'invite' | 'tos' = 'free';
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
         const url = String(input);
-        if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
-          return new Response(JSON.stringify({
-            version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
-            mintDenominations: [{ unit: 'c1', credits: 1 }],
-            tariffs: [{ aud: 'dwn-example', unit: 'storage-50mb-1yr', credits: 1 }],
-            currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
-            keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-example:storage-50mb-1yr:2026-Q4', aud: 'dwn-example', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
-          }), { status: 200 });
-        }
         if (url === 'https://mint.enbox.id/v1/invites/info') {
-          return new Response(JSON.stringify({ valid: true, credits: 2, remainingUses: 1, expiresAt: null }), { status: 200 });
+          return new Response(JSON.stringify({
+            valid: true,
+            template: 'dwn-storage-1gb-1yr',
+            grants: [{ aud: 'dwn-example', unit: 'storage-1gb-1yr', count: 1 }],
+            remainingUses: 1,
+            expiresAt: null,
+          }), { status: 200 });
         }
         if (url.endsWith('/registration/terms-of-service')) {
           return new Response('Relay node Terms v1', { status: 200 });
@@ -1480,7 +1647,7 @@ describe('AppConnectPage', () => {
             registrationRequirements: ['blind-token-v1'],
             blindToken: {
               audience: 'dwn-example', issuerUrls: ['https://mint.enbox.id'],
-              units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+              units: [{ unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
             },
           }), { status: 200 });
         }
@@ -1503,8 +1670,8 @@ describe('AppConnectPage', () => {
         const { unmount: unmountThirdParty } = renderWithProviders(<AppConnectPage />, { initialRoute: `/connect/app${DEEP_LINK_FRAGMENT}` });
         expect(await screen.findByPlaceholderText(/ENBOX-/i)).toBeInTheDocument();
         expect(screen.queryByText(/Nothing else to fill in/i)).not.toBeInTheDocument();
-        expect(screen.getByText(/Enter your invite code above to activate storage credits/i)).toBeInTheDocument();
-        expect(screen.getByText(/Storage credits for these nodes require an invite code from their operator/i)).toBeInTheDocument();
+        expect(screen.getByText(/Enter your invite code above to activate cloud storage/i)).toBeInTheDocument();
+        expect(screen.getByText(/Cloud storage for these nodes requires an invite code from their operator/i)).toBeInTheDocument();
         expect(screen.queryByText(/Enbox Cloud/i)).not.toBeInTheDocument();
         expect(screen.queryByText(/invite portal/i)).not.toBeInTheDocument();
         expect(screen.queryByRole('link', { name: /dev-wallet/i })).not.toBeInTheDocument();
@@ -1550,24 +1717,21 @@ describe('AppConnectPage', () => {
       const pendingReleases: Array<() => void> = [];
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
         const url = String(input);
-        if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
-          return new Response(JSON.stringify({
-            version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
-            mintDenominations: [{ unit: 'c1', credits: 1 }],
-            tariffs: [{ aud: 'dwn-example', unit: 'storage-50mb-1yr', credits: 1 }],
-            currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
-            keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-example:storage-50mb-1yr:2026-Q4', aud: 'dwn-example', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
-          }), { status: 200 });
-        }
         if (url === 'https://mint.enbox.id/v1/invites/info') {
           await new Promise<void>((resolve) => { pendingReleases.push(resolve); });
-          return new Response(JSON.stringify({ valid: true, credits: 2, remainingUses: 1, expiresAt: null }), { status: 200 });
+          return new Response(JSON.stringify({
+            valid: true,
+            template: 'dwn-storage-1gb-1yr',
+            grants: [{ aud: 'dwn-example', unit: 'storage-1gb-1yr', count: 1 }],
+            remainingUses: 1,
+            expiresAt: null,
+          }), { status: 200 });
         }
         return new Response(JSON.stringify({
           registrationRequirements: ['blind-token-v1'],
           blindToken: {
             audience: 'dwn-example', issuerUrls: ['https://mint.enbox.id'],
-            units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+            units: [{ unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
           },
         }), { status: 200 });
       });
@@ -2479,7 +2643,7 @@ describe('AppConnectPage', () => {
     }
   });
 
-  it('hides Cancel during relay starter-credit claim and vault creation, and still imports claimed tokens if aborted mid-claim', async () => {
+  it('hides Cancel during relay starter-storage claim and vault creation, and still imports claimed tokens if aborted mid-claim', async () => {
     mocks.authState.firstTime = true;
     mocks.identities = [];
     useAuthStore.setState({ initialized: true, firstTime: true, agent: null });
@@ -2498,7 +2662,7 @@ describe('AppConnectPage', () => {
       useAuthStore.setState({ agent: agentWithRegistration as never, firstTime: false });
       return 'recovery phrase words';
     });
-    mocks.importMintCredits.mockResolvedValue({ addedCredits: 2 });
+    mocks.importDwnStorageTokens.mockResolvedValue({ addedCount: 2, addedByAudience: {}, summary: {} });
 
     let releaseClaim!: (response: Response) => void;
     const claimPromise = new Promise<Response>((resolve) => {
@@ -2513,35 +2677,29 @@ describe('AppConnectPage', () => {
             blindToken: {
               audience: 'dwn-example',
               issuerUrls: ['https://mint.enbox.id'],
-              units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+              units: [{ unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
             },
           }),
           { status: 200 },
         );
       }
-      if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
-        return new Response(JSON.stringify({
-          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
-          mintDenominations: [{ unit: 'c1', credits: 1 }],
-          tariffs: [{ aud: 'dwn-example', unit: 'storage-50mb-1yr', credits: 1 }],
-          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
-          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-example:storage-50mb-1yr:2026-Q4', aud: 'dwn-example', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
-        }), { status: 200 });
-      }
-      if (url === 'https://api.briand.app/api/onboarding/storage-handoff/handoffToken123456' && (!init?.method || init.method === 'GET')) {
+      if (url === 'https://private-api.briand.app/api/onboarding/storage-handoff/handoffToken123456' && (!init?.method || init.method === 'GET')) {
         return new Response(
           JSON.stringify({
             available: true,
             claimed: false,
-            credits: 4,
-            blocksPerEndpoint: 2,
-            storageMbPerNode: 100,
+            mintUrl: 'https://mint.enbox.id',
+            tokenCount: 2,
+            grants: [
+              { aud: 'dwn-example', unit: 'storage-1gb-1yr', count: 1 },
+              { aud: 'dwn-example', unit: 'storage-50mb-1yr', count: 1 },
+            ],
             expiresAt: '2026-12-01T00:00:00.000Z',
           }),
           { status: 200 },
         );
       }
-      if (url === 'https://api.briand.app/api/onboarding/storage-handoff/handoffToken123456/claim' && init?.method === 'POST') {
+      if (url === 'https://private-api.briand.app/api/onboarding/storage-handoff/handoffToken123456/claim' && init?.method === 'POST') {
         return claimPromise;
       }
       return new Response('Not found', { status: 404 });
@@ -2556,27 +2714,23 @@ describe('AppConnectPage', () => {
       expect(await screen.findByText('Starter cloud storage ready')).toBeInTheDocument();
       fireEvent.click(screen.getByRole('button', { name: /create wallet & connect/i }));
 
-      // During starter-credit claim / vault creation, Cancel must NOT be offered.
       expect(await screen.findByText('Creating your wallet...')).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
 
-      // Even if unmount aborts onboarding while the single-use claim is in flight,
-      // resolving the claim MUST still create the vault and import the claimed tokens.
       view.unmount();
       releaseClaim(new Response(
         JSON.stringify({
           mintUrl: 'https://mint.enbox.id',
-          blocksPerEndpoint: 2,
-          tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
+          tokens: [{ kid: 'dwn-example:storage-1gb-1yr:2026-Q4', msg: 'm1', sig: 's1' }],
         }),
         { status: 200 },
       ));
 
       await waitFor(() => {
-        expect(mocks.importMintCredits).toHaveBeenCalledWith(agentWithRegistration, {
-          tokens: [{ kid: 'mint:c16:2026-Q4', msg: 'm1', sig: 's1' }],
+        expect(mocks.importDwnStorageTokens).toHaveBeenCalledWith(agentWithRegistration, expect.objectContaining({
+          tokens: [{ kid: 'dwn-example:storage-1gb-1yr:2026-Q4', msg: 'm1', sig: 's1' }],
           mintUrl: 'https://mint.enbox.id',
-        });
+        }));
       });
       expect(mocks.ensureRegistrationForDids).not.toHaveBeenCalled();
       expect(mocks.autoCreateIdentity).not.toHaveBeenCalled();

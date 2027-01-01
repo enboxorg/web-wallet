@@ -34,8 +34,11 @@ describe('CreateIdentityPage', () => {
     mocks.dwnEndpoints = ['https://actor-a.example/dwn'];
     mocks.mutateAsync.mockResolvedValue({ did: { uri: 'did:dht:created' } });
     mocks.getVaultSummary.mockResolvedValue({
-      mintUrl: 'https://mint.enbox.id', totalCredits: 0, mintTokenCount: 0,
-      expiredMintTokenCount: 0, denominations: [], serviceTokenCounts: {}, totalServiceTokenCount: 0,
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokensByAudience: {},
+      serviceTokensByUnit: {},
+      totalServiceTokenCount: 0,
+      expiredServiceTokenCount: 0,
     });
     useAuthStore.setState({ agent: { agentDid: { uri: 'did:dht:agent' } } as never });
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
@@ -88,7 +91,7 @@ describe('CreateIdentityPage', () => {
     }), { status: 200 }));
 
     render(<MemoryRouter><CreateIdentityPage /></MemoryRouter>);
-    expect(await screen.findByRole('alert')).toHaveTextContent(/does not accept storage credits from mint\.enbox\.id/i);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/does not accept storage tokens from mint\.enbox\.id/i);
     expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /create profile/i })).toBeDisabled();
   });

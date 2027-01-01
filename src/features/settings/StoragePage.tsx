@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Coins, HardDrive, RefreshCw, Ticket } from 'lucide-react';
+import { useSearchParams } from 'react-router';
+import { CheckCircle2, HardDrive, KeyRound, RefreshCw, Ticket } from 'lucide-react';
 import { toast } from 'sonner';
 
 import { PageHeader } from '@/components/ui/PageHeader';
@@ -16,32 +17,38 @@ import { useIdentities } from '@/enbox/hooks/use-identities';
 import { useDwnEndpoints } from '@/enbox/hooks/use-dwn-endpoints';
 import { DEFAULT_DWN_ENDPOINTS, normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
 import {
-  chooseStorageUnit,
   clearEndpointBlindTokenCache,
   DEFAULT_MINT_URL,
   type DwnQuotaResponse,
   type EndpointBlindTokenInfo,
   fetchEndpointBlindTokenInfo,
   fetchEndpointQuota,
-  fetchMintConfig,
+  findNonDwnAudiences,
+  formatStorageBytes,
+  formatStorageUnitLabel,
   type InvitePreview,
-  isMintAcceptedByDescriptor,
-  type MintConfigDocument,
+  NON_DWN_INVITE_MESSAGE,
+  NonDwnInviteError,
   normalizeBaseUrl,
   previewInvite,
-  resolveMintUrl,
   type ServerBlindTokenDescriptor,
-  type StorageLeaseUnitSpec,
+  summarizeStorageGrants,
 } from '@/lib/blind-tokens';
 import {
   type BlindTokenVaultSummary,
   claimAndStoreInvite,
   getReusablePendingRegistrationEndpoints,
   getVaultSummary,
-  redeemStorageBlockForDid,
-  refreshMintCredits,
+  pruneExpiredServiceTokens,
+  redeemStorageTokenForDid,
 } from '@/enbox/blind-token-vault';
 import { ensureRegistrationForDids } from '@/enbox/registration';
+import {
+  applyHeldStorageTokensToExistingWallet,
+  claimAndApplyStarterStorageForExistingWallet,
+  probeRemoteStarterStorage,
+  type RemoteStarterStorageAvailability,
+} from '@/features/connect/starter-storage-handoff';
 
 interface EndpointStorageStatus {
   endpoint: string;
@@ -49,18 +56,6 @@ interface EndpointStorageStatus {
   error?: string;
   info?: EndpointBlindTokenInfo;
   quota?: DwnQuotaResponse;
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-  const exp = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
-  const scaled = bytes / 1024 ** exp;
-  return `${scaled >= 10 || exp === 0 ? scaled.toFixed(0) : scaled.toFixed(1)} ${units[exp]}`;
-}
-
-function formatUsdCents(cents: number): string {
-  return `$${(cents / 100).toFixed(2)}`;
 }
 
 function formatShortDate(iso: string | null | undefined): string {
@@ -87,30 +82,44 @@ function formatEndpointLabel(endpoint: string): string {
   }
 }
 
-function formatStorageUnitLabel(spec: StorageLeaseUnitSpec): string {
-  const days = Math.round(spec.durationSeconds / 86_400);
-  return `${formatBytes(spec.bytes)} (${days >= 365 ? '1 year' : `${days} days`})`;
+function formatHeldUnits(byUnit: Readonly<Record<string, number>>): string {
+  return Object.entries(byUnit)
+    .filter(([, count]) => count > 0)
+    .map(([unit, count]) => `${count} × ${formatStorageUnitLabel(unit)}`)
+    .join(', ');
 }
 
-export default function CreditsPage() {
+function isLeaseCurrentlyActive(lease: { active: boolean; expiresAt: string }): boolean {
+  if (!lease.active) return false;
+  const expiresMs = Date.parse(lease.expiresAt);
+  return !Number.isFinite(expiresMs) || expiresMs > Date.now();
+}
+
+export default function StoragePage() {
   const agent = useAgent();
   const { data: identities, isLoading: identitiesLoading } = useIdentities();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlHandoffToken = searchParams.get('st')?.trim() || null;
 
   const [vaultSummary, setVaultSummary] = useState<BlindTokenVaultSummary | null>(null);
   const [vaultLoading, setVaultLoading] = useState(true);
   const [vaultError, setVaultError] = useState<string | null>(null);
-  const [mintConfig, setMintConfig] = useState<MintConfigDocument | null>(null);
-  const mintConfigRef = useRef<MintConfigDocument | null>(null);
-  const mintUrlRef = useRef<string>(DEFAULT_MINT_URL);
-  mintConfigRef.current = mintConfig;
-  mintUrlRef.current = vaultSummary?.mintUrl || DEFAULT_MINT_URL;
+  const [cleaningExpired, setCleaningExpired] = useState(false);
+  const [applyingAll, setApplyingAll] = useState(false);
 
-  const [refreshingCredits, setRefreshingCredits] = useState(false);
+  // Incoming ?st=<handoffId> handoff state
+  const [handoffToken, setHandoffToken] = useState<string | null>(() => urlHandoffToken);
+  const [remoteHandoff, setRemoteHandoff] = useState<RemoteStarterStorageAvailability | null>(null);
+  const [handoffProbing, setHandoffProbing] = useState(false);
+  const [handoffUnavailable, setHandoffUnavailable] = useState(false);
+  const [handoffClaiming, setHandoffClaiming] = useState(false);
+  const [handoffError, setHandoffError] = useState<string | null>(null);
 
   const [inviteCode, setInviteCode] = useState('');
   const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
   const [inviteBusy, setInviteBusy] = useState<'preview' | 'claim' | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
+  const [nonDwnNotice, setNonDwnNotice] = useState<string | null>(null);
 
   const identityOptions = useMemo(() => {
     const items = (identities ?? []).map((identity: any) => {
@@ -122,10 +131,13 @@ export default function CreditsPage() {
       };
     }).filter((item) => item.value.length > 0);
 
-    if (items.length === 0 && agent?.agentDid?.uri) {
+    const agentDidUri = agent?.agentDid?.uri;
+    if (agentDidUri && !items.some((item) => item.value === agentDidUri)) {
       items.push({
-        value: agent.agentDid.uri,
-        label: `Wallet identity (${truncateDid(agent.agentDid.uri)})`,
+        value: agentDidUri,
+        label: items.length === 0
+          ? `Wallet identity (${truncateDid(agentDidUri)})`
+          : `Wallet sync identity (${truncateDid(agentDidUri)})`,
       });
     }
     return items;
@@ -163,24 +175,61 @@ export default function CreditsPage() {
     };
   }, []);
 
-  const loadVaultAndMint = useCallback(async () => {
+  useEffect(() => {
+    if (urlHandoffToken && urlHandoffToken !== handoffToken) {
+      setHandoffToken(urlHandoffToken);
+    }
+  }, [urlHandoffToken, handoffToken]);
+
+  useEffect(() => {
+    if (!handoffToken) {
+      setRemoteHandoff(null);
+      setHandoffUnavailable(false);
+      setHandoffProbing(false);
+      return;
+    }
+    const controller = new AbortController();
+    setHandoffProbing(true);
+    setHandoffUnavailable(false);
+    setHandoffError(null);
+    void probeRemoteStarterStorage(handoffToken, undefined, controller.signal)
+      .then((found) => {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        setRemoteHandoff(found);
+        setHandoffUnavailable(!found);
+      })
+      .catch(() => {
+        if (controller.signal.aborted || !mountedRef.current) return;
+        setRemoteHandoff(null);
+        setHandoffUnavailable(true);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && mountedRef.current) {
+          setHandoffProbing(false);
+        }
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [handoffToken]);
+
+  const clearHandoffQueryParam = useCallback(() => {
+    if (!searchParams.has('st')) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete('st');
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
+
+  const loadVault = useCallback(async () => {
     setVaultLoading(true);
     setVaultError(null);
     try {
       const summary = await getVaultSummary(agent);
       if (!mountedRef.current) return;
       setVaultSummary(summary);
-      try {
-        const config = await fetchMintConfig(summary.mintUrl || DEFAULT_MINT_URL);
-        if (mountedRef.current) {
-          setMintConfig(config);
-        }
-      } catch {
-        // Keep page functional even if mint config is temporarily unreachable.
-      }
     } catch (err) {
       if (mountedRef.current) {
-        setVaultError(err instanceof Error ? err.message : 'Failed to read credit vault');
+        setVaultError(err instanceof Error ? err.message : 'Failed to read storage token vault');
       }
     } finally {
       if (mountedRef.current) {
@@ -190,8 +239,8 @@ export default function CreditsPage() {
   }, [agent]);
 
   useEffect(() => {
-    void loadVaultAndMint();
-  }, [loadVaultAndMint]);
+    void loadVault();
+  }, [loadVault]);
 
   const refreshEndpointStatus = useCallback(async (
     endpoint: string,
@@ -223,18 +272,6 @@ export default function CreditsPage() {
           agent,
         });
         if (!mountedRef.current || generation !== endpointGenRef.current) return;
-
-        const mintUrl = resolveMintUrl(info.blindToken.issuerUrls, mintUrlRef.current);
-        const currentConfig = mintConfigRef.current;
-        if (!currentConfig || normalizeBaseUrl(currentConfig.issuer) !== mintUrl) {
-          fetchMintConfig(mintUrl)
-            .then((config) => {
-              if (mountedRef.current && generation === endpointGenRef.current) {
-                setMintConfig(config);
-              }
-            })
-            .catch(() => undefined);
-        }
       }
 
       setEndpointStates((prev) => ({
@@ -286,23 +323,90 @@ export default function CreditsPage() {
     refreshAllEndpoints(false);
   }, [refreshAllEndpoints]);
 
-  async function handleRefreshCredits() {
-    setRefreshingCredits(true);
+  const descriptorsByEndpoint = useMemo(() => {
+    const map: Record<string, ServerBlindTokenDescriptor> = {};
+    for (const [ep, state] of Object.entries(endpointStates)) {
+      if (state.info?.blindToken) {
+        map[normalizeDwnEndpoint(ep)] = state.info.blindToken;
+      }
+    }
+    return map;
+  }, [endpointStates]);
+
+  async function handleClaimHandoff() {
+    if (!handoffToken || !selectedDid) return;
+    setHandoffClaiming(true);
+    setHandoffError(null);
+    try {
+      const result = await claimAndApplyStarterStorageForExistingWallet(agent, {
+        handoffToken,
+        ownerDid: selectedDid,
+        dwnEndpoints: activeEndpoints,
+        descriptorsByEndpoint,
+      });
+      setHandoffToken(null);
+      setRemoteHandoff(null);
+      clearHandoffQueryParam();
+      await loadVault();
+      refreshAllEndpoints(false);
+
+      const appliedCount = result.applied.appliedOwner.length + result.applied.appliedAgent.length;
+      if (result.applied.errors.length > 0) {
+        const msg = `Imported ${result.imported.addedCount} storage tokens, but some nodes could not be updated yet. Retry below.`;
+        toast.error(msg);
+      } else if (appliedCount > 0) {
+        toast.success(`Claimed and applied cloud storage across ${result.applied.appliedOwner.length} ${result.applied.appliedOwner.length === 1 ? 'node' : 'nodes'}`);
+      } else {
+        toast.success(`Imported ${result.imported.addedCount} storage ${result.imported.addedCount === 1 ? 'token' : 'tokens'} into your wallet`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to claim incoming storage handoff';
+      setHandoffError(msg);
+      toast.error(msg);
+    } finally {
+      setHandoffClaiming(false);
+    }
+  }
+
+  async function handleCleanExpiredTokens() {
+    setCleaningExpired(true);
     setVaultError(null);
     try {
-      const updated = await refreshMintCredits(agent);
+      const updated = await pruneExpiredServiceTokens(agent);
       setVaultSummary(updated);
-      toast.success(
-        updated.totalCredits === 0
-          ? 'Cleaned up expired credit notes'
-          : `Refreshed ${updated.totalCredits} credit${updated.totalCredits === 1 ? '' : 's'} into the current epoch`,
-      );
+      toast.success('Removed expired storage tokens');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to refresh credits';
+      const msg = err instanceof Error ? err.message : 'Failed to clean up expired tokens';
       setVaultError(msg);
       toast.error(msg);
     } finally {
-      setRefreshingCredits(false);
+      setCleaningExpired(false);
+    }
+  }
+
+  async function handleApplyAllHeldTokens() {
+    if (!selectedDid) return;
+    setApplyingAll(true);
+    try {
+      const result = await applyHeldStorageTokensToExistingWallet(agent, {
+        ownerDid: selectedDid,
+        dwnEndpoints: activeEndpoints,
+        descriptorsByEndpoint,
+      });
+      await loadVault();
+      refreshAllEndpoints(false);
+      if (result.errors.length > 0) {
+        toast.error(result.errors[0]!.message);
+      } else if (result.appliedOwner.length > 0 || result.appliedAgent.length > 0) {
+        toast.success(`Applied storage leases across ${Math.max(result.appliedOwner.length, result.appliedAgent.length)} ${Math.max(result.appliedOwner.length, result.appliedAgent.length) === 1 ? 'node' : 'nodes'}`);
+      } else {
+        toast.info('No matching held storage tokens for these endpoints.');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to apply held storage tokens';
+      toast.error(msg);
+    } finally {
+      setApplyingAll(false);
     }
   }
 
@@ -314,12 +418,16 @@ export default function CreditsPage() {
     }
     setInviteBusy('preview');
     setInviteError(null);
+    setNonDwnNotice(null);
     try {
       const preview = await previewInvite({
         mintUrl: vaultSummary?.mintUrl || DEFAULT_MINT_URL,
         inviteCode: code,
       });
       setInvitePreview(preview);
+      if (preview.valid && preview.remainingUses > 0 && findNonDwnAudiences(preview.grants).length > 0) {
+        setNonDwnNotice(NON_DWN_INVITE_MESSAGE);
+      }
     } catch (err) {
       setInvitePreview(null);
       setInviteError(err instanceof Error ? err.message : 'Failed to check invite');
@@ -337,6 +445,7 @@ export default function CreditsPage() {
     }
     setInviteBusy('claim');
     setInviteError(null);
+    setNonDwnNotice(null);
     try {
       const result = await claimAndStoreInvite(agent, {
         inviteCode: code,
@@ -345,9 +454,14 @@ export default function CreditsPage() {
       setVaultSummary(result.summary);
       setInviteCode('');
       setInvitePreview(null);
-      toast.success(`Claimed ${result.addedCredits} credit${result.addedCredits === 1 ? '' : 's'} to your vault`);
+      const summary = summarizeStorageGrants(result.grants);
+      toast.success(`Redeemed ${summary.detailSummary} into your wallet`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to claim invite';
+      if (err instanceof NonDwnInviteError) {
+        setNonDwnNotice(err.message);
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to redeem storage invite';
       setInviteError(msg);
       toast.error(msg);
     } finally {
@@ -372,7 +486,7 @@ export default function CreditsPage() {
       toast.error(msg);
     } finally {
       await Promise.all([
-        loadVaultAndMint(),
+        loadVault(),
         getReusablePendingRegistrationEndpoints(agent, did).then((pending) => {
           if (mountedRef.current && prevDidRef.current === did) setPendingRegEndpoints(pending);
         }),
@@ -386,68 +500,157 @@ export default function CreditsPage() {
     if (!selectedDid) return;
     setTopUpEndpoint(endpoint);
     try {
-      const res = await redeemStorageBlockForDid(agent, {
+      const res = await redeemStorageTokenForDid(agent, {
         did: selectedDid,
         endpoint,
         descriptor,
       });
-      toast.success(`Added ${formatBytes(res.grantedBytes)} storage on ${formatEndpointLabel(endpoint)}`);
+      toast.success(`Added ${formatStorageBytes(res.grantedBytes)} storage on ${formatEndpointLabel(endpoint)}`);
       await Promise.all([
-        loadVaultAndMint(),
+        loadVault(),
         refreshEndpointStatus(endpoint, selectedDid, false),
       ]);
       await agent.sync?.refreshIdentityRouting?.(selectedDid).catch(() => undefined);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to add storage block';
+      const msg = err instanceof Error ? err.message : 'Failed to add storage lease';
       toast.error(msg);
-      await loadVaultAndMint();
+      await loadVault();
     } finally {
       setTopUpEndpoint(null);
     }
   }
 
-  const creditValueUsdCents = mintConfig?.creditValueUsdCents ?? 25;
-  const totalCredits = vaultSummary?.totalCredits ?? 0;
+  const totalTokenCount = vaultSummary?.totalServiceTokenCount ?? 0;
+  const previewSummary = invitePreview ? summarizeStorageGrants(invitePreview.grants) : null;
+  const previewHasNonDwn = Boolean(previewSummary?.hasNonDwnGrants);
+  const canSubmitInvite =
+    inviteBusy === null &&
+    inviteCode.trim().length > 0 &&
+    !previewHasNonDwn &&
+    !nonDwnNotice;
+
+  const hasApplicableTokens = useMemo(() => {
+    if (!vaultSummary || totalTokenCount === 0) return false;
+    return activeEndpoints.some((ep) => {
+      const aud = endpointStates[ep]?.info?.blindToken?.audience;
+      if (!aud) return false;
+      return (vaultSummary.serviceTokensByAudience[aud]?.count ?? 0) > 0 && !pendingRegEndpoints.has(normalizeDwnEndpoint(ep));
+    });
+  }, [vaultSummary, totalTokenCount, activeEndpoints, endpointStates, pendingRegEndpoints]);
 
   return (
     <div className="mx-auto w-full max-w-2xl space-y-5">
       <PageHeader
-        title="Credits & Storage"
-        description="Claim invite credits and manage cloud DWN storage leases."
+        title="Storage"
+        description="Redeem storage invites and manage cloud DWN storage leases."
         backTo="/settings"
         className="pb-2"
       />
 
-      {/* Section 1: Credit Vault */}
+      {/* Incoming ?st=<handoffId> handoff card */}
+      {handoffToken && (
+        <Card padding="lg" className="space-y-3 border-accent/30 bg-accent/[0.04]">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-start gap-3">
+              <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent/15 text-accent ring-1 ring-inset ring-accent/20">
+                <CheckCircle2 className="size-5" aria-hidden="true" />
+              </span>
+              <div>
+                <h2 className="text-base font-semibold text-text-primary">Incoming cloud storage</h2>
+                {handoffProbing ? (
+                  <p className="mt-0.5 text-sm text-text-tertiary">Checking incoming storage handoff…</p>
+                ) : remoteHandoff ? (
+                  <>
+                    <p className="mt-0.5 text-sm text-text-secondary">
+                      {remoteHandoff.summary.detailSummary}
+                    </p>
+                    {remoteHandoff.expiresAt && (
+                      <p className="mt-0.5 text-xs text-text-tertiary">
+                        Expires {formatShortDate(remoteHandoff.expiresAt)}
+                      </p>
+                    )}
+                  </>
+                ) : handoffUnavailable ? (
+                  <p className="mt-0.5 text-sm text-text-tertiary">
+                    This storage handoff link has expired or was already claimed.
+                  </p>
+                ) : null}
+              </div>
+            </div>
+            {remoteHandoff && (
+              <Badge tone="success">{remoteHandoff.summary.shortBadge}</Badge>
+            )}
+          </div>
+
+          {handoffError && <ErrorAlert message={handoffError} />}
+
+          <div className="flex flex-wrap items-center gap-2">
+            {remoteHandoff && (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => void handleClaimHandoff()}
+                loading={handoffClaiming}
+                disabled={!selectedDid || handoffClaiming}
+              >
+                Claim &amp; apply storage
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={handoffClaiming}
+              onClick={() => {
+                setHandoffToken(null);
+                setRemoteHandoff(null);
+                clearHandoffQueryParam();
+              }}
+            >
+              Dismiss
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      {/* Section 1: Storage Token Vault */}
       <Card padding="lg" className="space-y-4">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex items-start gap-3.5">
             <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent/10 text-accent ring-1 ring-inset ring-accent/15">
-              <Coins className="size-5" aria-hidden="true" />
+              <KeyRound className="size-5" aria-hidden="true" />
             </span>
             <div>
-              <h2 className="text-base font-semibold text-text-primary">Credit vault</h2>
+              <h2 className="text-base font-semibold text-text-primary">Storage token vault</h2>
               <p className="mt-0.5 text-sm text-text-tertiary">
-                Unlinkable blind bearer credits stored encrypted in this wallet ({formatEndpointLabel(vaultSummary?.mintUrl || DEFAULT_MINT_URL)}).
+                Unlinkable blind DWN storage tokens stored encrypted in this wallet ({formatEndpointLabel(vaultSummary?.mintUrl || DEFAULT_MINT_URL)}).
               </p>
             </div>
           </div>
 
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={handleRefreshCredits}
-            loading={refreshingCredits}
-            disabled={
-              vaultLoading ||
-              ((vaultSummary?.mintTokenCount ?? 0) === 0 &&
-                (vaultSummary?.expiredMintTokenCount ?? 0) === 0)
-            }
-            className="shrink-0"
-          >
-            <RefreshCw className="size-3.5" aria-hidden="true" />
-            Refresh credits
-          </Button>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {hasApplicableTokens && (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => void handleApplyAllHeldTokens()}
+                loading={applyingAll}
+                disabled={!selectedDid || applyingAll || topUpEndpoint !== null}
+              >
+                Apply to all nodes
+              </Button>
+            )}
+            {(vaultSummary?.expiredServiceTokenCount ?? 0) > 0 && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void handleCleanExpiredTokens()}
+                loading={cleaningExpired}
+                disabled={vaultLoading || cleaningExpired}
+              >
+                Clean up expired
+              </Button>
+            )}
+          </div>
         </div>
 
         {vaultError && <ErrorAlert message={vaultError} />}
@@ -457,59 +660,53 @@ export default function CreditsPage() {
         ) : (
           <div className="space-y-3 rounded-xl border border-border-subtle bg-surface-2 p-4">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <div className="flex items-baseline gap-2">
-                <span className="text-2xl font-semibold tracking-tight tabular-nums text-text-primary">
-                  {totalCredits} {totalCredits === 1 ? 'credit' : 'credits'}
-                </span>
-                <span className="text-xs text-text-tertiary">
-                  ({formatUsdCents(totalCredits * creditValueUsdCents)} value)
-                </span>
-              </div>
-              <Badge tone={totalCredits > 0 ? 'success' : 'neutral'}>
-                {totalCredits > 0 ? 'Ready' : 'Empty'}
+              <span className="text-lg font-semibold tracking-tight tabular-nums text-text-primary">
+                {totalTokenCount === 0
+                  ? 'No unapplied storage tokens'
+                  : `${totalTokenCount} ready storage ${totalTokenCount === 1 ? 'token' : 'tokens'}`}
+              </span>
+              <Badge tone={totalTokenCount > 0 ? 'success' : 'neutral'}>
+                {totalTokenCount > 0 ? 'Ready' : 'Empty'}
               </Badge>
             </div>
 
-            {vaultSummary && vaultSummary.denominations.length > 0 && (
-              <div className="flex flex-wrap gap-1.5" aria-label="Credit denominations">
-                {vaultSummary.denominations.map((denom) => (
-                  <Badge key={denom.unit} tone="neutral" variant="outline">
-                    {denom.count} × {denom.unit} ({denom.totalCredits} cr)
-                  </Badge>
+            {vaultSummary && totalTokenCount > 0 && (
+              <div className="space-y-1.5" aria-label="Held DWN storage tokens">
+                {Object.values(vaultSummary.serviceTokensByAudience).map((entry) => (
+                  <div
+                    key={entry.audience}
+                    className="flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <Badge tone="info" variant="soft">
+                      {entry.audience}
+                    </Badge>
+                    <span className="text-text-secondary">
+                      {formatHeldUnits(entry.byUnit)}
+                    </span>
+                  </div>
                 ))}
               </div>
             )}
 
-            {vaultSummary && vaultSummary.totalServiceTokenCount > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 pt-1 text-xs text-text-tertiary">
-                <span>Held service tokens:</span>
-                {Object.entries(vaultSummary.serviceTokenCounts).map(([aud, info]) => (
-                  <Badge key={aud} tone="info" variant="soft">
-                    {aud}: {info.count}
-                  </Badge>
-                ))}
-              </div>
-            )}
-
-            {vaultSummary && vaultSummary.expiredMintTokenCount > 0 && (
+            {vaultSummary && vaultSummary.expiredServiceTokenCount > 0 && (
               <p className="text-xs text-warning">
-                {vaultSummary.expiredMintTokenCount} expired note{vaultSummary.expiredMintTokenCount === 1 ? '' : 's'} skipped. Use Refresh credits to clean up.
+                {vaultSummary.expiredServiceTokenCount} expired storage {vaultSummary.expiredServiceTokenCount === 1 ? 'token' : 'tokens'} skipped. Use Clean up expired to remove them.
               </p>
             )}
           </div>
         )}
       </Card>
 
-      {/* Section 2: Claim Invite */}
+      {/* Section 2: Redeem Storage Invite */}
       <Card padding="lg" className="space-y-4">
         <div className="flex items-start gap-3.5">
           <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent/10 text-accent ring-1 ring-inset ring-accent/15">
             <Ticket className="size-5" aria-hidden="true" />
           </span>
           <div>
-            <h2 className="text-base font-semibold text-text-primary">Claim invite</h2>
+            <h2 className="text-base font-semibold text-text-primary">Redeem storage invite</h2>
             <p className="mt-0.5 text-sm text-text-tertiary">
-              Mint blind credits without revealing which identity or DWN will later spend them.
+              Redeem a DWN storage invite directly into blind storage tokens without revealing which identity will use them.
             </p>
             <p className="mt-1.5 text-xs leading-relaxed text-text-tertiary">
               {(() => {
@@ -522,7 +719,7 @@ export default function CreditsPage() {
                 }
                 return isEnboxCloudMint
                   ? 'Managed Enbox Cloud storage is invite-only during preview — an invite portal is coming soon.'
-                  : 'Storage credits for this mint require an invite code from its operator.';
+                  : 'Cloud storage for this mint requires an invite code from its operator.';
               })()}{' '}
               For free, no-invite development, use{' '}
               <a
@@ -541,12 +738,13 @@ export default function CreditsPage() {
         <form onSubmit={handleClaimInvite} className="space-y-3">
           <Input
             label="Invite code"
-            placeholder="Paste invite code (e.g. ENBOX-...)"
+            placeholder="Paste storage invite code (e.g. ENBOX-...)"
             value={inviteCode}
             onChange={(e) => {
               setInviteCode(e.target.value);
               setInvitePreview(null);
               setInviteError(null);
+              setNonDwnNotice(null);
             }}
             disabled={inviteBusy !== null}
             autoComplete="off"
@@ -554,12 +752,21 @@ export default function CreditsPage() {
 
           {inviteError && <ErrorAlert message={inviteError} />}
 
-          {invitePreview && (
+          {nonDwnNotice && (
+            <div
+              role="status"
+              className="rounded-xl border border-warning/30 bg-warning/[0.06] px-3.5 py-2.5 text-sm text-text-secondary"
+            >
+              {nonDwnNotice}
+            </div>
+          )}
+
+          {invitePreview && !nonDwnNotice && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-default bg-surface-2 px-3.5 py-2.5 text-sm">
               <div className="space-y-0.5">
                 <p className="font-medium text-text-primary">
-                  {invitePreview.valid && invitePreview.remainingUses > 0
-                    ? `${invitePreview.credits} credit${invitePreview.credits === 1 ? '' : 's'} (${formatUsdCents(invitePreview.credits * creditValueUsdCents)})`
+                  {invitePreview.valid && invitePreview.remainingUses > 0 && previewSummary
+                    ? previewSummary.detailSummary
                     : 'Invite unavailable'}
                 </p>
                 <p className="text-xs text-text-tertiary">
@@ -577,7 +784,7 @@ export default function CreditsPage() {
             <Button
               type="button"
               variant="secondary"
-              onClick={handlePreviewInvite}
+              onClick={() => void handlePreviewInvite()}
               loading={inviteBusy === 'preview'}
               disabled={inviteBusy !== null || inviteCode.trim().length === 0}
             >
@@ -587,15 +794,15 @@ export default function CreditsPage() {
               type="submit"
               variant="primary"
               loading={inviteBusy === 'claim'}
-              disabled={inviteBusy !== null || inviteCode.trim().length === 0}
+              disabled={!canSubmitInvite}
             >
-              Claim credits
+              Redeem invite
             </Button>
           </div>
         </form>
       </Card>
 
-      {/* Section 3: Cloud Storage & Top-Up */}
+      {/* Section 3: Cloud Storage Leases */}
       <Card padding="lg" className="space-y-4">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex items-start gap-3.5">
@@ -603,9 +810,9 @@ export default function CreditsPage() {
               <HardDrive className="size-5" aria-hidden="true" />
             </span>
             <div>
-              <h2 className="text-base font-semibold text-text-primary">Cloud storage &amp; top-up</h2>
+              <h2 className="text-base font-semibold text-text-primary">Cloud storage leases</h2>
               <p className="mt-0.5 text-sm text-text-tertiary">
-                Authenticated via DID-PoP. Each storage block grants metered capacity on one DWN node.
+                Authenticated via DID-PoP. Redeeming another storage token stacks an additive lease on your DWN node.
               </p>
             </div>
           </div>
@@ -643,40 +850,12 @@ export default function CreditsPage() {
               const descriptor = state?.info?.blindToken;
               const quota = state?.quota;
 
-              const activeMintUrl = vaultSummary?.mintUrl || DEFAULT_MINT_URL;
-              const mintAccepted = descriptor
-                ? isMintAcceptedByDescriptor(activeMintUrl, descriptor)
-                : true;
-
-              let unitCost = 1;
-              let tariffAvailable = true;
-              let tariffSummary = 'Storage block';
-              if (descriptor) {
-                if (mintConfig) {
-                  try {
-                    const chosen = chooseStorageUnit(mintConfig, descriptor);
-                    unitCost = chosen.tariff.credits;
-                    tariffSummary = `${formatStorageUnitLabel(chosen.unitSpec)} · ${unitCost} credit${unitCost === 1 ? '' : 's'}`;
-                  } catch {
-                    tariffAvailable = false;
-                    tariffSummary = 'No active storage tariff';
-                  }
-                } else {
-                  const largestSpec = [...descriptor.units].sort((a, b) => b.bytes - a.bytes)[0];
-                  tariffSummary = largestSpec
-                    ? formatStorageUnitLabel(largestSpec)
-                    : 'Storage block';
-                }
-              }
-
-              const heldForAudience = descriptor
-                ? (vaultSummary?.serviceTokenCounts[descriptor.audience]?.count ?? 0)
-                : 0;
+              const heldSummary = descriptor
+                ? vaultSummary?.serviceTokensByAudience[descriptor.audience]
+                : undefined;
+              const heldForAudience = heldSummary?.count ?? 0;
               const hasPendingRegistration = pendingRegEndpoints.has(normalizeDwnEndpoint(endpoint));
-              const canTopUp =
-                Boolean(descriptor) &&
-                !hasPendingRegistration &&
-                (heldForAudience > 0 || (tariffAvailable && mintAccepted && totalCredits >= unitCost));
+              const canTopUp = Boolean(descriptor) && !hasPendingRegistration && heldForAudience > 0;
 
               const limitBytes = quota?.storage.limitBytes ?? 0;
               const usedBytes = quota?.storage.usedBytes ?? 0;
@@ -709,13 +888,13 @@ export default function CreditsPage() {
                     <div className="space-y-2.5">
                       {!quota.registered ? (
                         <p className="text-xs text-text-tertiary">
-                          Not registered on this DWN yet. Add a storage block to initialize your tenant lease.
+                          Not registered on this DWN yet. Add storage to initialize your tenant lease.
                         </p>
                       ) : limitBytes > 0 ? (
                         <div className="space-y-1.5">
                           <div className="flex items-center justify-between text-xs">
                             <span className="text-text-secondary">
-                              {formatBytes(usedBytes)} of {formatBytes(limitBytes)} used
+                              {formatStorageBytes(usedBytes)} of {formatStorageBytes(limitBytes)} used
                             </span>
                             <span className="tabular-nums text-text-tertiary">
                               {pct}% · {quota.quotaEnforced ? 'Enforced' : 'Transition mode'}
@@ -737,25 +916,28 @@ export default function CreditsPage() {
                         </div>
                       ) : (
                         <p className="text-xs text-text-tertiary">
-                          Used {formatBytes(usedBytes)} · {!quota.quotaEnforced ? 'Unmetered during open-auth transition' : '0 B lease capacity'}
+                          Used {formatStorageBytes(usedBytes)} · {!quota.quotaEnforced ? 'Unmetered during open-auth transition' : '0 B lease capacity'}
                         </p>
                       )}
 
                       {quota.leases.length > 0 && (
-                        <ul className="space-y-1.5 border-t border-border-subtle pt-2">
-                          {quota.leases.map((lease) => (
-                            <li
-                              key={lease.leaseId}
-                              className="flex items-center justify-between gap-2 text-xs"
-                            >
-                              <span className="text-text-secondary">
-                                {formatBytes(lease.bytes)} · expires {formatShortDate(lease.expiresAt)}
-                              </span>
-                              <Badge tone={lease.active ? 'success' : 'neutral'} size="sm">
-                                {lease.active ? 'Active' : 'Expired'}
-                              </Badge>
-                            </li>
-                          ))}
+                        <ul className="space-y-1.5 border-t border-border-subtle pt-2" aria-label={`Storage leases for ${hostLabel}`}>
+                          {quota.leases.map((lease) => {
+                            const active = isLeaseCurrentlyActive(lease);
+                            return (
+                              <li
+                                key={lease.leaseId}
+                                className="flex items-center justify-between gap-2 text-xs"
+                              >
+                                <span className="text-text-secondary">
+                                  {formatStorageBytes(lease.bytes)} · expires {formatShortDate(lease.expiresAt)}
+                                </span>
+                                <Badge tone={active ? 'success' : 'neutral'} size="sm">
+                                  {active ? 'Active' : 'Expired'}
+                                </Badge>
+                              </li>
+                            );
+                          })}
                         </ul>
                       )}
                     </div>
@@ -771,10 +953,10 @@ export default function CreditsPage() {
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-3">
                       <span className="text-xs text-text-tertiary">
                         {hasPendingRegistration
-                          ? 'Initial registration is pending. Resume registration to reconcile your reserved credit before topping up.'
-                          : tariffAvailable && !mintAccepted && heldForAudience === 0
-                            ? `Credits from ${formatEndpointLabel(activeMintUrl)} are not accepted by this endpoint`
-                            : tariffSummary}
+                          ? 'Initial registration is pending. Resume registration to reconcile your reserved token before adding another lease.'
+                          : heldSummary
+                            ? `Ready: ${formatHeldUnits(heldSummary.byUnit)}`
+                            : 'Redeem a storage invite above to add capacity.'}
                       </span>
                       <div className="flex flex-wrap items-center gap-2">
                         {hasPendingRegistration && (
@@ -792,9 +974,9 @@ export default function CreditsPage() {
                           size="sm"
                           onClick={() => void handleAddStorage(endpoint, descriptor)}
                           loading={topUpEndpoint === endpoint}
-                          disabled={!canTopUp || topUpEndpoint !== null || resumingEndpoint !== null}
+                          disabled={!canTopUp || topUpEndpoint !== null || resumingEndpoint !== null || applyingAll}
                         >
-                          Add storage block
+                          Add storage
                         </Button>
                       </div>
                     </div>

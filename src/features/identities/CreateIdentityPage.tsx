@@ -9,9 +9,9 @@ import { useAuthStore } from '@/stores/auth-store';
 import { useBlobUrl } from '@/enbox/hooks/use-blob-url';
 import { getVaultSummary, type BlindTokenVaultSummary } from '@/enbox/blind-token-vault';
 import type { InvitePreview } from '@/lib/blind-tokens';
-import { evaluateCreditNeeds, hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
+import { evaluateStorageTokenNeeds, hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
 import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
-import { claimInviteForShortfall } from '@/features/connect/starter-storage-handoff';
+import { claimInviteForMissingEndpoints } from '@/features/connect/starter-storage-handoff';
 import { generateName, generateAvatar, generateBanner } from '@/lib/identity-generators';
 import { runEnboxSync } from '@/enbox/effect/runtime';
 import { randomUuidEffect } from '@/lib/browser-effects';
@@ -50,17 +50,14 @@ export default function CreateIdentityPage() {
 
   const gates = useDwnEndpointGates(dwnEndpoints);
   useEffect(() => {
-    if (!agent || gates.creditEndpoints.length === 0) return;
+    if (!agent || gates.blindEndpoints.length === 0) return;
     let cancelled = false;
     void getVaultSummary(agent).then((s) => { if (!cancelled) setVaultSummary(s); }).catch(() => { if (!cancelled) setVaultSummary(null); });
     return () => { cancelled = true; };
-  }, [agent, gates.creditEndpoints.length]);
-  const creditNeeds = useMemo(
-    () => evaluateCreditNeeds(gates.creditEndpoints, gates.blindDescriptors, vaultSummary, {
-      tariffs: gates.blindTariffs,
-      unavailableTariffEndpoints: gates.unavailableTariffEndpoints,
-    }),
-    [gates.creditEndpoints, gates.blindDescriptors, gates.blindTariffs, gates.unavailableTariffEndpoints, vaultSummary],
+  }, [agent, gates.blindEndpoints.length]);
+  const storageNeeds = useMemo(
+    () => evaluateStorageTokenNeeds(gates.blindEndpoints, gates.blindDescriptors, vaultSummary),
+    [gates.blindEndpoints, gates.blindDescriptors, vaultSummary],
   );
 
   // Image state: blobs for submission, URLs for preview
@@ -133,10 +130,9 @@ export default function CreateIdentityPage() {
       if (!verified.ok) { setSubmitError(verified.message); return; }
       const { snapshot } = verified;
 
-      if (snapshot.creditEndpoints.length > 0 && agent) {
-        const funded = await claimInviteForShortfall({
-          agent, creditEndpoints: snapshot.creditEndpoints, blindDescriptors: snapshot.blindDescriptors,
-          blindTariffs: snapshot.blindTariffs, unavailableTariffEndpoints: snapshot.unavailableTariffEndpoints,
+      if (snapshot.blindEndpoints.length > 0 && agent) {
+        const funded = await claimInviteForMissingEndpoints({
+          agent, blindEndpoints: snapshot.blindEndpoints, blindDescriptors: snapshot.blindDescriptors,
           inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary,
         });
         setVaultSummary(funded.summary);
@@ -159,9 +155,9 @@ export default function CreateIdentityPage() {
   }
 
   const submitBusy = isPending || submitting;
-  const creditBlock = creditNeeds.incompatibleMintMessage ?? creditNeeds.priceUnavailableMessage;
-  const gateAlert = gates.blockingMessage ?? creditBlock;
-  const submitDisabled = gates.hasBlockingIssues || Boolean(creditBlock) || gates.unacceptedTerms;
+  const storageBlock = storageNeeds.incompatibleMintMessage;
+  const gateAlert = gates.blockingMessage ?? storageBlock;
+  const submitDisabled = gates.hasBlockingIssues || Boolean(storageBlock) || gates.unacceptedTerms;
   const displayedError = submitError ?? (error ? (error as Error).message : null);
 
   return (
@@ -251,8 +247,17 @@ export default function CreateIdentityPage() {
             <DwnEndpointEditor endpoints={dwnEndpoints} gateEntries={gates.entries} onRetryEndpoint={gates.retryEndpoint} disabled={submitBusy} onChange={(next) => { setDwnEndpoints(next); setSubmitError(null); }} />
             {gateAlert && <p className="text-sm text-error" role="alert">{gateAlert}</p>}
             <TermsOfServiceBox termsEndpoints={gates.termsEndpoints} acceptedHashes={gates.acceptedTerms} disabled={submitBusy} onToggle={(ep, hash, acc) => { setSubmitError(null); gates.toggleTerms(ep, hash, acc); }} />
-            {!creditBlock && creditNeeds.shortfall > 0 && (
-              <StarterStorageInviteBox blindEndpointCount={creditNeeds.shortfall} creditEndpoints={gates.creditEndpoints} hint={`Creating a profile on these ${hasEnboxCloudEndpoint(gates.creditEndpoints) ? 'cloud' : 'DWN'} nodes needs ${creditNeeds.totalNeeded} credit${creditNeeds.totalNeeded === 1 ? '' : 's'} (${creditNeeds.coveredCredits} in vault; ${creditNeeds.shortfall} more needed).`} inviteCode={inviteCode} onInviteCodeChange={(code) => { setInviteCode(code); setSubmitError(null); }} preview={invitePreview} onPreviewChange={setInvitePreview} />
+            {!storageBlock && storageNeeds.needsInvite && (
+              <StarterStorageInviteBox
+                blindEndpointCount={storageNeeds.missingEndpoints.length}
+                blindEndpoints={storageNeeds.missingEndpoints}
+                blindDescriptors={gates.blindDescriptors}
+                hint={`Creating a profile on these ${hasEnboxCloudEndpoint(storageNeeds.missingEndpoints) ? 'cloud' : 'DWN'} nodes requires a storage invite for ${storageNeeds.missingEndpoints.length} ${storageNeeds.missingEndpoints.length === 1 ? 'node' : 'nodes'}.`}
+                inviteCode={inviteCode}
+                onInviteCodeChange={(code) => { setInviteCode(code); setSubmitError(null); }}
+                preview={invitePreview}
+                onPreviewChange={setInvitePreview}
+              />
             )}
           </Card>
         </section>

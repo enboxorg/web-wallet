@@ -5,35 +5,37 @@ import {
   BlindTokenHttpError,
   buildDidPopHeader,
   chooseStorageUnit,
-  claimInvite,
-  decomposeCredits,
-  exchangeTokens,
+  claimTypedInvite,
   fetchEndpointBlindTokenInfo,
   fetchEndpointQuota,
   fetchMintConfig,
   formatKeyId,
   fromBase64Url,
-  InsufficientCreditsError,
-  MAX_EXCHANGE_INPUTS,
   type MintConfigDocument,
+  NON_DWN_INVITE_MESSAGE,
+  NonDwnInviteError,
   parseKeyId,
+  type PendingInvitePersistence,
+  type PendingInviteRedemption,
   postBlindTokenRegistration,
   resolveMintUrl,
-  selectMintInputs,
   type ServerBlindTokenDescriptor,
+  STORAGE_UNIT_1GB_1YR,
+  STORAGE_UNIT_50MB_1YR,
+  summarizeStorageGrants,
   toBase64Url,
-  UnsupportedStorageTariffError,
+  UnsupportedStorageUnitError,
 } from '../blind-tokens';
 
-async function makeMintFixture() {
+async function makeMintFixture(epoch = '2026-Q4') {
   const rsaKeys = new Map<string, CryptoKeyPair>();
   const keys = [];
   const specs = [
-    { aud: 'mint', unit: 'c1', epoch: '2026-Q4' },
-    { aud: 'mint', unit: 'c4', epoch: '2026-Q4' },
-    { aud: 'mint', unit: 'c16', epoch: '2026-Q4' },
-    { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', epoch: '2026-Q4' },
-    { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr', epoch: '2026-Q4' },
+    { aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, epoch },
+    { aud: 'dwn-cf-east', unit: STORAGE_UNIT_50MB_1YR, epoch },
+    { aud: 'dwn-cf-west', unit: STORAGE_UNIT_1GB_1YR, epoch },
+    { aud: 'dwn-cf-west', unit: STORAGE_UNIT_50MB_1YR, epoch },
+    { aud: 'briand', unit: 'plan-13w', epoch },
   ];
 
   for (const spec of specs) {
@@ -54,27 +56,28 @@ async function makeMintFixture() {
       aud: spec.aud,
       unit: spec.unit,
       epoch: spec.epoch,
-      notAfter: '2027-01-01T00:00:00.000Z',
-      redeemBefore: '2028-01-01T00:00:00.000Z',
+      notAfter: '2028-01-01T00:00:00.000Z',
+      redeemBefore: '2029-01-01T00:00:00.000Z',
       active: true,
     });
   }
 
   const config: MintConfigDocument = {
-    version: 1,
+    version: 2,
     issuer: 'https://mint.enbox.id',
     suite: 'RSABSSA-SHA384-PSS-Randomized',
-    creditValueUsdCents: 25,
-    mintDenominations: [
-      { unit: 'c1', credits: 1 },
-      { unit: 'c4', credits: 4 },
-      { unit: 'c16', credits: 16 },
-    ],
-    tariffs: [
-      { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', credits: 1 },
-      { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr', credits: 1 },
-    ],
-    currentEpoch: '2026-Q4',
+    units: specs.map(({ aud, unit }) => ({ aud, unit })),
+    templates: {
+      'dwn-storage-1gb-1yr': {
+        grants: [
+          { aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+          { aud: 'dwn-cf-east', unit: STORAGE_UNIT_50MB_1YR, count: 1 },
+          { aud: 'dwn-cf-west', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+          { aud: 'dwn-cf-west', unit: STORAGE_UNIT_50MB_1YR, count: 1 },
+        ],
+      },
+    },
+    currentEpoch: epoch,
     keys,
     issuedAt: '2026-10-01T00:00:00.000Z',
   };
@@ -82,63 +85,64 @@ async function makeMintFixture() {
   return { config, rsaKeys };
 }
 
-describe('blind-tokens', () => {
-  let fixture: Awaited<ReturnType<typeof makeMintFixture>>;
+function createMemoryPersistence(): PendingInvitePersistence & { map: Map<string, PendingInviteRedemption> } {
+  const map = new Map<string, PendingInviteRedemption>();
+  return {
+    map,
+    async load(hash) {
+      return map.get(hash) ?? null;
+    },
+    async save(record) {
+      map.set(record.inviteCodeHash, structuredClone(record));
+    },
+    async clear(hash) {
+      map.delete(hash);
+    },
+  };
+}
+
+describe('blind-tokens (Mint v2)', () => {
+  let fixtureQ4: Awaited<ReturnType<typeof makeMintFixture>>;
+  let fixtureQ1: Awaited<ReturnType<typeof makeMintFixture>>;
 
   beforeAll(async () => {
-    fixture = await makeMintFixture();
+    fixtureQ4 = await makeMintFixture('2026-Q4');
+    fixtureQ1 = await makeMintFixture('2027-Q1');
   }, 30_000);
 
-  it('parses and formats key IDs and decomposes credits', () => {
-    const kid = formatKeyId('dwn-cf-east', 'storage-50mb-1yr', '2026-Q4');
-    expect(kid).toBe('dwn-cf-east:storage-50mb-1yr:2026-Q4');
+  it('parses key IDs and derives human-readable storage grant summaries from token units', () => {
+    const kid = formatKeyId('dwn-cf-east', STORAGE_UNIT_1GB_1YR, '2026-Q4');
+    expect(kid).toBe('dwn-cf-east:storage-1gb-1yr:2026-Q4');
     expect(parseKeyId(kid)).toEqual({
       kid,
       aud: 'dwn-cf-east',
-      unit: 'storage-50mb-1yr',
+      unit: STORAGE_UNIT_1GB_1YR,
       epoch: '2026-Q4',
     });
     expect(parseKeyId('invalid-kid')).toBeNull();
 
-    const denoms = [
-      { unit: 'c1', credits: 1 },
-      { unit: 'c4', credits: 4 },
-      { unit: 'c16', credits: 16 },
-    ];
-    expect(decomposeCredits(21, denoms).map((d) => d.unit)).toEqual(['c16', 'c4', 'c1']);
-    expect(decomposeCredits(0, denoms)).toEqual([]);
+    const summary = summarizeStorageGrants([
+      { aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+      { aud: 'dwn-cf-east', unit: STORAGE_UNIT_50MB_1YR, count: 1 },
+      { aud: 'dwn-cf-west', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+      { aud: 'dwn-cf-west', unit: STORAGE_UNIT_50MB_1YR, count: 1 },
+    ]);
+    expect(summary.hasNonDwnGrants).toBe(false);
+    expect(summary.nodeCount).toBe(2);
+    expect(summary.totalTokenCount).toBe(4);
+    expect(summary.shortBadge).toBe('1 GiB/yr');
+    expect(summary.detailSummary).toBe('1 GiB + 50 MiB sync per node (1 year)');
   });
 
-  it('selects tight coin inputs for exact and change-requiring targets', () => {
-    const denoms = [
-      { unit: 'c1', credits: 1 },
-      { unit: 'c4', credits: 4 },
-      { unit: 'c16', credits: 16 },
-    ];
-    const mk = (unit: string, id: string) => ({
-      kid: `mint:${unit}:2026-Q4`,
-      msg: id,
-      sig: 'sig',
-    });
-
-    const wallet = [mk('c16', 'a'), mk('c4', 'b'), mk('c1', 'c'), mk('c4', 'd')];
-
-    expect(selectMintInputs(wallet, 1, denoms).map((t) => t.msg)).toEqual(['c']);
-    expect(selectMintInputs(wallet, 5, denoms).map((t) => t.kid)).toEqual([
-      'mint:c1:2026-Q4',
-      'mint:c4:2026-Q4',
-    ]);
-    expect(selectMintInputs(wallet, 8, denoms).map((t) => t.kid)).toEqual([
-      'mint:c4:2026-Q4',
-      'mint:c4:2026-Q4',
-    ]);
-    expect(selectMintInputs([mk('c4', 'only4')], 1, denoms).map((t) => t.msg)).toEqual(['only4']);
-    expect(() => selectMintInputs([mk('c1', 'only1')], 5, denoms)).toThrow(/Insufficient credits/);
-  });
-
-  it('claims an invite via RSABSSA blind signature and swaps into a single service audience + change', async () => {
-    const { config, rsaKeys } = fixture;
+  it('redeems a 4-token dwn-storage-1gb-1yr invite in 1 RT and verifies finalized RSABSSA signatures', async () => {
+    const { config, rsaKeys } = fixtureQ4;
     const suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
+    const grants = [
+      { aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+      { aud: 'dwn-cf-east', unit: STORAGE_UNIT_50MB_1YR, count: 1 },
+      { aud: 'dwn-cf-west', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+      { aud: 'dwn-cf-west', unit: STORAGE_UNIT_50MB_1YR, count: 1 },
+    ];
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -147,11 +151,11 @@ describe('blind-tokens', () => {
       }
       if (url.endsWith('/v1/invites/info')) {
         return new Response(
-          JSON.stringify({ valid: true, credits: 5, remainingUses: 1, expiresAt: null }),
+          JSON.stringify({ valid: true, template: 'dwn-storage-1gb-1yr', grants, remainingUses: 1, expiresAt: null }),
           { status: 200 },
         );
       }
-      if (url.endsWith('/v1/invites/redeem') || url.endsWith('/v1/exchange')) {
+      if (url.endsWith('/v1/invites/redeem')) {
         const body = JSON.parse(String(init?.body)) as {
           outputs: Array<{ kid: string; blindedMsg: string }>;
         };
@@ -167,16 +171,20 @@ describe('blind-tokens', () => {
       return new Response('not found', { status: 404 });
     });
 
-    const claimed = await claimInvite({
+    const claimed = await claimTypedInvite({
       mintUrl: 'https://mint.enbox.id',
-      inviteCode: 'TEST-CODE',
+      inviteCode: 'STORAGE-1GB-CODE',
       fetchFn: fetchMock as unknown as typeof fetch,
     });
 
-    expect(claimed.credits).toBe(5);
-    expect(claimed.tokens.map((t) => parseKeyId(t.kid)?.unit)).toEqual(['c4', 'c1']);
+    expect(claimed.tokens).toHaveLength(4);
+    expect(claimed.tokens.map((t) => t.kid)).toEqual([
+      'dwn-cf-east:storage-1gb-1yr:2026-Q4',
+      'dwn-cf-east:storage-50mb-1yr:2026-Q4',
+      'dwn-cf-west:storage-1gb-1yr:2026-Q4',
+      'dwn-cf-west:storage-50mb-1yr:2026-Q4',
+    ]);
 
-    // Verify finalized RSA-PSS signatures locally against issuer public keys.
     for (const token of claimed.tokens) {
       const kp = rsaKeys.get(token.kid)!;
       const valid = await suite.verify(
@@ -186,53 +194,259 @@ describe('blind-tokens', () => {
       );
       expect(valid).toBe(true);
     }
+  }, 30_000);
 
-    // Exchange c4 for 1 storage-50mb-1yr token on dwn-cf-east + 3 x c1 change.
-    const swapped = await exchangeTokens({
+  it('persists PreparedBlindState before redeem so dropped responses resend identical outputs and replay even across quarter rollover', async () => {
+    const suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
+    const persistence = createMemoryPersistence();
+    const grants = [
+      { aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+      { aud: 'dwn-cf-west', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+    ];
+
+    let firstOutputsJson: string | null = null;
+    let savedReplaySignatures: Array<{ kid: string; blindSig: string }> | null = null;
+    let rolledOver = false;
+    let redeemAttempts = 0;
+
+    const rolloverConfig: MintConfigDocument = {
+      ...fixtureQ1.config,
+      keys: [
+        ...fixtureQ4.config.keys.map((k) => ({ ...k, active: false })),
+        ...fixtureQ1.config.keys,
+      ],
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/mint-config.json')) {
+        return new Response(JSON.stringify(rolledOver ? rolloverConfig : fixtureQ4.config), { status: 200 });
+      }
+      if (url.endsWith('/v1/invites/info')) {
+        return new Response(
+          JSON.stringify({ valid: true, template: 'dwn-storage-1gb-1yr', grants, remainingUses: 1, expiresAt: null }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/v1/invites/redeem')) {
+        redeemAttempts += 1;
+        const body = JSON.parse(String(init?.body)) as {
+          outputs: Array<{ kid: string; blindedMsg: string }>;
+        };
+        const serialized = JSON.stringify(body.outputs);
+        if (redeemAttempts === 1) {
+          firstOutputsJson = serialized;
+          // Server actually signed & cached idempotency receipt, then response dropped!
+          savedReplaySignatures = await Promise.all(
+            body.outputs.map(async (out) => {
+              const kp = fixtureQ4.rsaKeys.get(out.kid)!;
+              const blindSig = await suite.blindSign(kp.privateKey, fromBase64Url(out.blindedMsg));
+              return { kid: out.kid, blindSig: toBase64Url(blindSig) };
+            }),
+          );
+          throw new Error('Network connection reset');
+        }
+        // Retry must send IDENTICAL outputs and receive the cached Q4 signatures even after Q1 rollover!
+        expect(serialized).toBe(firstOutputsJson);
+        return new Response(JSON.stringify({ signatures: savedReplaySignatures }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    await expect(
+      claimTypedInvite({
+        mintUrl: 'https://mint.enbox.id',
+        inviteCode: 'DROPPED-CODE',
+        persistence,
+        fetchFn: fetchMock as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/Network connection reset/);
+
+    // PreparedBlindState must remain persisted until unblinded tokens are obtained.
+    expect(persistence.map.size).toBe(1);
+
+    // Quarter rolls over before retry!
+    rolledOver = true;
+    const retried = await claimTypedInvite({
       mintUrl: 'https://mint.enbox.id',
-      inputs: [claimed.tokens[0]!],
-      targetOutputs: [{ aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', count: 1 }],
-      config,
+      inviteCode: 'DROPPED-CODE',
+      persistence,
       fetchFn: fetchMock as unknown as typeof fetch,
     });
 
-    expect(swapped.tokens).toHaveLength(1);
-    expect(swapped.tokens[0]!.kid).toBe('dwn-cf-east:storage-50mb-1yr:2026-Q4');
-    expect(swapped.change).toHaveLength(3);
-    expect(swapped.change.every((t) => t.kid === 'mint:c1:2026-Q4')).toBe(true);
+    expect(retried.tokens).toHaveLength(2);
+    expect(retried.tokens.every((t) => parseKeyId(t.kid)?.epoch === '2026-Q4')).toBe(true);
+    // Persisted blinding state (`inv`) wiped cleanly once unblinded.
+    expect(persistence.map.size).toBe(0);
+    for (const token of retried.tokens) {
+      const kp = fixtureQ4.rsaKeys.get(token.kid)!;
+      expect(await suite.verify(kp.publicKey, fromBase64Url(token.sig), fromBase64Url(token.msg))).toBe(true);
+    }
   }, 30_000);
 
-  it('rejects swaps spanning more than one non-mint target service audience', async () => {
-    const { config } = fixture;
+  it('refetches mint-config.json with cache: no-store and re-blinds once on 400 InvalidOutputKey at quarter rollover', async () => {
+    const suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
+    const grants = [{ aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, count: 1 }];
+    const configCaches: Array<RequestCache | undefined> = [];
+    let redeemCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/mint-config.json')) {
+        configCaches.push(init?.cache);
+        // First fetch returns stale Q4 config; no-store refetch returns fresh Q1 config!
+        return new Response(
+          JSON.stringify(init?.cache === 'no-store' ? fixtureQ1.config : fixtureQ4.config),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/v1/invites/info')) {
+        return new Response(
+          JSON.stringify({ valid: true, template: 'dwn-storage-1gb-1yr', grants, remainingUses: 1, expiresAt: null }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/v1/invites/redeem')) {
+        redeemCalls += 1;
+        const body = JSON.parse(String(init?.body)) as {
+          outputs: Array<{ kid: string; blindedMsg: string }>;
+        };
+        if (body.outputs.some((o) => parseKeyId(o.kid)?.epoch === '2026-Q4')) {
+          return new Response(
+            JSON.stringify({ code: 'InvalidOutputKey', message: 'Key 2026-Q4 is inactive' }),
+            { status: 400 },
+          );
+        }
+        const signatures = await Promise.all(
+          body.outputs.map(async (out) => {
+            const kp = fixtureQ1.rsaKeys.get(out.kid)!;
+            const blindSig = await suite.blindSign(kp.privateKey, fromBase64Url(out.blindedMsg));
+            return { kid: out.kid, blindSig: toBase64Url(blindSig) };
+          }),
+        );
+        return new Response(JSON.stringify({ signatures }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    const claimed = await claimTypedInvite({
+      mintUrl: 'https://mint.enbox.id',
+      inviteCode: 'ROLLOVER-CODE',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(redeemCalls).toBe(2);
+    expect(configCaches).toEqual([undefined, 'no-store']);
+    expect(claimed.tokens[0]!.kid).toBe('dwn-cf-east:storage-1gb-1yr:2027-Q1');
+  }, 30_000);
+
+  it('surfaces a clear reissue/support message and clears pending state when retrying after the 5-minute idempotency window expires', async () => {
+    const persistence = createMemoryPersistence();
+    const grants = [{ aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, count: 1 }];
+    let attempt = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/mint-config.json')) {
+        return new Response(JSON.stringify(fixtureQ4.config), { status: 200 });
+      }
+      if (url.endsWith('/v1/invites/info')) {
+        return new Response(
+          JSON.stringify({ valid: true, template: 'dwn-storage-1gb-1yr', grants, remainingUses: 1, expiresAt: null }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/v1/invites/redeem')) {
+        attempt += 1;
+        if (attempt === 1) throw new Error('offline');
+        return new Response(
+          JSON.stringify({ code: 'InviteExhausted', message: 'Invite has no remaining uses' }),
+          { status: 409 },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    });
+
     await expect(
-      exchangeTokens({
+      claimTypedInvite({
         mintUrl: 'https://mint.enbox.id',
-        inputs: [{ kid: 'mint:c4:2026-Q4', msg: 'm', sig: 's' }],
-        targetOutputs: [
-          { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr' },
-          { aud: 'dwn-cf-west', unit: 'storage-50mb-1yr' },
-        ],
-        config,
+        inviteCode: 'EXPIRED-RETRY-CODE',
+        persistence,
+        fetchFn: fetchMock as unknown as typeof fetch,
       }),
-    ).rejects.toThrow(/at most one target service audience/);
+    ).rejects.toThrow(/offline/);
+    expect(persistence.map.size).toBe(1);
+
+    await expect(
+      claimTypedInvite({
+        mintUrl: 'https://mint.enbox.id',
+        inviteCode: 'EXPIRED-RETRY-CODE',
+        persistence,
+        fetchFn: fetchMock as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/5-minute retry window has expired/i);
+    expect(persistence.map.size).toBe(0);
+  }, 30_000);
+
+  it('refuses to consume invites containing non-dwn audiences (e.g. app bundles) without calling /v1/invites/redeem', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/v1/invites/info')) {
+        return new Response(
+          JSON.stringify({
+            valid: true,
+            template: 'app-bundle',
+            grants: [
+              { aud: 'dwn-cf-east', unit: STORAGE_UNIT_1GB_1YR, count: 1 },
+              { aud: 'partner-app', unit: 'plan-13w', count: 1 },
+            ],
+            remainingUses: 1,
+            expiresAt: null,
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected request to ${url}`);
+    });
+
+    await expect(
+      claimTypedInvite({
+        mintUrl: 'https://mint.enbox.id',
+        inviteCode: 'APP-BUNDLE-CODE',
+        fetchFn: fetchMock as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(new NonDwnInviteError(['partner-app'], NON_DWN_INVITE_MESSAGE));
+
+    // Confirm /v1/invites/redeem was NEVER called!
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0]![0])).toContain('/v1/invites/info');
   });
 
-  it('chooses a matching supported storage tariff for an endpoint descriptor', async () => {
-    const { config } = fixture;
+  it('chooses the highest-capacity matching storage unit (1gb over 50mb) and throws UnsupportedStorageUnitError when none match', () => {
+    const { config } = fixtureQ4;
     const descriptor: ServerBlindTokenDescriptor = {
       audience: 'dwn-cf-east',
       issuerUrls: ['https://mint.enbox.id'],
       units: [
-        { unit: 'storage-10mb-1yr', bytes: 10 * 1024 * 1024, durationSeconds: 31536000 },
-        { unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31536000 },
+        { unit: STORAGE_UNIT_50MB_1YR, bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 },
+        { unit: STORAGE_UNIT_1GB_1YR, bytes: 1024 ** 3, durationSeconds: 31_536_000 },
       ],
       registrationUrl: 'https://cf-east.dwn.enbox.id/registration',
       quotaUrl: 'https://cf-east.dwn.enbox.id/registration/quota',
     };
 
-    const chosen = chooseStorageUnit(config, descriptor);
-    expect(chosen.tariff.unit).toBe('storage-50mb-1yr');
-    expect(chosen.tariff.credits).toBe(1);
+    expect(chooseStorageUnit(config, descriptor).unitSpec.unit).toBe(STORAGE_UNIT_1GB_1YR);
+    expect(chooseStorageUnit(config, descriptor, STORAGE_UNIT_50MB_1YR).unitSpec.unit).toBe(STORAGE_UNIT_50MB_1YR);
+
+    expect(() =>
+      chooseStorageUnit(config, {
+        audience: 'dwn-unknown',
+        issuerUrls: ['https://mint.enbox.id'],
+        units: [{ unit: STORAGE_UNIT_50MB_1YR, bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+        registrationUrl: 'https://unknown.example/registration',
+        quotaUrl: 'https://unknown.example/registration/quota',
+      }),
+    ).toThrow(UnsupportedStorageUnitError);
   });
 
   it('builds valid DID-PoP Authorization headers and fetches endpoint quota and /info', async () => {
@@ -288,8 +502,8 @@ describe('blind-tokens', () => {
             quotaEnforced: true,
             storage: {
               usedBytes: 1024,
-              limitBytes: 52_428_800,
-              remainingBytes: 52_427_776,
+              limitBytes: 1024 ** 3,
+              remainingBytes: 1024 ** 3 - 1024,
               messageCount: 1,
               maxMessages: 0,
             },
@@ -322,7 +536,7 @@ describe('blind-tokens', () => {
       agent,
       fetchFn: fetchMock as unknown as typeof fetch,
     });
-    expect(quota.storage.limitBytes).toBe(52_428_800);
+    expect(quota.storage.limitBytes).toBe(1024 ** 3);
 
     const info = await fetchEndpointBlindTokenInfo('https://cf-east.dwn.enbox.id/', {
       fetchFn: fetchMock as unknown as typeof fetch,
@@ -375,38 +589,5 @@ describe('blind-tokens', () => {
     ).rejects.toThrow(/origin/i);
 
     expect(fetchSpy).not.toHaveBeenCalled();
-  });
-
-  it('enforces MAX_EXCHANGE_INPUTS and throws typed credit/tariff errors', async () => {
-    const { config } = fixture;
-    const tooMany = Array.from({ length: MAX_EXCHANGE_INPUTS + 1 }, (_, i) => ({
-      kid: 'mint:c1:2026-Q4',
-      msg: `m-${i}`,
-      sig: 's',
-    }));
-
-    await expect(
-      exchangeTokens({
-        mintUrl: 'https://mint.enbox.id',
-        inputs: tooMany,
-        targetOutputs: [],
-        config,
-        fetchFn: vi.fn() as unknown as typeof fetch,
-      }),
-    ).rejects.toThrow(/at most 32/);
-
-    expect(() =>
-      selectMintInputs([{ kid: 'mint:c1:2026-Q4', msg: 'm', sig: 's' }], 4, config.mintDenominations),
-    ).toThrow(InsufficientCreditsError);
-
-    expect(() =>
-      chooseStorageUnit(config, {
-        audience: 'dwn-unknown',
-        issuerUrls: ['https://mint.enbox.id'],
-        units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
-        registrationUrl: 'https://unknown.example/registration',
-        quotaUrl: 'https://unknown.example/registration/quota',
-      }),
-    ).toThrow(UnsupportedStorageTariffError);
   });
 });

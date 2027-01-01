@@ -351,7 +351,7 @@ describe('EditIdentityPage', () => {
     renderWithProviders(<EditIdentityPage />, { initialRoute: `/identity/${encodeURIComponent(testDid)}/edit` });
     fireEvent.click(screen.getByRole('button', { name: /add endpoint/i }));
     fireEvent.change(screen.getByLabelText('DWN endpoint 2'), { target: { value: 'https://cf-east.dwn.enbox.id' } });
-    expect(await screen.findByText('Invite / credits')).toBeInTheDocument();
+    expect(await screen.findByText('Storage invite')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/Could not verify existing registration status/i);
     expect(mocks.claimAndStoreInvite).not.toHaveBeenCalled();
@@ -386,7 +386,7 @@ describe('EditIdentityPage', () => {
     expect(screen.getByRole('button', { name: /save changes/i })).toBeDisabled();
 
     fireEvent.change(screen.getByLabelText('DWN endpoint 1'), { target: { value: 'https://other-mint-node.example' } });
-    expect(await screen.findByRole('alert')).toHaveTextContent(/does not accept storage credits from mint\.enbox\.id/i);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/does not accept storage tokens from mint\.enbox\.id/i);
     expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /save changes/i })).toBeDisabled();
   });
@@ -396,20 +396,19 @@ describe('EditIdentityPage', () => {
     const { BLIND_TOKENS_SECRET_KEY } = await import('@/enbox/blind-token-vault');
     const paidEp = 'https://cf-east.dwn.enbox.id';
     const vaultBytes = new TextEncoder().encode(JSON.stringify({
-      version: 1,
+      version: 2,
       mintUrl: 'https://mint.enbox.id',
-      mintCredits: [],
       serviceTokens: {
         'dwn-cf-east': [{
-          kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', msg: 'm-pending', sig: 's-pending',
-          credits: 1, addedAt: '2026-11-23T00:00:00.000Z',
+          kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'm-pending', sig: 's-pending',
+          addedAt: '2026-11-23T00:00:00.000Z',
         }],
       },
       pendingRegistrations: [{
         did: testDid,
         endpoint: paidEp,
         audience: 'dwn-cf-east',
-        tokenIds: ['dwn-cf-east:storage-50mb-1yr:2026-Q4:m-pending'],
+        tokenIds: ['dwn-cf-east:storage-1gb-1yr:2026-Q4:m-pending'],
         createdAt: '2026-11-23T00:00:00.000Z',
       }],
     }));
@@ -422,25 +421,14 @@ describe('EditIdentityPage', () => {
         secrets,
       } as never,
     });
-    let mintOnline = false;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
-      if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
-        if (!mintOnline) return new Response('outage', { status: 503 });
-        return new Response(JSON.stringify({
-          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
-          mintDenominations: [{ unit: 'c1', credits: 1 }],
-          tariffs: [{ aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', credits: 1 }],
-          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
-          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
-        }), { status: 200 });
-      }
       if (url === `${paidEp}/info`) {
         return new Response(JSON.stringify({
           registrationRequirements: ['blind-token-v1'],
           blindToken: {
             audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
-            units: [{ unit: 'storage-50mb-1yr', bytes: 52_428_800, durationSeconds: 31_536_000 }],
+            units: [{ unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
           },
         }), { status: 200 });
       }
@@ -450,11 +438,11 @@ describe('EditIdentityPage', () => {
       return new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 });
     });
 
-    // 1. Same DID retrying the failed paid endpoint EVEN DURING MINT 503: NO invite box, save proceeds directly to updateEndpoints.
+    // 1. Same DID retrying the failed paid endpoint: NO invite box, save proceeds directly to updateEndpoints.
     const { unmount } = renderWithProviders(<EditIdentityPage />, { initialRoute: `/identity/${encodeURIComponent(testDid)}/edit` });
     fireEvent.click(screen.getByRole('button', { name: /add endpoint/i }));
     fireEvent.change(screen.getByLabelText('DWN endpoint 2'), { target: { value: paidEp } });
-    expect(await screen.findByText('Invite / credits')).toBeInTheDocument();
+    expect(await screen.findByText('Storage invite')).toBeInTheDocument();
     expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
     await waitFor(() => expect(mocks.updateEndpoints).toHaveBeenCalledWith(expect.objectContaining({
@@ -463,8 +451,7 @@ describe('EditIdentityPage', () => {
     expect(mocks.claimAndStoreInvite).not.toHaveBeenCalled();
     unmount();
 
-    // 2. Different DID cannot reuse testDid's pending token: once mint is online, sees 0 credits and invite box is shown.
-    mintOnline = true;
+    // 2. Different DID cannot reuse testDid's pending token: sees 0 tokens and invite box is shown.
     mocks.updateEndpoints.mockClear();
     mocks.activeDid = 'did:dht:other-did';
     mocks.identities = [createMockIdentity({ did: 'did:dht:other-did', name: 'Other' })];
@@ -600,15 +587,20 @@ describe('EditIdentityPage', () => {
     const paidEp = 'https://cf-east.dwn.enbox.id';
     mocks.endpoints = [paidEp];
     let registered = false;
-    let remainingCredits = 1;
+    let remainingTokens = 1;
     let quotaFetchesAfterRegister = 0;
     mocks.getVaultSummary.mockImplementation(async () => ({
-      mintUrl: 'https://mint.enbox.id', totalCredits: remainingCredits, mintTokenCount: remainingCredits,
-      expiredMintTokenCount: 0, denominations: [], serviceTokenCounts: {}, totalServiceTokenCount: 0,
+      mintUrl: 'https://mint.enbox.id',
+      serviceTokensByAudience: remainingTokens > 0
+        ? { 'dwn-cf-east': { audience: 'dwn-cf-east', count: remainingTokens, byUnit: { 'storage-1gb-1yr': remainingTokens }, totalBytes: 1024 ** 3 } }
+        : {},
+      serviceTokensByUnit: remainingTokens > 0 ? { 'dwn-cf-east': { 'storage-1gb-1yr': remainingTokens } } : {},
+      totalServiceTokenCount: remainingTokens,
+      expiredServiceTokenCount: 0,
     }));
     mocks.ensureRegistrationForDids.mockImplementationOnce(async () => {
       registered = true;
-      remainingCredits = 0;
+      remainingTokens = 0;
     });
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
@@ -618,17 +610,8 @@ describe('EditIdentityPage', () => {
           registrationRequirements: ['blind-token-v1'],
           blindToken: {
             audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
-            units: [{ unit: 'storage-50mb-1yr', bytes: 52_428_800, durationSeconds: 31_536_000 }],
+            units: [{ unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
           },
-        }), { status: 200 });
-      }
-      if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
-        return new Response(JSON.stringify({
-          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
-          mintDenominations: [{ unit: 'c1', credits: 1 }],
-          tariffs: [{ aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', credits: 1 }],
-          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
-          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
         }), { status: 200 });
       }
       if (url === `${paidEp}/registration/quota`) {
