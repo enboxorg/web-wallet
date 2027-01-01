@@ -151,10 +151,10 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
         if (err instanceof PublishedIdentitySetupError && err.publishedIdentity) {
           upsertIdentityInCache(queryClient, err.publishedIdentity);
           if (isRegistrationCancelledError(err)) {
-            toast.info('Your profile was saved locally, but server verification was cancelled. You can retry registration from your profile settings.');
+            toast.info('Your profile was saved locally, but server verification was cancelled. Open Edit profile and click Finish registration to retry.');
           } else {
             console.warn('Auto identity setup incomplete after publication:', err);
-            toast.error('Your profile was saved locally, but remote setup did not finish. You can retry from your profile settings.');
+            toast.error('Your profile was saved locally, but remote setup did not finish. Open Edit profile and click Finish registration to retry.');
           }
           onDoneRef.current();
           return;

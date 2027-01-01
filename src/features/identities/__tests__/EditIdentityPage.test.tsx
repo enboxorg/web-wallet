@@ -1,23 +1,30 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { QueryClient } from '@tanstack/react-query';
 
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 
 import { createMockIdentity, createMockProfile } from '@/__mocks__/enbox-mocks';
+import { queryKeys } from '@/enbox/queries/query-keys';
+import { POW_REGISTRATION_STATUS } from '@/enbox/registration';
+import { POW_PROGRESS_DETAIL } from '@/features/connect/connect-progress';
+import { sha256Hex } from '@/lib/dwn-gate';
 import { useAuthStore } from '@/stores/auth-store';
 import { renderWithProviders } from '@/test-utils';
 
 const testDid = 'did:dht:editable123';
 
 const mocks = vi.hoisted(() => ({
-  activeDid       : 'did:dht:editable123',
-  updateProfile   : vi.fn(),
-  updateEndpoints : vi.fn(),
-  navigate        : vi.fn(),
-  identities      : [] as any[],
-  profile         : undefined as any,
-  endpoints       : ['https://dwn.example'] as string[],
-  getVaultSummary : vi.fn(),
-  claimAndStoreInvite: vi.fn(),
+  activeDid                 : 'did:dht:editable123',
+  updateProfile             : vi.fn(),
+  updateEndpoints           : vi.fn(),
+  ensureRegistrationForDids : vi.fn(),
+  reconcileIdentitySync     : vi.fn(),
+  navigate                  : vi.fn(),
+  identities                : [] as any[],
+  profile                   : undefined as any,
+  endpoints                 : ['https://dwn.example'] as string[],
+  getVaultSummary           : vi.fn(),
+  claimAndStoreInvite       : vi.fn(),
 }));
 
 vi.mock('react-router', async () => {
@@ -67,6 +74,16 @@ vi.mock('@/enbox/blind-token-vault', async (importOriginal) => ({
   claimAndStoreInvite: (...args: unknown[]) => mocks.claimAndStoreInvite(...args),
 }));
 
+vi.mock('@/enbox/registration', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/enbox/registration')>(),
+  ensureRegistrationForDids: (...args: unknown[]) => mocks.ensureRegistrationForDids(...args),
+}));
+
+vi.mock('@/enbox/identity-sync', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/enbox/identity-sync')>(),
+  reconcileIdentitySync: (...args: unknown[]) => mocks.reconcileIdentitySync(...args),
+}));
+
 import EditIdentityPage from '../EditIdentityPage';
 
 describe('EditIdentityPage', () => {
@@ -75,6 +92,8 @@ describe('EditIdentityPage', () => {
     mocks.activeDid = testDid;
     mocks.updateProfile.mockResolvedValue(undefined);
     mocks.updateEndpoints.mockResolvedValue(undefined);
+    mocks.ensureRegistrationForDids.mockResolvedValue(undefined);
+    mocks.reconcileIdentitySync.mockResolvedValue({ changedDids: [], failedDids: [] });
     mocks.identities = [createMockIdentity({ did: testDid, name: 'Personal' })];
     mocks.profile = createMockProfile({
       did: testDid,
@@ -454,5 +473,196 @@ describe('EditIdentityPage', () => {
     fireEvent.click(screen.getByRole('button', { name: /add endpoint/i }));
     fireEvent.change(screen.getByLabelText('DWN endpoint 2'), { target: { value: paidEp } });
     expect(await screen.findByPlaceholderText(/ENBOX-/i)).toBeInTheDocument();
+  });
+
+  it('retries server registration with unchanged endpoints via Finish registration and supports PoW progress + cancel', async () => {
+    vi.restoreAllMocks();
+    const refreshIdentityRouting = vi.fn(async () => {});
+    const ensureIdentityOptions = vi.fn(async () => false);
+    const mockSigner = { algorithm: 'EdDSA', keyId: '#sig-0', sign: vi.fn(async () => new Uint8Array([1, 2, 3, 4])) };
+    const agent = {
+      agentDid: { uri: 'did:dht:agent', getSigner: vi.fn(async () => mockSigner) },
+      identity: { get: vi.fn(async () => ({ did: { getSigner: vi.fn(async () => mockSigner) } })) },
+      sync: { refreshIdentityRouting, ensureIdentityOptions },
+    };
+    useAuthStore.setState({ agent: agent as never });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ registrationRequirements: ['proof-of-work-sha256-v0'] }), { status: 200 }),
+    );
+
+    let observedSignal: AbortSignal | undefined;
+    mocks.ensureRegistrationForDids.mockImplementationOnce((_agent, _eps, _dids, options) => {
+      observedSignal = options?.signal;
+      options?.onStatus?.(POW_REGISTRATION_STATUS);
+      return new Promise<void>((_resolve, reject) => {
+        options?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Registration cancelled.', 'AbortError'));
+        }, { once: true });
+      });
+    });
+
+    renderWithProviders(<EditIdentityPage />, {
+      initialRoute: `/identity/${encodeURIComponent(testDid)}/edit`,
+    });
+
+    const finishBtn = await screen.findByRole('button', { name: /finish registration/i });
+    await waitFor(() => expect(finishBtn).toBeEnabled());
+
+    // 1. First click starts PoW, shows PoW progress + Cancel verification, and cancelling aborts immediately.
+    fireEvent.click(finishBtn);
+    expect(await screen.findByText(POW_REGISTRATION_STATUS)).toBeInTheDocument();
+    expect(screen.getByText(POW_PROGRESS_DETAIL)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /cancel verification/i }));
+    expect(observedSignal?.aborted).toBe(true);
+    expect(await screen.findByText('Server verification cancelled.')).toBeInTheDocument();
+    expect(mocks.updateEndpoints).not.toHaveBeenCalled();
+
+    // 2. Retrying Finish registration succeeds without modifying endpoints or republishing the DID document.
+    mocks.ensureRegistrationForDids.mockResolvedValueOnce(undefined);
+    fireEvent.click(finishBtn);
+
+    await waitFor(() => {
+      expect(mocks.ensureRegistrationForDids).toHaveBeenLastCalledWith(
+        agent,
+        ['https://dwn.example'],
+        [testDid],
+        expect.objectContaining({
+          serverInfoByEndpoint: { 'https://dwn.example': { registrationRequirements: ['proof-of-work-sha256-v0'] } },
+          signal: expect.any(AbortSignal),
+          onStatus: expect.any(Function),
+        }),
+      );
+    });
+    await waitFor(() => expect(mocks.reconcileIdentitySync).toHaveBeenCalledWith(agent, [mocks.identities[0]]));
+    await waitFor(() => expect(refreshIdentityRouting).toHaveBeenCalledWith(testDid));
+    expect(mocks.updateEndpoints).not.toHaveBeenCalled();
+    expect(mocks.updateProfile).not.toHaveBeenCalled();
+  });
+
+  it('blocks Finish registration until Terms of Service are accepted, then passes acceptedTermsHashesByEndpoint', async () => {
+    vi.restoreAllMocks();
+    const termsText = 'Test DWN Terms of Service v2';
+    const expectedHash = await sha256Hex(termsText);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === 'https://dwn.example/info') {
+        return new Response(JSON.stringify({
+          registrationRequirements: ['proof-of-work-sha256-v0', 'terms-of-service'],
+        }), { status: 200 });
+      }
+      if (url === 'https://dwn.example/registration/terms-of-service') {
+        return new Response(termsText, { status: 200 });
+      }
+      return new Response('missing', { status: 404 });
+    });
+
+    renderWithProviders(<EditIdentityPage />, {
+      initialRoute: `/identity/${encodeURIComponent(testDid)}/edit`,
+    });
+
+    expect(await screen.findByText(termsText)).toBeInTheDocument();
+    const finishBtn = screen.getByRole('button', { name: /finish registration/i });
+    expect(finishBtn).toBeDisabled();
+
+    // Editing display name on an already-registered profile is still allowed via Save Changes.
+    expect(screen.getByRole('button', { name: /save changes/i })).toBeEnabled();
+
+    // Checking the ToS checkbox enables Finish registration and passes the exact accepted hash.
+    fireEvent.click(screen.getByRole('checkbox'));
+    await waitFor(() => expect(finishBtn).toBeEnabled());
+
+    fireEvent.click(finishBtn);
+    await waitFor(() => {
+      expect(mocks.ensureRegistrationForDids).toHaveBeenCalledWith(
+        expect.anything(),
+        ['https://dwn.example'],
+        [testDid],
+        expect.objectContaining({
+          serverInfoByEndpoint: {
+            'https://dwn.example': {
+              registrationRequirements: ['proof-of-work-sha256-v0', 'terms-of-service'],
+            },
+          },
+          acceptedTermsHashesByEndpoint: { 'https://dwn.example': expectedHash },
+          signal: expect.any(AbortSignal),
+          onStatus: expect.any(Function),
+        }),
+      );
+    });
+    expect(mocks.updateEndpoints).not.toHaveBeenCalled();
+  });
+
+  it('refreshes quotaByEndpoint and invalidates modules after paid Finish registration so no false invite shortfall appears', async () => {
+    vi.restoreAllMocks();
+    const paidEp = 'https://cf-east.dwn.enbox.id';
+    mocks.endpoints = [paidEp];
+    let registered = false;
+    let remainingCredits = 1;
+    let quotaFetchesAfterRegister = 0;
+    mocks.getVaultSummary.mockImplementation(async () => ({
+      mintUrl: 'https://mint.enbox.id', totalCredits: remainingCredits, mintTokenCount: remainingCredits,
+      expiredMintTokenCount: 0, denominations: [], serviceTokenCounts: {}, totalServiceTokenCount: 0,
+    }));
+    mocks.ensureRegistrationForDids.mockImplementationOnce(async () => {
+      registered = true;
+      remainingCredits = 0;
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === `${paidEp}/info`) {
+        return new Response(JSON.stringify({
+          registrationRequirements: ['blind-token-v1'],
+          blindToken: {
+            audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
+            units: [{ unit: 'storage-50mb-1yr', bytes: 52_428_800, durationSeconds: 31_536_000 }],
+          },
+        }), { status: 200 });
+      }
+      if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
+        return new Response(JSON.stringify({
+          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
+          mintDenominations: [{ unit: 'c1', credits: 1 }],
+          tariffs: [{ aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', credits: 1 }],
+          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
+          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
+        }), { status: 200 });
+      }
+      if (url === `${paidEp}/registration/quota`) {
+        if (registered) quotaFetchesAfterRegister += 1;
+        return new Response(JSON.stringify(registered
+          ? {
+            did: testDid, registered: true, suspended: false, quotaEnforced: true,
+            storage: { usedBytes: 0, limitBytes: 52_428_800, remainingBytes: 52_428_800, messageCount: 0, maxMessages: 1000 },
+            leases: [{ leaseId: 'l1', bytes: 52_428_800, expiresAt: '2027-01-01T00:00:00Z', active: true }],
+          }
+          : { did: testDid, registered: false, suspended: false }), { status: 200 });
+      }
+      return new Response('missing', { status: 404 });
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    renderWithProviders(<EditIdentityPage />, {
+      initialRoute: `/identity/${encodeURIComponent(testDid)}/edit`,
+      queryClient,
+    });
+
+    const finishBtn = await screen.findByRole('button', { name: /finish registration/i });
+    await waitFor(() => expect(finishBtn).toBeEnabled());
+    expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
+
+    fireEvent.click(finishBtn);
+    await waitFor(() => expect(mocks.ensureRegistrationForDids).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: queryKeys.identities.modules(testDid) });
+    });
+
+    // Wait for finally's refreshVaultAndPendingState to re-fetch quota with registered: true & 0 remaining credits.
+    await waitFor(() => expect(quotaFetchesAfterRegister).toBeGreaterThanOrEqual(1));
+    expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
   });
 });

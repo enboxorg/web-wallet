@@ -1139,7 +1139,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       if (isRegistrationCancelledError(err)) {
         setOnboardError(
           savedLocally
-            ? 'Server verification cancelled. Your profile was saved locally — finish server registration from wallet settings before connecting.'
+            ? 'Server verification cancelled. Your profile was saved locally — open Edit profile and click Finish registration before connecting.'
             : useAuthStore.getState().agent ? 'Server verification cancelled.' : null,
         );
         return;
@@ -1174,7 +1174,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       if (isRegistrationCancelledError(err)) {
         setOnboardError(
           savedLocally
-            ? 'Server verification cancelled. Your profile was saved locally — finish server registration from wallet settings before connecting.'
+            ? 'Server verification cancelled. Your profile was saved locally — open Edit profile and click Finish registration before connecting.'
             : useAuthStore.getState().agent ? 'Server verification cancelled.' : null,
         );
         setOnboardStep('idle');
