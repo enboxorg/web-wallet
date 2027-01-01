@@ -1,6 +1,7 @@
-import { useState, useEffect, useMemo, type FormEvent } from 'react';
+import { useState, useEffect, useMemo, useRef, type FormEvent } from 'react';
 import { useParams, useNavigate, Link } from 'react-router';
-import { AlertTriangle, UserX } from 'lucide-react';
+import { useQueryClient } from '@tanstack/react-query';
+import { AlertTriangle, RefreshCw, UserX } from 'lucide-react';
 import { toast } from 'sonner';
 
 import { useIdentities } from '@/enbox/hooks/use-identities';
@@ -8,7 +9,10 @@ import { useProfile } from '@/enbox/hooks/use-profile';
 import { useDwnEndpoints } from '@/enbox/hooks/use-dwn-endpoints';
 import { useBlobUrl } from '@/enbox/hooks/use-blob-url';
 import { useUpdateIdentityProfile, useUpdateDwnEndpoints } from '@/enbox/hooks/use-identity-mutations';
+import { queryKeys } from '@/enbox/queries/query-keys';
+import { reconcileIdentitySync } from '@/enbox/identity-sync';
 import { useAuthStore } from '@/stores/auth-store';
+import { useTermsRepairStore } from '@/stores/terms-repair-store';
 import {
   getReusablePendingRegistrationEndpoints,
   getVaultSummary,
@@ -16,12 +20,18 @@ import {
 } from '@/enbox/blind-token-vault';
 import {
   checkBlindTokenTenantStatus,
+  createRegistrationAbortError,
+  ensureRegistrationForDids,
   formatUnknownQuotaError,
+  isRegistrationCancelledError,
+  POW_REGISTRATION_STATUS,
+  throwIfRegistrationAborted,
   type BlindTokenTenantQuotaStatus,
 } from '@/enbox/registration';
 import type { InvitePreview } from '@/lib/blind-tokens';
 import { evaluateCreditNeeds, formatEndpointHost, hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
-import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
+import { type GateSnapshot, useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
+import { POW_PROGRESS_DETAIL } from '@/features/connect/connect-progress';
 import { claimInviteForShortfall } from '@/features/connect/starter-storage-handoff';
 
 import { Button } from '@/components/ui/Button';
@@ -45,6 +55,7 @@ export default function EditIdentityPage() {
 
 function EditIdentityForm({ did }: { did: string }) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const agent = useAuthStore((s) => s.agent);
 
   const { data: identities, isLoading: identitiesLoading } = useIdentities();
@@ -74,7 +85,14 @@ function EditIdentityForm({ did }: { did: string }) {
   const [inviteCode, setInviteCode] = useState('');
   const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
   const [savingEndpoints, setSavingEndpoints] = useState(false);
+  const [registering, setRegistering] = useState(false);
+  const [registrationStatus, setRegistrationStatus] = useState<string | null>(null);
+  const registrationAbortRef = useRef<AbortController | null>(null);
   const [endpointError, setEndpointError] = useState<string | null>(null);
+
+  useEffect(() => () => {
+    registrationAbortRef.current?.abort(createRegistrationAbortError());
+  }, []);
 
   const serverPersona = identity?.metadata?.name ?? '';
   const serverDisplayName = profile?.displayName ?? '';
@@ -88,8 +106,9 @@ function EditIdentityForm({ did }: { did: string }) {
   const bio = bioDraft ?? serverBio;
   const dwnEndpoints = dwnEndpointsDraft ?? serverEndpoints;
   const endpointsChanged = JSON.stringify(dwnEndpoints) !== JSON.stringify(serverEndpoints);
+  const isBusy = updateProfile.isPending || updateEndpoints.isPending || savingEndpoints || registering;
 
-  const gates = useDwnEndpointGates(dwnEndpoints, { active: endpointsChanged });
+  const gates = useDwnEndpointGates(dwnEndpoints);
   const creditEndpointsKey = gates.creditEndpoints.join('|');
 
   const checkQuotas = (eps: readonly string[], descriptors: typeof gates.blindDescriptors) =>
@@ -198,9 +217,128 @@ function EditIdentityForm({ did }: { did: string }) {
     setHeroChanged(true);
   }
 
+  function refreshVaultAndPendingState() {
+    if (!agent) return;
+    void Promise.all([
+      getVaultSummary(agent).catch(() => null),
+      getReusablePendingRegistrationEndpoints(agent, did),
+    ]).then(([summary, reusable]) => {
+      setVaultSummary(summary);
+      setReusablePendingEndpoints(reusable);
+    });
+  }
+
+  async function ensureCreditFundingForSubmit(snapshot: GateSnapshot): Promise<boolean> {
+    if (snapshot.creditEndpoints.length === 0 || !agent) return true;
+    const [reusable, statuses] = await Promise.all([
+      getReusablePendingRegistrationEndpoints(agent, did),
+      checkQuotas(snapshot.creditEndpoints, snapshot.blindDescriptors),
+    ]);
+    setReusablePendingEndpoints(reusable);
+    setQuotaByEndpoint(Object.fromEntries(statuses));
+    const blocked = statuses.find(([, s]) => s.state === 'suspended' || s.state === 'unknown');
+    if (blocked) {
+      const msg = blocked[1].state === 'suspended'
+        ? `Account is suspended on ${blocked[0]}. No storage credit or invite was spent.`
+        : formatUnknownQuotaError(blocked[0], blocked[1].state === 'unknown' ? blocked[1].error : undefined);
+      setEndpointError(msg);
+      toast.error(msg);
+      return false;
+    }
+    const unregistered = statuses
+      .filter(([ep, s]) => s.state === 'unregistered' && !reusable.has(ep))
+      .map(([ep]) => ep);
+    if (unregistered.length > 0) {
+      const funded = await claimInviteForShortfall({
+        agent, creditEndpoints: unregistered, blindDescriptors: snapshot.blindDescriptors,
+        blindTariffs: snapshot.blindTariffs, unavailableTariffEndpoints: snapshot.unavailableTariffEndpoints,
+        inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary,
+      });
+      setVaultSummary(funded.summary);
+      if (funded.claimed) { setInviteCode(''); setInvitePreview(null); }
+    }
+    return true;
+  }
+
+  async function handleFinishRegistration() {
+    if (!agent || isBusy || endpointsChanged || serverEndpoints.length === 0) return;
+
+    setEndpointError(null);
+    setRegistering(true);
+    const abortController = new AbortController();
+    registrationAbortRef.current = abortController;
+    setRegistrationStatus('Checking server requirements...');
+
+    try {
+      const verified = await gates.verifyForSubmit();
+      throwIfRegistrationAborted(abortController.signal);
+      if (!verified.ok) {
+        setEndpointError(verified.message);
+        toast.error(verified.message);
+        return;
+      }
+      const { snapshot } = verified;
+      if (snapshot.confirmedEndpoints.length === 0) {
+        const msg = 'No reachable DWN endpoints configured for this profile.';
+        setEndpointError(msg);
+        toast.error(msg);
+        return;
+      }
+
+      const fundedOk = await ensureCreditFundingForSubmit(snapshot);
+      throwIfRegistrationAborted(abortController.signal);
+      if (!fundedOk) return;
+
+      setRegistrationStatus('Registering with storage server...');
+      await ensureRegistrationForDids(agent, snapshot.confirmedEndpoints, [did], {
+        ...verified.registrationOptions,
+        signal: abortController.signal,
+        onStatus: setRegistrationStatus,
+      });
+
+      if (identity && typeof agent.sync?.ensureIdentityOptions === 'function') {
+        await reconcileIdentitySync(agent, [identity]).catch(() => {});
+      }
+      await agent.sync?.refreshIdentityRouting?.(did).catch(() => {});
+
+      const termsRepairStore = useTermsRepairStore.getState();
+      for (const endpoint of snapshot.confirmedEndpoints) {
+        termsRepairStore.recordRepairSuccess(endpoint, did);
+      }
+
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.identities.syncStatus(did) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.identities.dwnEndpoints(did) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.identities.profile(did) }),
+      ]);
+
+      toast.success('Server registration complete');
+    } catch (err) {
+      if (isRegistrationCancelledError(err)) {
+        setEndpointError('Server verification cancelled.');
+        toast.info('Server verification cancelled.');
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to finish server registration';
+      setEndpointError(msg);
+      toast.error(msg);
+    } finally {
+      if (registrationAbortRef.current === abortController) {
+        registrationAbortRef.current = null;
+      }
+      setRegistrationStatus(null);
+      setRegistering(false);
+      refreshVaultAndPendingState();
+    }
+  }
+
+  function handleCancelRegistration() {
+    registrationAbortRef.current?.abort(createRegistrationAbortError());
+  }
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (updateProfile.isPending || updateEndpoints.isPending || savingEndpoints) return;
+    if (isBusy) return;
 
     const trimmedPersona = persona.trim();
     if (serverPersona !== '' && trimmedPersona === '') {
@@ -253,44 +391,10 @@ function EditIdentityForm({ did }: { did: string }) {
           const verified = await gates.verifyForSubmit();
           if (!verified.ok) { setEndpointError(verified.message); toast.error(verified.message); return; }
           const { snapshot } = verified;
-          if (snapshot.creditEndpoints.length > 0 && agent) {
-            const [reusable, statuses] = await Promise.all([
-              getReusablePendingRegistrationEndpoints(agent, did),
-              checkQuotas(snapshot.creditEndpoints, snapshot.blindDescriptors),
-            ]);
-            setReusablePendingEndpoints(reusable);
-            setQuotaByEndpoint(Object.fromEntries(statuses));
-            const blocked = statuses.find(([, s]) => s.state === 'suspended' || s.state === 'unknown');
-            if (blocked) {
-              const msg = blocked[1].state === 'suspended'
-                ? `Account is suspended on ${blocked[0]}. No storage credit or invite was spent.`
-                : formatUnknownQuotaError(blocked[0], blocked[1].state === 'unknown' ? blocked[1].error : undefined);
-              setEndpointError(msg); toast.error(msg); return;
-            }
-            const unregistered = statuses
-              .filter(([ep, s]) => s.state === 'unregistered' && !reusable.has(ep))
-              .map(([ep]) => ep);
-            if (unregistered.length > 0) {
-              const funded = await claimInviteForShortfall({
-                agent, creditEndpoints: unregistered, blindDescriptors: snapshot.blindDescriptors,
-                blindTariffs: snapshot.blindTariffs, unavailableTariffEndpoints: snapshot.unavailableTariffEndpoints,
-                inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary,
-              });
-              setVaultSummary(funded.summary);
-              if (funded.claimed) { setInviteCode(''); setInvitePreview(null); }
-            }
-          }
+          if (!(await ensureCreditFundingForSubmit(snapshot))) return;
           await updateEndpoints.mutateAsync({ did, endpoints: snapshot.confirmedEndpoints, ...verified.registrationOptions });
         } finally {
-          if (agent) {
-            void Promise.all([
-              getVaultSummary(agent).catch(() => null),
-              getReusablePendingRegistrationEndpoints(agent, did),
-            ]).then(([summary, reusable]) => {
-              setVaultSummary(summary);
-              setReusablePendingEndpoints(reusable);
-            });
-          }
+          refreshVaultAndPendingState();
           setSavingEndpoints(false);
         }
       }
@@ -415,21 +519,62 @@ function EditIdentityForm({ did }: { did: string }) {
             <p className="text-xs leading-relaxed text-text-tertiary">
               Updating endpoints registers this profile on the new nodes and updates its DID document. Existing records are not automatically migrated.
             </p>
-            <DwnEndpointEditor endpoints={dwnEndpoints} gateEntries={gates.entries} onRetryEndpoint={gates.retryEndpoint} disabled={updateProfile.isPending || updateEndpoints.isPending || savingEndpoints} onChange={(next) => { setDwnEndpointsDraft(next); setEndpointError(null); }} />
+            <DwnEndpointEditor endpoints={dwnEndpoints} gateEntries={gates.entries} onRetryEndpoint={gates.retryEndpoint} disabled={isBusy} onChange={(next) => { setDwnEndpointsDraft(next); setEndpointError(null); }} />
             {lowStorageEndpoints.length > 0 && (
               <div role="status" className="flex items-start gap-2.5 rounded-xl border border-warning/30 bg-warning/[0.06] px-3.5 py-2.5 text-xs text-text-secondary">
                 <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
                 <p>Storage is full on <span className="font-mono text-text-primary">{lowStorageEndpoints.map(formatEndpointHost).join(', ')}</span>. Saving keeps this registered node without re-charging; manage storage in Settings -&gt; Credits &amp; Storage.</p>
               </div>
             )}
-            {endpointsChanged && (gates.blockingMessage ?? creditBlock) && (
+            {(gates.blockingMessage ?? creditBlock) && (
               <p className="text-sm text-error" role="alert">{gates.blockingMessage ?? creditBlock}</p>
             )}
-            {endpointsChanged && (
-              <TermsOfServiceBox termsEndpoints={gates.termsEndpoints} acceptedHashes={gates.acceptedTerms} disabled={updateProfile.isPending || updateEndpoints.isPending || savingEndpoints} onToggle={(ep, hash, acc) => { setEndpointError(null); gates.toggleTerms(ep, hash, acc); }} />
+            <TermsOfServiceBox termsEndpoints={gates.termsEndpoints} acceptedHashes={gates.acceptedTerms} disabled={isBusy} onToggle={(ep, hash, acc) => { setEndpointError(null); gates.toggleTerms(ep, hash, acc); }} />
+            {!creditBlock && creditNeeds.shortfall > 0 && (
+              <StarterStorageInviteBox blindEndpointCount={creditNeeds.shortfall} creditEndpoints={unregisteredCreditEndpoints} hint={`Registering these ${hasEnboxCloudEndpoint(unregisteredCreditEndpoints) ? 'cloud' : 'DWN'} nodes needs ${creditNeeds.totalNeeded} credit${creditNeeds.totalNeeded === 1 ? '' : 's'} (${creditNeeds.coveredCredits} in vault; ${creditNeeds.shortfall} more needed).`} inviteCode={inviteCode} onInviteCodeChange={(code) => { setInviteCode(code); setEndpointError(null); }} preview={invitePreview} onPreviewChange={setInvitePreview} />
             )}
-            {endpointsChanged && !creditBlock && creditNeeds.shortfall > 0 && (
-              <StarterStorageInviteBox blindEndpointCount={creditNeeds.shortfall} creditEndpoints={unregisteredCreditEndpoints} hint={`Adding these ${hasEnboxCloudEndpoint(unregisteredCreditEndpoints) ? 'cloud' : 'DWN'} nodes needs ${creditNeeds.totalNeeded} credit${creditNeeds.totalNeeded === 1 ? '' : 's'} (${creditNeeds.coveredCredits} in vault; ${creditNeeds.shortfall} more needed).`} inviteCode={inviteCode} onInviteCodeChange={(code) => { setInviteCode(code); setEndpointError(null); }} preview={invitePreview} onPreviewChange={setInvitePreview} />
+            {registering && registrationStatus && (
+              <div
+                role="status"
+                className="flex flex-col gap-2.5 rounded-xl border border-border-default bg-surface-2/70 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="space-y-0.5">
+                  <p className="text-sm font-medium text-text-primary">{registrationStatus}</p>
+                  {registrationStatus === POW_REGISTRATION_STATUS && (
+                    <p className="text-xs leading-relaxed text-text-tertiary">{POW_PROGRESS_DETAIL}</p>
+                  )}
+                </div>
+                {registrationStatus === POW_REGISTRATION_STATUS && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={handleCancelRegistration}
+                    className="shrink-0"
+                  >
+                    Cancel verification
+                  </Button>
+                )}
+              </div>
+            )}
+            {!endpointsChanged && serverEndpoints.length > 0 && (
+              <div className="flex flex-col gap-2 border-t border-border-subtle pt-3 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-xs leading-relaxed text-text-tertiary">
+                  Interrupted or missing server registration? Retry registration for this profile&apos;s current endpoints without changing its DID document.
+                </p>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  loading={registering}
+                  disabled={isBusy || gates.isChecking || gates.hasBlockingIssues || Boolean(creditBlock) || gates.unacceptedTerms}
+                  onClick={() => { void handleFinishRegistration(); }}
+                  className="shrink-0"
+                >
+                  <RefreshCw className="size-3.5" aria-hidden="true" />
+                  Finish registration
+                </Button>
+              </div>
             )}
             {endpointError && <p className="text-sm text-error" role="alert">{endpointError}</p>}
           </Card>
@@ -442,7 +587,7 @@ function EditIdentityForm({ did }: { did: string }) {
           <Button
             type="submit"
             loading={updateProfile.isPending || updateEndpoints.isPending || savingEndpoints}
-            disabled={endpointsChanged && (gates.hasBlockingIssues || Boolean(creditBlock) || gates.unacceptedTerms)}
+            disabled={isBusy || (endpointsChanged && (gates.hasBlockingIssues || Boolean(creditBlock) || gates.unacceptedTerms))}
             className="w-full sm:w-auto"
           >
             Save Changes
