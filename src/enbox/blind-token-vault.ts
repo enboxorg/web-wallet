@@ -14,6 +14,7 @@ import {
   isDwnAudience,
   isPendingInviteRedemptionExpired,
   isPermanentTokenRejectionError,
+  MAX_IMPORT_BLIND_TOKENS,
   type MintConfigDocument,
   normalizeBaseUrl,
   normalizeInviteGrants,
@@ -531,6 +532,11 @@ export async function importDwnStorageTokens(
   if (!Array.isArray(params.tokens) || params.tokens.length === 0) {
     throw new Error('At least one DWN storage token is required');
   }
+  if (params.tokens.length > MAX_IMPORT_BLIND_TOKENS) {
+    throw new Error(`Cannot import more than ${MAX_IMPORT_BLIND_TOKENS} DWN storage tokens at once`);
+  }
+  const uniqueTokens: BlindToken[] = [];
+  const seenTokens = new Set<string>();
   for (const tok of params.tokens) {
     const parsed = parseKeyId(tok?.kid ?? '');
     if (
@@ -544,6 +550,10 @@ export async function importDwnStorageTokens(
     ) {
       throw new Error('Received an invalid DWN storage token');
     }
+    const dedupKey = `${tok.kid}:${tok.msg}:${tok.sig}`;
+    if (seenTokens.has(dedupKey)) continue;
+    seenTokens.add(dedupKey);
+    uniqueTokens.push({ kid: tok.kid, msg: tok.msg, sig: tok.sig });
   }
 
   return withVaultLock(agent, async () => {
@@ -576,13 +586,13 @@ export async function importDwnStorageTokens(
     };
 
     let config = await fetchTrustedMintConfig();
-    if (params.tokens.some((tok) => !config.keys.some((k) => k.kid === tok.kid))) {
+    if (uniqueTokens.some((tok) => !config.keys.some((k) => k.kid === tok.kid))) {
       config = await fetchTrustedMintConfig('no-store');
     }
 
     const nowMs = params.nowMs ?? Date.now();
     const keyCache = new Map<string, CryptoKey>();
-    for (const tok of params.tokens) {
+    for (const tok of uniqueTokens) {
       const verification = await verifyBlindTokenSignature(tok, config, {
         requireDwnAudience: true,
         nowMs,
@@ -595,7 +605,7 @@ export async function importDwnStorageTokens(
       }
     }
 
-    const enriched = enrichTokensWithConfig(params.tokens, config, new Date(nowMs).toISOString());
+    const enriched = enrichTokensWithConfig(uniqueTokens, config, new Date(nowMs).toISOString());
     const { updated, addedCount, addedByAudience } = mergeServiceTokensIntoVault(vault, enriched, mintUrl);
     await saveBlindTokenVault(agent, updated);
     return {

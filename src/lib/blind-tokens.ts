@@ -1,10 +1,27 @@
 import { RSABSSA } from '@cloudflare/blindrsa-ts';
 
-export const DEFAULT_MINT_URL = 'https://mint.enbox.id';
+const LOCAL_SERVICE_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+const FALLBACK_MINT_URL = 'https://mint.enbox.id';
+
+function resolveDefaultMintUrl(): string {
+  const raw = typeof import.meta !== 'undefined' && typeof import.meta.env?.VITE_MINT_URL === 'string'
+    ? import.meta.env.VITE_MINT_URL.trim()
+    : '';
+  if (!raw) return FALLBACK_MINT_URL;
+  try {
+    return validateBlindTokenServiceUrl(raw, 'VITE_MINT_URL');
+  } catch {
+    return FALLBACK_MINT_URL;
+  }
+}
+
+export const DEFAULT_MINT_URL = resolveDefaultMintUrl();
 export const RSA_MODULUS_BYTES = 256;
 export const RAW_TOKEN_BYTES = 32;
 export const PREPARED_MSG_BYTES = 64;
 export const RSA_PSS_SALT_LENGTH = 48;
+export const MAX_IMPORT_BLIND_TOKENS = 32;
 export const KID_REGEX = /^([a-z0-9-]+):([a-z0-9-]+):(\d{4}-Q[1-4])$/;
 export const STORAGE_UNIT_1GB_1YR = 'storage-1gb-1yr';
 export const STORAGE_UNIT_50MB_1YR = 'storage-50mb-1yr';
@@ -238,8 +255,6 @@ export class NonDwnInviteError extends Error {
   }
 }
 
-const LOCAL_SERVICE_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
-
 const KNOWN_STORAGE_UNIT_BYTES: Record<string, number> = {
   [STORAGE_UNIT_1GB_1YR]: 1024 ** 3,
   [STORAGE_UNIT_50MB_1YR]: 50 * 1024 * 1024,
@@ -249,11 +264,6 @@ const STORAGE_UNIT_PATTERN = /^storage-(\d+)(kb|mb|gb|tb)-(\d+)(yr|d)$/i;
 
 export function isDwnAudience(aud: string): boolean {
   return typeof aud === 'string' && aud.startsWith('dwn-');
-}
-
-export function isDwnStorageToken(token: Pick<BlindToken, 'kid'>): boolean {
-  const parsed = parseKeyId(token.kid);
-  return parsed !== null && isDwnAudience(parsed.aud);
 }
 
 /**
@@ -335,27 +345,22 @@ export function isTokenReservationPendingError(error: unknown): boolean {
 const PERMANENT_TOKEN_REJECTION_CODES = new Set([
   'InvalidSignature',
   'TokenExpired',
-  'UnknownKeyId',
-  'InvalidKeyId',
-  'MalformedToken',
-  'InvalidAudience',
-  'InvalidUnit',
-  'InvalidToken',
-  'InvalidBlindToken',
   'ExpiredToken',
-  'UnknownKey',
+  'MalformedToken',
+  'InvalidKeyId',
 ]);
 
 const PERMANENT_TOKEN_REJECTION_DETAIL_REGEX =
-  /invalid\s+signature|signature\s+verification\s+failed|token\s+expired|signing\s+key.*expired|unknown\s+key|signing\s+key.*not\s+found|malformed\s+token|invalid\s+key\s+id|invalid\s+(token|audience|unit)|token\s+(msg|sig)\s+must\s+be/i;
+  /invalid\s+signature|signature\s+verification\s+failed|token\s+expired|signing\s+key.*expired|malformed\s+token|invalid\s+key\s+id|token\s+(msg|sig)\s+must\s+be/i;
 
 /**
- * Classifies errors where a submitted blind storage token itself is permanently
- * unusable (invalid signature, expired key, unknown key, malformed token, or
- * definitive `409 TokenAlreadySpent`) and should be removed from the vault.
+ * Classifies strictly token-intrinsic irreversible failures (invalid signature,
+ * expired token, malformed token, invalid key ID, or definitive `409 TokenAlreadySpent`)
+ * where the token itself can never succeed and should be removed from the vault.
  *
  * NEVER returns true for transient `5xx`, `429`, `408`, network errors,
- * `409 TokenReservationPending`, or non-token client errors (e.g. `InvalidDid`,
+ * `409 TokenReservationPending`, server-side JWKS/config lag (`UnknownKeyId`,
+ * `InvalidAudience`, `InvalidUnit`), or non-token client errors (`InvalidDid`,
  * `TenantSuspended`).
  */
 export function isPermanentTokenRejectionError(error: unknown): boolean {
@@ -664,27 +669,6 @@ export function isMintAcceptedByDescriptor(
   });
 }
 
-export function getTrustedMintUrlsFromDescriptors(
-  descriptors?: Readonly<Record<string, ServerBlindTokenDescriptor>> | readonly ServerBlindTokenDescriptor[],
-): string[] {
-  const urls = new Set<string>();
-  const list = !descriptors
-    ? []
-    : Array.isArray(descriptors)
-      ? descriptors
-      : Object.values(descriptors);
-  for (const desc of list) {
-    for (const issuerUrl of desc.issuerUrls ?? []) {
-      try {
-        urls.add(validateBlindTokenServiceUrl(issuerUrl, 'Mint URL'));
-      } catch {
-        // Ignore invalid issuer URLs
-      }
-    }
-  }
-  return urls.size > 0 ? [...urls] : [DEFAULT_MINT_URL];
-}
-
 function normalizeTrustedMintAllowlist(trustedMintUrls?: readonly string[]): string[] {
   const source = trustedMintUrls && trustedMintUrls.length > 0
     ? trustedMintUrls
@@ -692,7 +676,11 @@ function normalizeTrustedMintAllowlist(trustedMintUrls?: readonly string[]): str
   const normalized = new Set<string>();
   for (const entry of source) {
     if (typeof entry !== 'string' || !entry.trim()) continue;
-    normalized.add(validateBlindTokenServiceUrl(entry, 'Trusted Mint URL'));
+    try {
+      normalized.add(validateBlindTokenServiceUrl(entry, 'Trusted Mint URL'));
+    } catch {
+      // Skip malformed allowlist entries rather than invalidating valid ones.
+    }
   }
   if (normalized.size === 0) {
     normalized.add(validateBlindTokenServiceUrl(DEFAULT_MINT_URL, 'Mint URL'));
@@ -773,6 +761,9 @@ export function fromBase64Url(input: string): Uint8Array {
   const out = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
     out[i] = binary.charCodeAt(i);
+  }
+  if (toBase64Url(out) !== input) {
+    throw new Error('Non-canonical base64url encoding');
   }
   return out;
 }

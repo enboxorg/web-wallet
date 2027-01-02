@@ -1054,5 +1054,23 @@ describe('starter-storage-handoff', () => {
       ),
     );
     expect(await probeRemoteStarterStorage('abcdefghijklmnop', badRemoteFetch as unknown as typeof fetch)).toBeNull();
+
+    // Caps imported handoff payload at 32 tokens and deduplicates identical tokens.
+    expect(() =>
+      parseStarterClaimPayload({
+        mintUrl: 'https://mint.enbox.id',
+        tokens: Array.from({ length: 33 }, () => sample4Tokens[0]!),
+      }),
+    ).toThrow(/too many storage tokens/i);
+
+    const dedupedPayload = parseStarterClaimPayload({
+      mintUrl: 'https://mint.enbox.id',
+      tokens: [sample4Tokens[0]!, sample4Tokens[0]!, sample4Tokens[1]!],
+    });
+    expect(dedupedPayload.tokens).toEqual([sample4Tokens[0]!, sample4Tokens[1]!]);
+
+    // Rejects non-canonical base64url encoded origin suffix in handoff token.
+    // "https://api.briand.app" canonical base64url ends in 'A'; 'B' has a non-zero trailing bit.
+    expect(parseStarterHandoffToken('abcdefghijklmnop.aHR0cHM6Ly9hcGkuYnJpYW5kLmFwcB')).toBeNull();
   });
 });

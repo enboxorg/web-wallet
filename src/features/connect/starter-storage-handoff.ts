@@ -6,6 +6,7 @@ import {
   DEFAULT_MINT_URL,
   fetchEndpointBlindTokenInfo,
   findNonDwnAudiences,
+  fromBase64Url,
   getHeldTokenCountForDid,
   getStorageUnitBytes,
   grantsFromBlindTokens,
@@ -13,7 +14,7 @@ import {
   type InvitePreview,
   isDwnAudience,
   isPrimaryProfileDid,
-  isTrustedMintUrl,
+  MAX_IMPORT_BLIND_TOKENS,
   NonDwnInviteError,
   normalizeInviteGrants,
   parseKeyId,
@@ -96,19 +97,6 @@ export const ALLOWED_STARTER_HANDOFF_ORIGINS = new Set([
 ]);
 const HANDOFF_ID_PATTERN = /^[A-Za-z0-9_-]{12,64}$/;
 
-function decodeBase64Url(input: string): string | null {
-  try {
-    const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
-    const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
-    const binary = atob(normalized + pad);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    return new TextDecoder().decode(bytes);
-  } catch {
-    return null;
-  }
-}
-
 function isAllowedStarterHandoffApiOrigin(origin: string): boolean {
   let parsed: URL;
   try {
@@ -135,8 +123,12 @@ export function parseStarterClaimPayload(
     : DEFAULT_MINT_URL;
   const mintUrl = assertTrustedMintUrl(rawMintUrl, options?.trustedMintUrls);
   const rawTokens = Array.isArray(data?.tokens) ? data.tokens : [];
+  if (rawTokens.length > MAX_IMPORT_BLIND_TOKENS) {
+    throw new Error(`Handoff returned too many storage tokens (max ${MAX_IMPORT_BLIND_TOKENS}).`);
+  }
 
   const validTokens: BlindToken[] = [];
+  const seen = new Set<string>();
   for (const item of rawTokens) {
     if (!item || typeof item !== 'object') continue;
     const t = item as Partial<BlindToken>;
@@ -150,6 +142,9 @@ export function parseStarterClaimPayload(
       typeof t.sig === 'string' &&
       t.sig.length > 0
     ) {
+      const dedupKey = `${t.kid}:${t.msg}:${t.sig}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
       validTokens.push({ kid: t.kid!, msg: t.msg, sig: t.sig });
     }
   }
@@ -176,7 +171,12 @@ export function parseStarterHandoffToken(
   if (!encodedOrigin) {
     return { handoffId, apiBase: DEFAULT_STARTER_HANDOFF_API_BASE };
   }
-  const decoded = decodeBase64Url(encodedOrigin);
+  let decoded: string;
+  try {
+    decoded = new TextDecoder().decode(fromBase64Url(encodedOrigin));
+  } catch {
+    return null;
+  }
   if (!decoded || !isAllowedStarterHandoffApiOrigin(decoded)) return null;
   return { handoffId, apiBase: decoded };
 }
@@ -680,6 +680,100 @@ function getUnitBytesForDescriptor(
   return descriptor.units.find((u) => u.unit === unit)?.bytes ?? getStorageUnitBytes(unit);
 }
 
+async function applyRoleStorageForEndpoint(params: {
+  agent: EnboxAgent;
+  did: string;
+  agentDid: string | undefined;
+  endpoint: string;
+  descriptor: ServerBlindTokenDescriptor;
+  unit: string;
+  hasPendingRegistration: boolean;
+  pendingStatusMessage: string;
+  redeemStatusMessage?: string;
+  pendingErrorMessage: string;
+  redeemErrorMessage: string;
+  fetchFn?: typeof fetch;
+  signal?: AbortSignal;
+  onStatus?: (message: string) => void;
+  applied: AppliedLeaseEntry[];
+  errors: Array<{ endpoint: string; did: string; message: string }>;
+}): Promise<void> {
+  const {
+    agent,
+    did,
+    agentDid,
+    endpoint,
+    descriptor,
+    unit,
+    hasPendingRegistration,
+    pendingStatusMessage,
+    redeemStatusMessage,
+    pendingErrorMessage,
+    redeemErrorMessage,
+    fetchFn,
+    signal,
+    onStatus,
+    applied,
+    errors,
+  } = params;
+
+  if (hasPendingRegistration) {
+    try {
+      onStatus?.(pendingStatusMessage);
+      await ensureRegistrationForDids(agent, [endpoint], [did], {
+        serverInfoByEndpoint: {
+          [endpoint]: { registrationRequirements: ['blind-token-v1'], blindToken: descriptor } as never,
+        },
+        preferredStorageUnit: unit,
+        strictStorageUnit: true,
+        signal,
+      });
+      applied.push({
+        endpoint,
+        did,
+        unit,
+        grantedBytes: getUnitBytesForDescriptor(descriptor, unit),
+      });
+    } catch (err) {
+      errors.push({
+        endpoint,
+        did,
+        message: err instanceof Error ? err.message : pendingErrorMessage,
+      });
+    }
+    return;
+  }
+
+  const summary = await getVaultSummary(agent).catch(() => null);
+  if (getHeldTokenCountForDid(summary, descriptor.audience, did, agentDid) <= 0) {
+    return;
+  }
+  try {
+    if (redeemStatusMessage) onStatus?.(redeemStatusMessage);
+    const redeemed = await redeemStorageTokenForDid(agent, {
+      did,
+      endpoint,
+      descriptor,
+      preferredUnit: unit,
+      strictUnit: true,
+      fetchFn,
+      signal,
+    });
+    applied.push({
+      endpoint,
+      did,
+      unit: redeemed.unit,
+      grantedBytes: redeemed.grantedBytes,
+    });
+  } catch (err) {
+    errors.push({
+      endpoint,
+      did,
+      message: err instanceof Error ? err.message : redeemErrorMessage,
+    });
+  }
+}
+
 /**
  * Phase 2: Applies held DWN storage tokens in `vault.serviceTokens` to an existing
  * unlocked wallet's primary profile (`ownerDid`, strictly `storage-1gb-1yr`, never
@@ -768,117 +862,45 @@ export async function applyHeldStorageTokensToExistingWallet(
     // 1. Primary profile (`ownerDid`, strictly !== `agentDid`): strictly 1 GiB unit.
     // Never fall back to consuming a 50 MiB sync token for the primary profile.
     if (appliesToOwner && primaryOwnerDid) {
-      if (pendingOwnerEndpoints.has(endpoint)) {
-        try {
-          onStatus?.('Completing cloud storage registration...');
-          await ensureRegistrationForDids(agent, [endpoint], [primaryOwnerDid], {
-            serverInfoByEndpoint: {
-              [endpoint]: { registrationRequirements: ['blind-token-v1'], blindToken: descriptor } as never,
-            },
-            preferredStorageUnit: ownerUnit,
-            strictStorageUnit: true,
-            signal,
-          });
-          appliedOwner.push({
-            endpoint,
-            did: primaryOwnerDid,
-            unit: ownerUnit,
-            grantedBytes: getUnitBytesForDescriptor(descriptor, ownerUnit),
-          });
-        } catch (err) {
-          errors.push({
-            endpoint,
-            did: primaryOwnerDid,
-            message: err instanceof Error ? err.message : 'Failed to complete pending registration',
-          });
-        }
-      } else {
-        const summaryBeforeOwner = await getVaultSummary(agent).catch(() => null);
-        const owner1GbCount = getHeldTokenCountForDid(summaryBeforeOwner, descriptor.audience, primaryOwnerDid, agentDid);
-        if (owner1GbCount > 0) {
-          try {
-            onStatus?.('Applying cloud storage lease...');
-            const redeemed = await redeemStorageTokenForDid(agent, {
-              did: primaryOwnerDid,
-              endpoint,
-              descriptor,
-              preferredUnit: ownerUnit,
-              strictUnit: true,
-              fetchFn,
-              signal,
-            });
-            appliedOwner.push({
-              endpoint,
-              did: primaryOwnerDid,
-              unit: redeemed.unit,
-              grantedBytes: redeemed.grantedBytes,
-            });
-          } catch (err) {
-            errors.push({
-              endpoint,
-              did: primaryOwnerDid,
-              message: err instanceof Error ? err.message : 'Failed to apply storage lease',
-            });
-          }
-        }
-      }
+      await applyRoleStorageForEndpoint({
+        agent,
+        did: primaryOwnerDid,
+        agentDid,
+        endpoint,
+        descriptor,
+        unit: ownerUnit,
+        hasPendingRegistration: pendingOwnerEndpoints.has(endpoint),
+        pendingStatusMessage: 'Completing cloud storage registration...',
+        redeemStatusMessage: 'Applying cloud storage lease...',
+        pendingErrorMessage: 'Failed to complete pending registration',
+        redeemErrorMessage: 'Failed to apply storage lease',
+        fetchFn,
+        signal,
+        onStatus,
+        applied: appliedOwner,
+        errors,
+      });
     }
 
     // 2. Sync identity (`agentDid`): strictly 50 MiB sync unit (both pending and held).
     if (appliesToAgent && agentDid) {
-      if (pendingAgentEndpoints.has(endpoint)) {
-        try {
-          onStatus?.('Completing sync storage registration...');
-          await ensureRegistrationForDids(agent, [endpoint], [agentDid], {
-            serverInfoByEndpoint: {
-              [endpoint]: { registrationRequirements: ['blind-token-v1'], blindToken: descriptor } as never,
-            },
-            preferredStorageUnit: agentUnit,
-            strictStorageUnit: true,
-            signal,
-          });
-          appliedAgent.push({
-            endpoint,
-            did: agentDid,
-            unit: agentUnit,
-            grantedBytes: getUnitBytesForDescriptor(descriptor, agentUnit),
-          });
-        } catch (err) {
-          errors.push({
-            endpoint,
-            did: agentDid,
-            message: err instanceof Error ? err.message : 'Failed to complete pending sync registration',
-          });
-        }
-      } else {
-        const summaryBeforeAgent = await getVaultSummary(agent).catch(() => null);
-        const syncCount = getHeldTokenCountForDid(summaryBeforeAgent, descriptor.audience, agentDid, agentDid);
-        if (syncCount > 0) {
-          try {
-            const redeemed = await redeemStorageTokenForDid(agent, {
-              did: agentDid,
-              endpoint,
-              descriptor,
-              preferredUnit: agentUnit,
-              strictUnit: true,
-              fetchFn,
-              signal,
-            });
-            appliedAgent.push({
-              endpoint,
-              did: agentDid,
-              unit: redeemed.unit,
-              grantedBytes: redeemed.grantedBytes,
-            });
-          } catch (err) {
-            errors.push({
-              endpoint,
-              did: agentDid,
-              message: err instanceof Error ? err.message : 'Failed to apply sync storage lease',
-            });
-          }
-        }
-      }
+      await applyRoleStorageForEndpoint({
+        agent,
+        did: agentDid,
+        agentDid,
+        endpoint,
+        descriptor,
+        unit: agentUnit,
+        hasPendingRegistration: pendingAgentEndpoints.has(endpoint),
+        pendingStatusMessage: 'Completing sync storage registration...',
+        pendingErrorMessage: 'Failed to complete pending sync registration',
+        redeemErrorMessage: 'Failed to apply sync storage lease',
+        fetchFn,
+        signal,
+        onStatus,
+        applied: appliedAgent,
+        errors,
+      });
     }
   }
 
@@ -1020,12 +1042,17 @@ export function probeOpenerStarterStorage(
       const rawMintUrl = typeof data.mintUrl === 'string' && data.mintUrl.trim()
         ? data.mintUrl.trim()
         : undefined;
-      if (rawMintUrl && !isTrustedMintUrl(rawMintUrl)) {
-        resolve(null);
-        return;
+      let mintUrl: string | undefined;
+      if (rawMintUrl) {
+        try {
+          mintUrl = assertTrustedMintUrl(rawMintUrl);
+        } catch {
+          resolve(null);
+          return;
+        }
       }
       resolve({
-        ...(rawMintUrl ? { mintUrl: assertTrustedMintUrl(rawMintUrl) } : {}),
+        ...(mintUrl ? { mintUrl } : {}),
         grants,
         summary: summarizeStorageGrants(grants),
       });
@@ -1181,7 +1208,6 @@ export async function probeRemoteStarterStorage(
     const rawMintUrl = typeof data.mintUrl === 'string' && data.mintUrl.trim()
       ? data.mintUrl.trim()
       : DEFAULT_MINT_URL;
-    if (!isTrustedMintUrl(rawMintUrl)) return null;
     const mintUrl = assertTrustedMintUrl(rawMintUrl);
     const tokenCount = typeof data.tokenCount === 'number' && Number.isInteger(data.tokenCount) && data.tokenCount > 0
       ? data.tokenCount

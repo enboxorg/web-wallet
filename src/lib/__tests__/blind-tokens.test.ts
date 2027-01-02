@@ -12,7 +12,6 @@ import {
   formatKeyId,
   fromBase64Url,
   getHeldTokenCountForDid,
-  getTrustedMintUrlsFromDescriptors,
   isPermanentTokenRejectionError,
   isPrimaryProfileDid,
   isTokenAlreadySpentError,
@@ -28,7 +27,6 @@ import {
   postBlindTokenRegistration,
   preferredStorageUnitForDid,
   resolveMintUrl,
-  type ServerBlindTokenDescriptor,
   STORAGE_UNIT_1GB_1YR,
   STORAGE_UNIT_50MB_1YR,
   summarizeStorageGrants,
@@ -441,17 +439,11 @@ describe('blind-tokens (Mint v2)', () => {
     expect(isTrustedMintUrl('http://mint.enbox.id')).toBe(false);
     expect(() => assertTrustedMintUrl('https://evil-mint.example')).toThrow(/Untrusted storage mint URL/i);
 
-    const customDescriptor: ServerBlindTokenDescriptor = {
-      audience: 'dwn-custom',
-      issuerUrls: ['https://custom-mint.example/'],
-      units: [{ unit: STORAGE_UNIT_1GB_1YR, bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
-      registrationUrl: 'https://custom.dwn.example/registration',
-      quotaUrl: 'https://custom.dwn.example/registration/quota',
-    };
-    const trustedFromDesc = getTrustedMintUrlsFromDescriptors([customDescriptor]);
-    expect(trustedFromDesc).toEqual(['https://custom-mint.example']);
-    expect(assertTrustedMintUrl('https://custom-mint.example/', trustedFromDesc)).toBe('https://custom-mint.example');
-    expect(() => assertTrustedMintUrl('https://evil-mint.example', trustedFromDesc)).toThrow(/Untrusted storage mint URL/i);
+    // Malformed entries in trustedMintUrls are skipped without invalidating valid entries.
+    const mixedAllowlist = ['not-a-url', 'http://insecure.example', 'https://custom-mint.example/'];
+    expect(isTrustedMintUrl('https://custom-mint.example', mixedAllowlist)).toBe(true);
+    expect(assertTrustedMintUrl('https://custom-mint.example/', mixedAllowlist)).toBe('https://custom-mint.example');
+    expect(() => assertTrustedMintUrl('https://evil-mint.example', mixedAllowlist)).toThrow(/Untrusted storage mint URL/i);
 
     // Genuine RSABSSA token verifies cleanly via WebCrypto RSA-PSS SHA-384 (saltLength: 48).
     const suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
@@ -467,6 +459,19 @@ describe('blind-tokens (Mint v2)', () => {
       nowMs: Date.parse('2026-11-01T00:00:00.000Z'),
     });
     expect(validRes.valid).toBe(true);
+
+    // Non-canonical base64url (non-zero trailing unused bits on 64-byte / 86-char msg) is rejected.
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const lastIdx = alphabet.indexOf(validToken.msg[validToken.msg.length - 1]!);
+    const nonCanonicalChar = alphabet[lastIdx ^ 1]!;
+    const nonCanonicalMsg = `${validToken.msg.slice(0, -1)}${nonCanonicalChar}`;
+    expect(() => fromBase64Url(nonCanonicalMsg)).toThrow(/Non-canonical base64url/i);
+    const nonCanonicalRes = await verifyBlindTokenSignature(
+      { ...validToken, msg: nonCanonicalMsg },
+      fixtureQ4.config,
+      { nowMs: Date.parse('2026-11-01T00:00:00.000Z') },
+    );
+    expect(nonCanonicalRes).toMatchObject({ valid: false, code: 'MalformedToken' });
 
     // Tampered signature rejected.
     const badSigBytes = sig.slice();
@@ -518,13 +523,22 @@ describe('blind-tokens (Mint v2)', () => {
     expect(shortMsg).toMatchObject({ valid: false, code: 'MalformedToken' });
   });
 
-  it('classifies permanent token rejection errors without misclassifying transient or non-token errors', () => {
+  it('classifies permanent token rejection errors without misclassifying JWKS/config lag, transient, or non-token errors', () => {
     expect(isPermanentTokenRejectionError(new BlindTokenHttpError('bad sig', { status: 400, code: 'InvalidSignature', detail: 'bad sig' }))).toBe(true);
     expect(isPermanentTokenRejectionError(new BlindTokenHttpError('expired', { status: 401, code: 'TokenExpired', detail: 'expired' }))).toBe(true);
-    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('unknown key', { status: 403, code: 'UnknownKeyId', detail: 'unknown key' }))).toBe(true);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('expired2', { status: 403, code: 'ExpiredToken', detail: 'expired' }))).toBe(true);
     expect(isPermanentTokenRejectionError(new BlindTokenHttpError('malformed', { status: 400, code: 'MalformedToken', detail: 'malformed' }))).toBe(true);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('bad kid', { status: 400, code: 'InvalidKeyId', detail: 'invalid key id' }))).toBe(true);
     expect(isPermanentTokenRejectionError(new BlindTokenHttpError('detail only', { status: 400, detail: 'Blind RSA signature verification failed' }))).toBe(true);
     expect(isPermanentTokenRejectionError(new BlindTokenHttpError('spent', { status: 409, code: 'TokenAlreadySpent', detail: 'Token already spent' }))).toBe(true);
+
+    // Must NEVER drop healthy paid tokens on server JWKS lag / rolling-deploy skew.
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('unknown kid', { status: 400, code: 'UnknownKeyId', detail: 'Signing key not found' }))).toBe(false);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('unknown key', { status: 403, code: 'UnknownKey', detail: 'Unknown key' }))).toBe(false);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('wrong aud', { status: 400, code: 'InvalidAudience', detail: 'Invalid audience' }))).toBe(false);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('wrong unit', { status: 400, code: 'InvalidUnit', detail: 'Invalid unit' }))).toBe(false);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('detail unknown', { status: 400, detail: 'Signing key dwn-cf-east:storage-1gb-1yr:2027-Q1 not found' }))).toBe(false);
+    expect(isPermanentTokenRejectionError(new BlindTokenHttpError('detail unit', { status: 400, detail: 'Invalid unit storage-1gb-1yr' }))).toBe(false);
 
     // Must NEVER drop tokens on transient errors, reservation pending, or non-token client errors.
     expect(isPermanentTokenRejectionError(new BlindTokenHttpError('reserved', { status: 409, code: 'TokenReservationPending', detail: 'reserved' }))).toBe(false);

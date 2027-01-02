@@ -1,8 +1,8 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { BrowserRouter } from 'react-router';
+import { BrowserRouter, useNavigate } from 'react-router';
 import { renderWithProviders } from '@/test-utils';
 import { NON_DWN_INVITE_MESSAGE, NonDwnInviteError, STORAGE_UNIT_1GB_1YR, STORAGE_UNIT_50MB_1YR } from '@/lib/blind-tokens';
 
@@ -799,14 +799,19 @@ describe('StoragePage', () => {
         defaultOptions: { queries: { retry: false, gcTime: 0 } },
       });
       const user = userEvent.setup();
+      let navigateFn!: ReturnType<typeof useNavigate>;
+      function NavHarness() {
+        navigateFn = useNavigate();
+        return <StoragePage />;
+      }
       const { unmount } = render(
         <QueryClientProvider client={queryClient}>
           <BrowserRouter>
-            <StoragePage />
+            <NavHarness />
           </BrowserRouter>
         </QueryClientProvider>,
       );
-      return { unmount, user };
+      return { unmount, user, navigate: (to: string) => navigateFn(to) };
     };
 
     try {
@@ -844,11 +849,15 @@ describe('StoragePage', () => {
       expect(mocks.probeRemoteStarterStorage).toHaveBeenCalledTimes(1);
       unmountClaim();
 
-      // 2. Dismiss under BrowserRouter: card MUST stay dismissed cleanly and never reappear!
+      // 2. Dismiss under BrowserRouter: card MUST stay dismissed cleanly and never reappear,
+      // while navigating to a NEW ?st=T2 still probes and displays the new handoff!
       mocks.probeRemoteStarterStorage.mockReset();
-      mocks.probeRemoteStarterStorage.mockResolvedValue(handoffAvailability);
+      mocks.probeRemoteStarterStorage.mockImplementation(async (token: string) => ({
+        ...handoffAvailability,
+        handoffId: token,
+      }));
 
-      const { user: dismissUser, unmount: unmountDismiss } = renderInBrowserRouter('/settings/storage?st=browserrouter5678');
+      const { user: dismissUser, unmount: unmountDismiss, navigate } = renderInBrowserRouter('/settings/storage?st=browserrouter5678');
       expect(await screen.findByText('Incoming cloud storage')).toBeInTheDocument();
       await dismissUser.click(screen.getByRole('button', { name: /^dismiss$/i }));
 
@@ -861,6 +870,18 @@ describe('StoragePage', () => {
       await new Promise((resolve) => setTimeout(resolve, 30));
       expect(screen.queryByText('Incoming cloud storage')).not.toBeInTheDocument();
       expect(mocks.probeRemoteStarterStorage).toHaveBeenCalledTimes(1);
+
+      // Navigating to a brand-new ?st=T2 probes T2 and displays the card cleanly.
+      act(() => {
+        navigate('/settings/storage?st=browserrouter9999');
+      });
+      expect(await screen.findByText('Incoming cloud storage')).toBeInTheDocument();
+      expect(mocks.probeRemoteStarterStorage).toHaveBeenCalledTimes(2);
+      expect(mocks.probeRemoteStarterStorage).toHaveBeenLastCalledWith(
+        'browserrouter9999',
+        undefined,
+        expect.any(AbortSignal),
+      );
       unmountDismiss();
     } finally {
       window.history.replaceState({}, '', '/');

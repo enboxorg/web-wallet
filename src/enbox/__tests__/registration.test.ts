@@ -1266,5 +1266,54 @@ describe('ensureRegistrationEffect', () => {
         expect(await countAudienceTokens(agent, descriptor.audience)).toBe(0);
       } finally { vi.unstubAllGlobals(); }
     }
+
+    // 6. UnknownKeyId / InvalidUnit preserves held tokens (does NOT drop or fall through), while all-held-tokens-bad exhaustion drops both and surfaces the last permanent error cleanly.
+    {
+      const map = makeSecretStore(2);
+      const agent = attachSecrets(map);
+      let postCount = 0;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === `${endpoint}/registration/quota`) {
+          return new Response(JSON.stringify({ did: 'did:dht:alice', registered: false, suspended: false }), { status: 200 });
+        }
+        if (url === `${endpoint}/registration`) {
+          postCount += 1;
+          return new Response(JSON.stringify({ code: 'UnknownKeyId', message: 'Signing key not found' }), { status: 400 });
+        }
+        return new Response('missing', { status: 404 });
+      }));
+      try {
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:alice'], {
+          quotaRetryDelaysMs: [], registrationRetryDelaysMs: [],
+        })).rejects.toThrow();
+        expect(postCount).toBe(1);
+        expect(await countAudienceTokens(agent, descriptor.audience)).toBe(2);
+      } finally { vi.unstubAllGlobals(); }
+
+      const postedBad: string[] = [];
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === `${endpoint}/registration/quota`) {
+          return new Response(JSON.stringify({ did: 'did:dht:alice', registered: false, suspended: false }), { status: 200 });
+        }
+        if (url === `${endpoint}/registration`) {
+          const body = JSON.parse(String(init?.body)) as { blindTokens: Array<{ msg: string }> };
+          const msg = body.blindTokens[0]!.msg;
+          postedBad.push(msg);
+          return msg === 'bT0'
+            ? new Response(JSON.stringify({ code: 'InvalidSignature', message: 'Bad sig' }), { status: 400 })
+            : new Response(JSON.stringify({ code: 'TokenExpired', message: 'Expired' }), { status: 403 });
+        }
+        return new Response('missing', { status: 404 });
+      }));
+      try {
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:alice'], {
+          quotaRetryDelaysMs: [], registrationRetryDelaysMs: [],
+        })).rejects.toThrow();
+        expect(postedBad).toEqual(['bT0', 'bT1']);
+        expect(await countAudienceTokens(agent, descriptor.audience)).toBe(0);
+      } finally { vi.unstubAllGlobals(); }
+    }
   });
 });

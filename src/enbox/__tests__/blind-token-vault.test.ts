@@ -916,6 +916,66 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
     });
     expect(customImported.addedCount).toBe(1);
     expect((await loadBlindTokenVault(customAgent)).mintUrl).toBe('https://custom-mint.example');
+
+    // 7. Mint config issuer mismatch is rejected before writing anything to vault.
+    const mismatchAgent = createMemorySecretAgent();
+    const mismatchFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ ...config, issuer: 'https://other-mint.example' }), { status: 200 }),
+    );
+    await expect(
+      importDwnStorageTokens(mismatchAgent, {
+        tokens: [validToken],
+        mintUrl: 'https://mint.enbox.id',
+        fetchFn: mismatchFetch as unknown as typeof fetch,
+        nowMs: Date.parse('2026-11-01T00:00:00.000Z'),
+      }),
+    ).rejects.toThrow(/Mint config issuer/i);
+    expect(mismatchAgent._store.has(BLIND_TOKENS_SECRET_KEY)).toBe(false);
+
+    // 8. Non-canonical base64url msg is rejected before saving to vault.
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const lastIdx = alphabet.indexOf(validToken.msg[validToken.msg.length - 1]!);
+    const nonCanonicalToken = {
+      ...validToken,
+      msg: `${validToken.msg.slice(0, -1)}${alphabet[lastIdx ^ 1]!}`,
+    };
+    const nonCanonAgent = createMemorySecretAgent();
+    await expect(
+      importDwnStorageTokens(nonCanonAgent, {
+        tokens: [nonCanonicalToken],
+        mintUrl: 'https://mint.enbox.id',
+        fetchFn: okConfigFetch as unknown as typeof fetch,
+        nowMs: Date.parse('2026-11-01T00:00:00.000Z'),
+      }),
+    ).rejects.toThrow(/MalformedToken.*Non-canonical base64url/i);
+    expect(nonCanonAgent._store.has(BLIND_TOKENS_SECRET_KEY)).toBe(false);
+
+    // 9. Oversized import (>32 tokens) is rejected before fetching or verifying, and exact duplicates are deduped BEFORE RSA-PSS verification.
+    const oversizedAgent = createMemorySecretAgent();
+    const neverFetch = vi.fn();
+    await expect(
+      importDwnStorageTokens(oversizedAgent, {
+        tokens: Array.from({ length: 33 }, () => validToken),
+        mintUrl: 'https://mint.enbox.id',
+        fetchFn: neverFetch as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/more than 32/i);
+    expect(neverFetch).not.toHaveBeenCalled();
+
+    const dedupAgent = createMemorySecretAgent();
+    const verifySpy = vi.spyOn(crypto.subtle, 'verify');
+    try {
+      const deduped = await importDwnStorageTokens(dedupAgent, {
+        tokens: [validToken, validToken, validToken, validToken],
+        mintUrl: 'https://mint.enbox.id',
+        fetchFn: okConfigFetch as unknown as typeof fetch,
+        nowMs: Date.parse('2026-11-01T00:00:00.000Z'),
+      });
+      expect(deduped.addedCount).toBe(1);
+      expect(verifySpy).toHaveBeenCalledTimes(1);
+    } finally {
+      verifySpy.mockRestore();
+    }
   }, 30_000);
 
   it('drops permanently rejected tokens (400/403/409 TokenAlreadySpent) and automatically falls through to the next valid held token', async () => {
@@ -1027,5 +1087,41 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
     ).rejects.toMatchObject({ status: 409, code: 'TokenReservationPending' });
     expect(fetchPending).toHaveBeenCalledTimes(1);
     expect(await countAudienceTokens(agent, backend.eastDescriptor.audience)).toBe(2);
+
+    // Server-side JWKS/config lag (UnknownKeyId, InvalidAudience, InvalidUnit) MUST preserve tokens and NOT delete or fall through.
+    for (const code of ['UnknownKeyId', 'InvalidAudience', 'InvalidUnit'] as const) {
+      const lagFetch = vi.fn(async () =>
+        new Response(JSON.stringify({ code, message: `Transient ${code}` }), { status: 400 }),
+      );
+      await expect(
+        redeemStorageTokenForDid(agent, {
+          did: 'did:dht:alice',
+          endpoint: 'https://cf-east.dwn.enbox.id',
+          descriptor: backend.eastDescriptor,
+          fetchFn: lagFetch as unknown as typeof fetch,
+        }),
+      ).rejects.toMatchObject({ status: 400, code });
+      expect(lagFetch).toHaveBeenCalledTimes(1);
+      expect(await countAudienceTokens(agent, backend.eastDescriptor.audience)).toBe(2);
+    }
+
+    // All-held-tokens-bad exhaustion drops every permanently rejected token and rethrows the last permanent error cleanly.
+    let badCalls = 0;
+    const allBadFetch = vi.fn(async () => {
+      badCalls += 1;
+      return badCalls === 1
+        ? new Response(JSON.stringify({ code: 'InvalidSignature', message: 'Bad sig' }), { status: 400 })
+        : new Response(JSON.stringify({ code: 'TokenExpired', message: 'Expired' }), { status: 403 });
+    });
+    await expect(
+      redeemStorageTokenForDid(agent, {
+        did: 'did:dht:alice',
+        endpoint: 'https://cf-east.dwn.enbox.id',
+        descriptor: backend.eastDescriptor,
+        fetchFn: allBadFetch as unknown as typeof fetch,
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'TokenExpired' });
+    expect(allBadFetch).toHaveBeenCalledTimes(2);
+    expect(await countAudienceTokens(agent, backend.eastDescriptor.audience)).toBe(0);
   });
 });
