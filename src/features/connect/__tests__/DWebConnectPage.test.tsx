@@ -1685,7 +1685,9 @@ describe('DWebConnectPage', () => {
       expect(await screen.findByText('Includes 1 GB cloud storage for 1 year')).toBeInTheDocument();
       expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
 
-      fireEvent.click(screen.getByRole('button', { name: /create wallet & connect/i }));
+      const createBtn = await screen.findByRole('button', { name: /create wallet & connect/i });
+      await waitFor(() => expect(createBtn).toBeEnabled());
+      fireEvent.click(createBtn);
       await waitFor(() => expect(mocks.redeemStorageGrant).toHaveBeenCalledWith(mocks.agent, expect.objectContaining({
         handoffId: 'popupHandoffId24chars',
       })));
@@ -1704,10 +1706,12 @@ describe('DWebConnectPage', () => {
       const closeSpy = vi.spyOn(window, 'close').mockImplementation(() => {});
       const utils = render(<DWebConnectPage />);
       expect(await screen.findByText('Includes 1 GB cloud storage for 1 year')).toBeInTheDocument();
+      const approveBtn = await screen.findByRole('button', { name: 'Approve' });
+      await waitFor(() => expect(approveBtn).toBeEnabled());
 
       vi.useFakeTimers();
       try {
-        fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+        fireEvent.click(approveBtn);
         await act(async () => { await vi.advanceTimersByTimeAsync(10); });
         expect(mocks.redeemStorageGrant).toHaveBeenCalledWith(mocks.agent, expect.objectContaining({
           handoffId: 'popupHandoffId24chars',

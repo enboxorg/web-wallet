@@ -2458,7 +2458,9 @@ describe('AppConnectPage', () => {
       });
 
       expect(await screen.findByText('Includes 1 GB cloud storage for 1 year')).toBeInTheDocument();
-      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+      const approve = await screen.findByRole('button', { name: 'Approve' });
+      await waitFor(() => expect(approve).toBeEnabled());
+      fireEvent.click(approve);
       expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
       await confirmMatchingSymbols();
 
