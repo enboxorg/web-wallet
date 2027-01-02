@@ -95,8 +95,9 @@ export default function StoragePage() {
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
   const loadVaultSummary = useCallback(async () => {
-    try { const s = await getVaultSummary(agent); if (mountedRef.current) setVaultSummary(s); } catch { /* noop */ }
-  }, [agent]);
+    const targetDids = [activeOwnerDid, agentDid].filter((d): d is string => Boolean(d));
+    try { const s = await getVaultSummary(agent, Date.now(), targetDids); if (mountedRef.current) setVaultSummary(s); } catch { /* noop */ }
+  }, [agent, activeOwnerDid, agentDid]);
 
   useEffect(() => { void loadVaultSummary(); }, [loadVaultSummary]);
 
@@ -198,7 +199,13 @@ export default function StoragePage() {
   async function handleRetryPending() {
     setRetryingPending(true);
     try {
-      const result = await depositStoredTokensForTargets(agent, { ownerDid: activeOwnerDid, agentDid, endpoints: activeEndpoints });
+      const handoffIds = pendingHandoffId
+        ? ((await redeemStorageGrant(agent, { handoffId: pendingHandoffId })).tokens ?? []).map(tokenIdentityKey)
+        : undefined;
+      const result = await depositStoredTokensForTargets(agent, {
+        ownerDid: activeOwnerDid, agentDid, endpoints: activeEndpoints,
+        ...(handoffIds && pendingCount === 0 ? { tokenIds: handoffIds } : {}),
+      });
       if (result.deposited.length === 0 && result.alreadySpent > 0 && result.remainingTokens === 0) {
         toast.info('Removed already-applied storage tokens from your vault.');
         await loadVaultSummary();
@@ -265,6 +272,7 @@ export default function StoragePage() {
   const storageScope = invitePreview?.scopes?.storage;
   const inviteValid = Boolean(invitePreview?.valid && storageScope && storageScope.remainingUses > 0 && storageScope.grants.length > 0);
   const pendingCount = vaultSummary?.totalTokens ?? 0;
+  const pendingHandoffId = vaultSummary?.pendingHandoffId;
 
   return (
     <div className="mx-auto w-full max-w-2xl space-y-5">
@@ -293,12 +301,16 @@ export default function StoragePage() {
         </Card>
       )}
 
-      {pendingCount > 0 && (
+      {(pendingCount > 0 || pendingHandoffId) && (
         <Card padding="lg" className="space-y-3">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h2 className="text-base font-semibold text-text-primary">Pending storage deposits</h2>
-              <p className="mt-0.5 text-sm text-text-tertiary">{pendingCount} unspent storage grant{pendingCount === 1 ? '' : 's'} waiting in your encrypted vault.</p>
+              <p className="mt-0.5 text-sm text-text-tertiary">
+                {pendingCount > 0
+                  ? `${pendingCount} unspent storage grant${pendingCount === 1 ? '' : 's'} waiting in your encrypted vault.`
+                  : 'An included storage grant is ready to finish redeeming and deposit.'}
+              </p>
             </div>
             <Button variant="secondary" size="sm" onClick={() => void handleRetryPending()} loading={retryingPending}>
               <RefreshCw className="size-3.5" aria-hidden="true" />Retry pending deposits

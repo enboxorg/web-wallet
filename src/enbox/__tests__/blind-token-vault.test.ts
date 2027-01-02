@@ -293,6 +293,7 @@ describe('blind-token-vault (v2)', () => {
     expect(pendingSnapshotBeforeFirstPost?.prepared).toHaveLength(4);
     expect(Date.parse(pendingSnapshotBeforeFirstPost!.expiresAt) - t0).toBe(10 * 60 * 1000);
     expect((await loadBlindTokenVault(agent)).pendingRedeem?.requestId).toBe(pendingSnapshotBeforeFirstPost?.requestId);
+    expect((await getVaultSummary(agent, t0 + 1_000)).pendingHandoffId).toBe('handoff-drop-1');
 
     // Retry while handoff preview would return 410: skips preview, replays exact requestId+outputs, atomically replaces pendingRedeem with 4 tokens.
     const putsBeforeRetry = agent.secrets.put.mock.calls.length;
@@ -308,6 +309,7 @@ describe('blind-token-vault (v2)', () => {
     expect(agent.secrets.put.mock.calls.length - putsBeforeRetry).toBe(1);
     const afterVault = await loadBlindTokenVault(agent);
     expect(afterVault.pendingRedeem).toBeUndefined();
+    expect((await getVaultSummary(agent, t0 + 5_000)).pendingHandoffId).toBeUndefined();
     expect(afterVault.tokens).toHaveLength(4);
     for (const token of recovered.tokens) {
       expect(await suite.verify(rsaKeys.get(token.kid)!.publicKey, fromBase64Url(token.sig), fromBase64Url(token.msg))).toBe(true);
@@ -401,6 +403,8 @@ describe('blind-token-vault (v2)', () => {
     });
     expect(bobRetry.deposited.some((d) => d.did === bobDid)).toBe(false);
     expect(deposits.some((d) => d.did === bobDid && d.msg === aliceEast1gb.msg)).toBe(false);
+    expect((await getVaultSummary(agent, undefined, [bobDid, 'did:dht:agent'])).totalTokens).toBe(0);
+    expect((await getVaultSummary(agent, undefined, [aliceDid, 'did:dht:agent'])).totalTokens).toBe(1);
     await expect(prepareRegistrationAttemptTokens(agent, {
       did: bobDid, endpoint: 'https://cf-east.dwn.enbox.id', descriptor: eastDescriptor,
     })).rejects.toThrow(/storage grant is required/i);

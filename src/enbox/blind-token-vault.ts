@@ -60,6 +60,7 @@ export interface BlindTokenVaultSummary {
   totalTokens: number;
   expiredTokenCount: number;
   byAudience: Record<string, Record<string, number>>;
+  pendingHandoffId?: string;
 }
 
 export interface BlindTokenVaultAgent extends DidPopAgentLike {
@@ -244,6 +245,7 @@ export async function saveBlindTokenVault(
 export function summarizeBlindTokenVault(
   vault: BlindTokenVaultData,
   nowMs: number = Date.now(),
+  targetDids?: readonly string[],
 ): BlindTokenVaultSummary {
   const pendingIds = getPendingTokenIds(vault);
   const byAudience: Record<string, Record<string, number>> = {};
@@ -256,18 +258,24 @@ export function summarizeBlindTokenVault(
       continue;
     }
     if (pendingIds.has(tokenIdentityKey(token))) continue;
+    if (targetDids && token.targetDid && !targetDids.includes(token.targetDid)) continue;
     totalTokens += 1;
     byAudience[token.aud] ??= {};
     byAudience[token.aud]![token.unit] = (byAudience[token.aud]![token.unit] ?? 0) + 1;
   }
-  return { totalTokens, expiredTokenCount, byAudience };
+  const pr = vault.pendingRedeem;
+  const pendingHandoffId = pr && pr.key.startsWith('handoff:') && Date.parse(pr.expiresAt) > nowMs
+    ? pr.key.slice('handoff:'.length)
+    : undefined;
+  return { totalTokens, expiredTokenCount, byAudience, ...(pendingHandoffId ? { pendingHandoffId } : {}) };
 }
 
 export async function getVaultSummary(
   agent: BlindTokenVaultAgent,
   nowMs: number = Date.now(),
+  targetDids?: readonly string[],
 ): Promise<BlindTokenVaultSummary> {
-  return summarizeBlindTokenVault(await loadBlindTokenVault(agent), nowMs);
+  return summarizeBlindTokenVault(await loadBlindTokenVault(agent), nowMs, targetDids);
 }
 
 export async function redeemStorageGrant(

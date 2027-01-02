@@ -159,6 +159,35 @@ describe('StoragePage', () => {
     }));
   });
 
+  it('surfaces an unexpired handoff pendingRedeem even with 0 tokens and replays + deposits it on Retry', async () => {
+    const user = userEvent.setup();
+    mocks.getVaultSummary.mockResolvedValue({
+      totalTokens: 0, expiredTokenCount: 0, byAudience: {}, pendingHandoffId: 'handoffDropped24',
+    });
+    mocks.redeemStorageGrant.mockResolvedValue({
+      tokens: [{ kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'm-replay', sig: 's1', aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', addedAt: '2026-11-01T00:00:00.000Z' }],
+      grants: [],
+      summary: { totalTokens: 1, expiredTokenCount: 0, byAudience: {} },
+    });
+    mocks.depositStoredTokensForTargets.mockResolvedValue({
+      deposited: [{ endpoint: 'https://cf-east.dwn.enbox.id', did: 'did:dht:owner1', unit: 'storage-1gb-1yr', count: 1, registration: { success: true } }],
+      alreadySpent: 0, failed: [], remainingTokens: 0,
+    });
+
+    renderStorage();
+    expect(await screen.findByText(/included storage grant is ready to finish redeeming/i)).toBeInTheDocument();
+    await waitFor(() => expect(mocks.getVaultSummary).toHaveBeenCalledWith(mocks.agent, expect.any(Number), ['did:dht:owner1', 'did:dht:agent']));
+
+    await user.click(screen.getByRole('button', { name: /retry pending deposits/i }));
+    await waitFor(() => expect(mocks.redeemStorageGrant).toHaveBeenCalledWith(mocks.agent, { handoffId: 'handoffDropped24' }));
+    expect(mocks.depositStoredTokensForTargets).toHaveBeenCalledWith(mocks.agent, {
+      ownerDid: 'did:dht:owner1',
+      agentDid: 'did:dht:agent',
+      endpoints: ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
+      tokenIds: ['dwn-cf-east:storage-1gb-1yr:2026-Q4:m-replay'],
+    });
+  });
+
   it('handles /storage?st=<handoffId> cleanly under StrictMode, strips ?st= from URL, previews and applies handoff', async () => {
     const user = userEvent.setup();
     mocks.previewStorageHandoff.mockResolvedValue({

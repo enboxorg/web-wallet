@@ -96,6 +96,7 @@ import {
 } from '@/lib/dwn-endpoints';
 import { hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
 import { sanitizeDisplayText } from '@/lib/display-text';
+import { getVaultSummary } from '@/enbox/blind-token-vault';
 import { applyOnboardingStorageFunding, autoCreateIdentity } from '@/lib/auto-identity';
 import {
   createPasskeyVault,
@@ -1087,7 +1088,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
         });
         if (funding.source === 'handoff') handoffAppliedRef.current = true;
       } catch (err) {
-        if (funding.source === 'handoff') {
+        if (funding.source === 'handoff' && (await getVaultSummary(liveAgent).catch(() => null))?.pendingHandoffId !== funding.handoffId) {
           setHandoffPreview(null);
           setStorageHandoffId(undefined);
         }

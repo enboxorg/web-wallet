@@ -43,6 +43,7 @@ import {
   isDevWallet,
   normalizeDwnEndpoints,
 } from '@/lib/dwn-endpoints';
+import { getVaultSummary } from '@/enbox/blind-token-vault';
 import { applyOnboardingStorageFunding, autoCreateIdentity } from '@/lib/auto-identity';
 import {
   createPasskeyVault,
@@ -570,7 +571,7 @@ export default function DWebConnectPage() {
         });
         if (funding.source === 'handoff') handoffAppliedRef.current = true;
       } catch (err) {
-        if (funding.source === 'handoff') {
+        if (funding.source === 'handoff' && (await getVaultSummary(liveAgent).catch(() => null))?.pendingHandoffId !== funding.handoffId) {
           setHandoffPreview(null);
           setStorageHandoffId(undefined);
         }
