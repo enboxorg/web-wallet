@@ -30,6 +30,7 @@ import {
   grantsFromBlindTokens,
   type InvitePreview,
   isPrimaryProfileDid,
+  isTokenAlreadySpentError,
   NON_DWN_INVITE_MESSAGE,
   NonDwnInviteError,
   normalizeBaseUrl,
@@ -47,7 +48,9 @@ import {
   getVaultSummary,
   pruneExpiredServiceTokens,
   redeemStorageTokenForDid,
+  TokenAlreadySpentTopUpError,
 } from '@/enbox/blind-token-vault';
+import { validateBlindTokenDescriptor } from '@/lib/dwn-gate';
 import { ensureRegistrationForDids } from '@/enbox/registration';
 import {
   applyHeldStorageTokensToExistingWallet,
@@ -326,12 +329,27 @@ export default function StoragePage() {
       const info = await fetchEndpointBlindTokenInfo(endpoint, { forceRefresh: forceInfoRefresh });
       if (!mountedRef.current || generation !== endpointGenRef.current) return;
 
+      let validatedInfo = info;
       let quota: DwnQuotaResponse | undefined;
       if (info.blindToken) {
+        const validated = validateBlindTokenDescriptor(info.blindToken, endpoint);
+        if (!validated.ok) {
+          setEndpointStates((prev) => ({
+            ...prev,
+            [endpoint]: {
+              ...prev[endpoint],
+              endpoint,
+              loading: false,
+              error: validated.reason,
+            },
+          }));
+          return;
+        }
+        validatedInfo = { ...info, blindToken: validated.descriptor };
         quota = await fetchEndpointQuota({
           endpoint,
           didUri,
-          quotaUrl: info.blindToken.quotaUrl,
+          quotaUrl: validated.descriptor.quotaUrl,
           agent,
         });
         if (!mountedRef.current || generation !== endpointGenRef.current) return;
@@ -342,7 +360,7 @@ export default function StoragePage() {
         [endpoint]: {
           endpoint,
           loading: false,
-          info,
+          info: validatedInfo,
           quota,
         },
       }));
@@ -642,8 +660,17 @@ export default function StoragePage() {
       await agent.sync?.refreshIdentityRouting?.(selectedDid).catch(() => undefined);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to add storage lease';
-      toast.error(msg);
-      await loadVault();
+      if (err instanceof TokenAlreadySpentTopUpError || isTokenAlreadySpentError(err)) {
+        toast.info(msg);
+        await Promise.all([
+          loadVault(),
+          refreshEndpointStatus(endpoint, selectedDid, false),
+        ]);
+        await agent.sync?.refreshIdentityRouting?.(selectedDid).catch(() => undefined);
+      } else {
+        toast.error(msg);
+        await loadVault();
+      }
     } finally {
       setTopUpEndpoint(null);
     }

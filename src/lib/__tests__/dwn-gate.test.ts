@@ -6,6 +6,7 @@ import {
   DEV_DWN_ENDPOINT,
   evaluateStorageTokenNeeds,
   getEndpointBadges,
+  isBlindTokenAudienceAllowedForEndpoint,
   parseDwnRegistrationCapabilities,
   probeDwnEndpoint,
   selectPreferredRegistrationMethod,
@@ -77,6 +78,51 @@ describe('dwn-gate', () => {
     ]) {
       expect(validateBlindTokenDescriptor(bad, 'https://cf-east.dwn.enbox.id').ok).toBe(false);
     }
+  });
+
+  it('binds known Enbox Cloud DWN audiences to canonical hosts and rejects hostile custom servers', async () => {
+    const westBlindToken = { ...validBlindToken, audience: 'dwn-cf-west' };
+
+    // Canonical hosts succeed.
+    expect(validateBlindTokenDescriptor(validBlindToken, 'https://cf-east.dwn.enbox.id').ok).toBe(true);
+    expect(validateBlindTokenDescriptor(westBlindToken, 'https://cf-west.dwn.enbox.id').ok).toBe(true);
+
+    // Hostile custom server advertising known Enbox Cloud audiences is rejected.
+    const hostileEast = validateBlindTokenDescriptor(validBlindToken, 'https://custom-node.example');
+    expect(hostileEast.ok).toBe(false);
+    if (!hostileEast.ok) {
+      expect(hostileEast.reason).toMatch(/not authorized for blind-token audience dwn-cf-east/i);
+    }
+    expect(validateBlindTokenDescriptor(westBlindToken, 'https://custom-node.example').ok).toBe(false);
+
+    // Cross-region mismatch, subdomain suffix spoofing, and non-default ports are rejected.
+    expect(validateBlindTokenDescriptor(validBlindToken, 'https://cf-west.dwn.enbox.id').ok).toBe(false);
+    expect(validateBlindTokenDescriptor(westBlindToken, 'https://cf-east.dwn.enbox.id').ok).toBe(false);
+    expect(validateBlindTokenDescriptor(validBlindToken, 'https://cf-east.dwn.enbox.id.evil.example').ok).toBe(false);
+    expect(validateBlindTokenDescriptor(validBlindToken, 'https://cf-east.dwn.enbox.id:8443').ok).toBe(false);
+
+    // Loopback hosts are allowed ONLY in non-prod dev/test mode, never in prod.
+    expect(isBlindTokenAudienceAllowedForEndpoint('dwn-cf-east', 'http://localhost:8787', { allowDevLoopback: true })).toBe(true);
+    expect(isBlindTokenAudienceAllowedForEndpoint('dwn-cf-east', 'http://127.0.0.1:8787', { allowDevLoopback: true })).toBe(true);
+    expect(isBlindTokenAudienceAllowedForEndpoint('dwn-cf-west', 'http://[::1]:8787', { allowDevLoopback: true })).toBe(true);
+    expect(isBlindTokenAudienceAllowedForEndpoint('dwn-cf-east', 'http://localhost:8787', { allowDevLoopback: false })).toBe(false);
+    expect(isBlindTokenAudienceAllowedForEndpoint('dwn-cf-east', 'https://localhost:8787', { allowDevLoopback: false })).toBe(false);
+    expect(validateBlindTokenDescriptor(validBlindToken, 'http://localhost:8787', { allowDevLoopback: false }).ok).toBe(false);
+
+    // Custom non-Enbox audiences on custom hosts remain allowed.
+    expect(validateBlindTokenDescriptor(
+      { ...validBlindToken, audience: 'dwn-custom-node' },
+      'https://custom-node.example',
+    ).ok).toBe(true);
+
+    // probeDwnEndpoint marks a hostile custom server advertising dwn-cf-east as unsupported.
+    const hostileFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ registrationRequirements: ['blind-token-v1'], blindToken: validBlindToken }), { status: 200 }),
+    );
+    const probed = await probeDwnEndpoint('https://custom-node.example', { fetchFn: hostileFetch as unknown as typeof fetch });
+    expect(probed.status).toBe('ready');
+    expect(probed.kind).toBe('unsupported');
+    expect(probed.unsupportedReason).toMatch(/not authorized for blind-token audience dwn-cf-east/i);
   });
 
   it('probes /info and /registration/terms-of-service, rejecting blind-token+ToS and invalid metadata', async () => {

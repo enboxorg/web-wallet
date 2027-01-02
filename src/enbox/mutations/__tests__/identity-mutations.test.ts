@@ -713,6 +713,18 @@ describe('identity mutations', () => {
     } finally { fetchSpy.mockRestore(); }
     expect(agent.identity.create).not.toHaveBeenCalled();
 
+    // Hostile custom endpoint claiming dwn-cf-east is rejected before identity.create (0 leaked DIDs).
+    agent.rpc.getServerInfo.mockResolvedValueOnce({
+      registrationRequirements: ['blind-token-v1'],
+      blindToken: {
+        audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
+        units: [{ unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
+      },
+    });
+    await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://custom-node.example'] }))
+      .rejects.toThrow(/not authorized for blind-token audience dwn-cf-east/i);
+    expect(agent.identity.create).not.toHaveBeenCalled();
+
     // Direct GET /info returns valid blindToken when rpc.getServerInfo strips it -> blocks before identity.create when storage tokens missing.
     agent.rpc.getServerInfo.mockResolvedValueOnce({ registrationRequirements: ['blind-token-v1'] });
     const fallbackSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
@@ -725,7 +737,7 @@ describe('identity mutations', () => {
       }), { status: 200 }),
     );
     try {
-      await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://fallback.example'] }))
+      await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://cf-east.dwn.enbox.id'] }))
         .rejects.toThrow(/Storage tokens are required/i);
     } finally { fallbackSpy.mockRestore(); }
     expect(agent.identity.create).not.toHaveBeenCalled();
@@ -749,7 +761,7 @@ describe('identity mutations', () => {
         ],
       },
     });
-    await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://sync-only.example'] }))
+    await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://cf-east.dwn.enbox.id'] }))
       .rejects.toThrow(/Storage tokens are required/i);
     expect(agent.identity.create).not.toHaveBeenCalled();
 
@@ -770,7 +782,7 @@ describe('identity mutations', () => {
     });
     const serviceOutageSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('unavailable', { status: 503 }));
     try {
-      await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://outage.example'] }))
+      await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://cf-east.dwn.enbox.id'] }))
         .resolves.toMatchObject({ did: { uri: 'did:dht:never-leaked' } });
     } finally { serviceOutageSpy.mockRestore(); }
     expect(agent.identity.create).toHaveBeenCalledOnce();

@@ -56,6 +56,40 @@ export interface StorageVaultLike {
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * Canonical host bindings for known Enbox Cloud DWN audiences.
+ * Prevents untrusted or custom storage servers from claiming Enbox Cloud
+ * audiences and harvesting matching blind tokens from the wallet vault.
+ */
+export const KNOWN_BLIND_TOKEN_AUDIENCE_HOSTS: Readonly<Record<string, readonly string[]>> = {
+  'dwn-cf-east': ['cf-east.dwn.enbox.id'],
+  'dwn-cf-west': ['cf-west.dwn.enbox.id'],
+};
+
+export function isBlindTokenAudienceAllowedForEndpoint(
+  audience: string,
+  endpoint: string,
+  options?: { allowDevLoopback?: boolean },
+): boolean {
+  const expectedHosts = KNOWN_BLIND_TOKEN_AUDIENCE_HOSTS[audience.trim().toLowerCase()];
+  if (!expectedHosts) return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(validateBlindTokenServiceUrl(endpoint, 'DWN endpoint'));
+  } catch {
+    return false;
+  }
+  if (parsed.protocol === 'https:' && expectedHosts.includes(parsed.host.toLowerCase())) {
+    return true;
+  }
+  const allowLoopback = options?.allowDevLoopback ?? Boolean(import.meta.env?.DEV);
+  if (allowLoopback && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+    return true;
+  }
+  return false;
+}
 
 export const formatEndpointHost = (endpoint: string): string => {
   try { return new URL(endpoint).host; } catch { return endpoint; }
@@ -124,6 +158,7 @@ export async function sha256Hex(input: string): Promise<string> {
 export function validateBlindTokenDescriptor(
   raw: unknown,
   endpoint?: string,
+  options?: { allowDevLoopback?: boolean },
 ): { ok: true; descriptor: ServerBlindTokenDescriptor } | { ok: false; reason: string } {
   if (!isObj(raw)) return { ok: false, reason: 'Server advertises blind-token-v1 without blindToken metadata.' };
   const audience = typeof raw.audience === 'string' ? raw.audience.trim() : '';
@@ -146,6 +181,14 @@ export function validateBlindTokenDescriptor(
     const base = endpoint ? validateBlindTokenServiceUrl(endpoint, 'DWN endpoint') : undefined;
     const registrationUrl = base ? resolveSameOriginEndpointUrl(base, rawReg || undefined, '/registration', 'registrationUrl') : (rawReg ? validateBlindTokenServiceUrl(rawReg, 'registrationUrl') : '');
     const quotaUrl = base ? resolveSameOriginEndpointUrl(base, rawQuota || undefined, '/registration/quota', 'quotaUrl') : (rawQuota ? validateBlindTokenServiceUrl(rawQuota, 'quotaUrl') : '');
+    const hostTarget = base ?? (registrationUrl || quotaUrl || undefined);
+    const expectedHosts = KNOWN_BLIND_TOKEN_AUDIENCE_HOSTS[audience.toLowerCase()];
+    if (expectedHosts && hostTarget && !isBlindTokenAudienceAllowedForEndpoint(audience, hostTarget, options)) {
+      return {
+        ok: false,
+        reason: `Endpoint ${formatEndpointHost(hostTarget)} is not authorized for blind-token audience ${audience} (expected ${expectedHosts.join(', ')}).`,
+      };
+    }
     return { ok: true, descriptor: { audience, issuerUrls, units, registrationUrl, quotaUrl } };
   } catch (err) {
     return { ok: false, reason: err instanceof Error ? err.message : 'Invalid blindToken metadata.' };

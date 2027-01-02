@@ -22,6 +22,8 @@ export const RAW_TOKEN_BYTES = 32;
 export const PREPARED_MSG_BYTES = 64;
 export const RSA_PSS_SALT_LENGTH = 48;
 export const MAX_IMPORT_BLIND_TOKENS = 32;
+/** Hard cap on distinct tokens attempted in a single registration or top-up invocation. */
+export const MAX_TOKENS_PER_ATTEMPT = 2;
 export const KID_REGEX = /^([a-z0-9-]+):([a-z0-9-]+):(\d{4}-Q[1-4])$/;
 export const STORAGE_UNIT_1GB_1YR = 'storage-1gb-1yr';
 export const STORAGE_UNIT_50MB_1YR = 'storage-50mb-1yr';

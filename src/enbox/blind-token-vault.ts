@@ -1,6 +1,7 @@
 import {
   assertTrustedMintUrl,
   type BlindToken,
+  BlindTokenHttpError,
   claimTypedInvite,
   DEFAULT_MINT_URL,
   type DidPopAgentLike,
@@ -14,7 +15,9 @@ import {
   isDwnAudience,
   isPendingInviteRedemptionExpired,
   isPermanentTokenRejectionError,
+  isTokenAlreadySpentError,
   MAX_IMPORT_BLIND_TOKENS,
+  MAX_TOKENS_PER_ATTEMPT,
   type MintConfigDocument,
   normalizeBaseUrl,
   normalizeInviteGrants,
@@ -31,11 +34,63 @@ import {
   validateBlindTokenServiceUrl,
   verifyBlindTokenSignature,
 } from '@/lib/blind-tokens';
+import {
+  formatEndpointHost,
+  isBlindTokenAudienceAllowedForEndpoint,
+  KNOWN_BLIND_TOKEN_AUDIENCE_HOSTS,
+} from '@/lib/dwn-gate';
 
 import { normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
 
 export const BLIND_TOKENS_SECRET_KEY = 'enbox:blind-tokens:v2';
-export { PENDING_INVITE_REPLAY_WINDOW_MS };
+export { MAX_TOKENS_PER_ATTEMPT, PENDING_INVITE_REPLAY_WINDOW_MS };
+
+export const TOKEN_ALREADY_SPENT_TOP_UP_MESSAGE =
+  'That storage token was already applied. Refreshing your storage quota — check it below before adding more.';
+
+export class TokenAlreadySpentTopUpError extends BlindTokenHttpError {
+  constructor(cause?: BlindTokenHttpError) {
+    super(TOKEN_ALREADY_SPENT_TOP_UP_MESSAGE, {
+      status: cause?.status ?? 409,
+      code: cause?.code ?? 'TokenAlreadySpent',
+      detail: cause?.detail ?? 'Token already spent',
+    });
+    this.name = 'TokenAlreadySpentTopUpError';
+  }
+}
+
+export class MintVerificationError extends Error {
+  readonly code?: string;
+  readonly status?: number;
+
+  constructor(message: string, options?: { code?: string; status?: number; cause?: unknown }) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'MintVerificationError';
+    this.code = options?.code;
+    this.status = options?.status;
+  }
+}
+
+const MINT_VERIFICATION_ERROR_PATTERN =
+  /mint config|unverified DWN storage token|untrusted storage mint|failed to fetch|networkerror|network error|load failed|mint.*(unavailable|unreachable|down|timed out|timeout)/i;
+
+/**
+ * Returns true when an import failure came from Mint availability, config
+ * fetching, issuer trust, or token signature verification rather than local
+ * encrypted vault I/O (which stays retryable in place).
+ */
+export function isMintVerificationOrOutageError(error: unknown): boolean {
+  if (error instanceof MintVerificationError || error instanceof BlindTokenHttpError) {
+    return true;
+  }
+  if (error instanceof DOMException && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
+    return true;
+  }
+  if (error instanceof Error) {
+    return MINT_VERIFICATION_ERROR_PATTERN.test(error.message);
+  }
+  return false;
+}
 
 export class PendingRegistrationAttemptError extends Error {
   constructor(message: string) {
@@ -559,27 +614,47 @@ export async function importDwnStorageTokens(
   return withVaultLock(agent, async () => {
     const vault = await loadBlindTokenVault(agent);
     const candidateMintUrl = params.mintUrl?.trim() ? params.mintUrl : vault.mintUrl;
-    const mintUrl = assertTrustedMintUrl(candidateMintUrl, params.trustedMintUrls);
+    let mintUrl: string;
+    try {
+      mintUrl = assertTrustedMintUrl(candidateMintUrl, params.trustedMintUrls);
+    } catch (err) {
+      throw new MintVerificationError(
+        err instanceof Error ? err.message : 'Untrusted storage mint URL.',
+        { code: 'UntrustedMintUrl', cause: err },
+      );
+    }
     const hasExistingTokens = Object.values(vault.serviceTokens).some((list) => list.length > 0);
     if (
       hasExistingTokens &&
       validateBlindTokenServiceUrl(vault.mintUrl, 'Mint URL') !== mintUrl
     ) {
-      throw new Error(
+      throw new MintVerificationError(
         `Held storage tokens belong to ${vault.mintUrl}, not ${mintUrl}. Spend or clear existing tokens before switching mints.`,
+        { code: 'MintMismatch' },
       );
     }
 
     const fetchTrustedMintConfig = async (cache?: RequestCache): Promise<MintConfigDocument> => {
-      const fetched = await fetchMintConfig(
-        mintUrl,
-        params.fetchFn,
-        params.signal,
-        cache ? { cache } : undefined,
-      );
+      let fetched: MintConfigDocument;
+      try {
+        fetched = await fetchMintConfig(
+          mintUrl,
+          params.fetchFn,
+          params.signal,
+          cache ? { cache } : undefined,
+        );
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : 'Failed to fetch mint config';
+        throw new MintVerificationError(detail, {
+          code: err instanceof BlindTokenHttpError ? err.code : 'MintConfigFetchFailed',
+          status: err instanceof BlindTokenHttpError ? err.status : undefined,
+          cause: err,
+        });
+      }
       if (validateBlindTokenServiceUrl(fetched.issuer, 'Mint config issuer') !== mintUrl) {
-        throw new Error(
+        throw new MintVerificationError(
           `Mint config issuer (${fetched.issuer}) does not match trusted mint (${mintUrl}).`,
+          { code: 'MintIssuerMismatch' },
         );
       }
       return fetched;
@@ -599,8 +674,9 @@ export async function importDwnStorageTokens(
         keyCache,
       });
       if (!verification.valid) {
-        throw new Error(
+        throw new MintVerificationError(
           `Refused to import unverified DWN storage token (${verification.code}): ${verification.reason}`,
+          { code: verification.code },
         );
       }
     }
@@ -953,6 +1029,12 @@ export async function redeemStorageTokenForDid(
     throw new Error('Encrypted agent secrets store is unavailable');
   }
   const normalized = normalizeDwnEndpoint(params.endpoint);
+  const expectedHosts = KNOWN_BLIND_TOKEN_AUDIENCE_HOSTS[params.descriptor.audience.trim().toLowerCase()];
+  if (expectedHosts && !isBlindTokenAudienceAllowedForEndpoint(params.descriptor.audience, normalized)) {
+    throw new Error(
+      `Endpoint ${formatEndpointHost(normalized)} is not authorized for blind-token audience ${params.descriptor.audience} (expected ${expectedHosts.join(', ')}).`,
+    );
+  }
   const nowMs = params.nowMs ?? Date.now();
   const reusablePending = await getReusablePendingRegistrationEndpoints(agent, params.did, nowMs);
   if (reusablePending.has(normalized)) {
@@ -970,9 +1052,10 @@ export async function redeemStorageTokenForDid(
   const fetchFn = params.fetchFn ?? fetch;
   const inFlight = getInFlightSet(agent);
   const triedKeys = new Set<string>();
+  let attemptedTokens = 0;
   let lastPermanentError: unknown = null;
 
-  while (true) {
+  while (attemptedTokens < MAX_TOKENS_PER_ATTEMPT) {
     const chosen = await withVaultLock(agent, async () => {
       const vault = await loadBlindTokenVault(agent);
       const pendingIds = getPendingTokenIds(vault);
@@ -1004,6 +1087,7 @@ export async function redeemStorageTokenForDid(
         params.descriptor.audience,
       );
     }
+    attemptedTokens += 1;
 
     try {
       const registration = await postBlindTokenRegistration({
@@ -1023,10 +1107,18 @@ export async function redeemStorageTokenForDid(
         durationSeconds: chosen.durationSeconds,
       };
     } catch (error) {
-      // Drop permanently rejected tokens (invalid signature, expired/unknown key,
-      // malformed token, or definitive 409 TokenAlreadySpent) and try the next
-      // eligible held token. Transient 5xx/429/network errors and temporary
-      // 409 TokenReservationPending retain the token for safe retry.
+      // On definitive 409 TokenAlreadySpent during an existing-tenant top-up,
+      // STOP immediately: remove ONLY that spent token and never auto-spend a
+      // second held token (a prior dropped response may already have applied it).
+      if (isTokenAlreadySpentError(error)) {
+        await markServiceTokensSpent(agent, params.descriptor.audience, [chosen.token]);
+        throw new TokenAlreadySpentTopUpError(error instanceof BlindTokenHttpError ? error : undefined);
+      }
+
+      // Bounded fall-through (capped at MAX_TOKENS_PER_ATTEMPT) strictly for
+      // non-spent token-intrinsic rejections (InvalidSignature, TokenExpired,
+      // ExpiredToken, MalformedToken, InvalidKeyId). Transient 5xx/429/network
+      // errors and temporary 409 TokenReservationPending retain the token.
       if (isPermanentTokenRejectionError(error)) {
         await markServiceTokensSpent(agent, params.descriptor.audience, [chosen.token]);
         lastPermanentError = error;
@@ -1036,4 +1128,9 @@ export async function redeemStorageTokenForDid(
       throw error;
     }
   }
+
+  throw lastPermanentError ?? new InsufficientStorageTokensError(
+    `No matching storage token held for ${normalized}. Redeem a storage invite first.`,
+    params.descriptor.audience,
+  );
 }

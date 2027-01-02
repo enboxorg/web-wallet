@@ -3756,4 +3756,132 @@ describe('AppConnectPage', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('clears blocking starter storage offer on Mint outage during existing-wallet connect (redirect and direct_post) without confirming handoff so tapping Approve again connects cleanly', async () => {
+    const { MintVerificationError } = await import('@/enbox/blind-token-vault');
+    const { STARTER_STORAGE_VERIFICATION_UNAVAILABLE_NOTICE } = await import('../starter-storage-handoff');
+    const sample2Grants = [
+      { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 },
+      { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', count: 1 },
+    ];
+    const sample2Tokens = [
+      { kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'm-e1', sig: 's-e1' },
+      { kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', msg: 'm-e50', sig: 's-e50' },
+    ];
+    mocks.authState.firstTime = false;
+    mocks.identities = [{ did: { uri: 'did:dht:alice' }, metadata: { name: 'Alice' } }];
+    useAuthStore.setState({ initialized: true, firstTime: false, agent: mocks.agent as never });
+    const redirectRequest = {
+      ...connectRequest,
+      delegateDid: undefined,
+      reply: {
+        mode: 'redirect' as const,
+        callbackUrl: 'https://relay.example/connect/callback',
+        redirectUri: 'https://app.example/callback',
+      },
+    };
+    mocks.approveRedirectConnectRequest.mockResolvedValue({
+      request: redirectRequest,
+      returnUrl: 'https://app.example/callback#response=ok',
+    });
+
+    let claimCalls = 0;
+    let confirmCalls = 0;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      const match = /\/api\/onboarding\/storage-handoff\/([^/]+)(\/claim|\/confirm)?$/.exec(url);
+      if (match) {
+        const [, , suffix] = match;
+        if (!suffix) {
+          return new Response(JSON.stringify({
+            available: true,
+            claimed: false,
+            mintUrl: 'https://mint.enbox.id',
+            tokenCount: 2,
+            grants: sample2Grants,
+            expiresAt: '2026-12-01T00:00:00.000Z',
+          }), { status: 200 });
+        }
+        if (suffix === '/claim') {
+          claimCalls += 1;
+          return new Response(JSON.stringify({ mintUrl: 'https://mint.enbox.id', tokens: sample2Tokens }), { status: 200 });
+        }
+        if (suffix === '/confirm') {
+          confirmCalls += 1;
+          return new Response(JSON.stringify({ ok: true, confirmed: true }), { status: 200 });
+        }
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    try {
+      // 1. Redirect mode: Mint outage during import clears offer without confirming, and 2nd Approve connects!
+      mocks.fetchConnectRequest.mockResolvedValue(redirectRequest);
+      mocks.importDwnStorageTokens.mockReset();
+      mocks.importDwnStorageTokens.mockRejectedValue(
+        new MintVerificationError('Failed to fetch mint config (503): Service Unavailable', { status: 503 }),
+      );
+      setPageUrl(`?st=mintOutageRedir123${DEEP_LINK_FRAGMENT}`);
+      const { unmount: unmountRedirect } = renderWithProviders(<AppConnectPage />, {
+        initialRoute: `/connect/app?st=mintOutageRedir123${DEEP_LINK_FRAGMENT}`,
+      });
+      expect(await screen.findByText('Cloud storage ready to add')).toBeInTheDocument();
+
+      const approve1 = screen.getByRole('button', { name: /approve/i });
+      await waitFor(() => expect(approve1).toBeEnabled());
+      fireEvent.click(approve1);
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(STARTER_STORAGE_VERIFICATION_UNAVAILABLE_NOTICE);
+      expect(screen.queryByText('Cloud storage ready to add')).not.toBeInTheDocument();
+      expect(claimCalls).toBe(1);
+      expect(confirmCalls).toBe(0);
+      expect(mocks.approveRedirectConnectRequest).not.toHaveBeenCalled();
+
+      // Tap Approve again -> skips cleared offer cleanly and connects without confirming!
+      const approve2 = screen.getByRole('button', { name: /approve/i });
+      await waitFor(() => expect(approve2).toBeEnabled());
+      fireEvent.click(approve2);
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(claimCalls).toBe(1);
+      expect(confirmCalls).toBe(0);
+      expect(mocks.approveRedirectConnectRequest).toHaveBeenCalledTimes(1);
+      unmountRedirect();
+
+      // 2. direct_post (QR) mode: Mint outage clears offer while preserving verified SAS handshake -> 2nd Approve connects!
+      __resetDeepLinkSessionForTests();
+      claimCalls = 0;
+      confirmCalls = 0;
+      mocks.approveConnectRequest.mockClear();
+      mocks.startRelayVerificationHandshake.mockClear();
+      mocks.startRelayVerificationHandshake.mockImplementation(() => Promise.resolve(makeVerificationHandshake()));
+      mocks.fetchConnectRequest.mockResolvedValue(connectRequest);
+      setPageUrl(`?st=mintOutageQr12345${DEEP_LINK_FRAGMENT}`);
+      renderWithProviders(<AppConnectPage />, {
+        initialRoute: `/connect/app?st=mintOutageQr12345${DEEP_LINK_FRAGMENT}`,
+      });
+      expect(await screen.findByText('Cloud storage ready to add')).toBeInTheDocument();
+
+      const qrApprove1 = screen.getByRole('button', { name: /approve/i });
+      await waitFor(() => expect(qrApprove1).toBeEnabled());
+      fireEvent.click(qrApprove1);
+      expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
+      await confirmMatchingSymbols();
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(STARTER_STORAGE_VERIFICATION_UNAVAILABLE_NOTICE);
+      expect(screen.queryByText('Cloud storage ready to add')).not.toBeInTheDocument();
+      expect(claimCalls).toBe(1);
+      expect(confirmCalls).toBe(0);
+      expect(mocks.approveConnectRequest).not.toHaveBeenCalled();
+
+      const qrApprove2 = screen.getByRole('button', { name: /approve/i });
+      await waitFor(() => expect(qrApprove2).toBeEnabled());
+      fireEvent.click(qrApprove2);
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(claimCalls).toBe(1);
+      expect(confirmCalls).toBe(0);
+      expect(mocks.approveConnectRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

@@ -72,14 +72,20 @@ vi.mock('@/enbox/hooks/use-dwn-endpoints', () => ({
   ),
 }));
 
-vi.mock('@/enbox/blind-token-vault', () => ({
-  getVaultSummary: mocks.getVaultSummary,
-  getPendingInviteRedemption: mocks.getPendingInviteRedemption,
-  getReusablePendingRegistrationEndpoints: mocks.getReusablePendingRegistrationEndpoints,
-  claimAndStoreInvite: mocks.claimAndStoreInvite,
-  pruneExpiredServiceTokens: mocks.pruneExpiredServiceTokens,
-  redeemStorageTokenForDid: mocks.redeemStorageTokenForDid,
-}));
+vi.mock('@/enbox/blind-token-vault', async () => {
+  const actual = await vi.importActual<typeof import('@/enbox/blind-token-vault')>(
+    '@/enbox/blind-token-vault',
+  );
+  return {
+    ...actual,
+    getVaultSummary: mocks.getVaultSummary,
+    getPendingInviteRedemption: mocks.getPendingInviteRedemption,
+    getReusablePendingRegistrationEndpoints: mocks.getReusablePendingRegistrationEndpoints,
+    claimAndStoreInvite: mocks.claimAndStoreInvite,
+    pruneExpiredServiceTokens: mocks.pruneExpiredServiceTokens,
+    redeemStorageTokenForDid: mocks.redeemStorageTokenForDid,
+  };
+});
 
 vi.mock('@/enbox/registration', () => ({
   ensureRegistrationForDids: mocks.ensureRegistrationForDids,
@@ -886,5 +892,66 @@ describe('StoragePage', () => {
     } finally {
       window.history.replaceState({}, '', '/');
     }
+  });
+
+  it('refreshes endpoint quota and shows calm info notice when Add storage hits TokenAlreadySpentTopUpError', async () => {
+    const { TOKEN_ALREADY_SPENT_TOP_UP_MESSAGE, TokenAlreadySpentTopUpError } = await import('@/enbox/blind-token-vault');
+    mocks.endpointsResult.data = ['https://cf-east.dwn.enbox.id'];
+
+    let quotaFetches = 0;
+    mocks.fetchEndpointQuota.mockImplementation(async ({ didUri }: { didUri: string }) => {
+      quotaFetches += 1;
+      const limitBytes = quotaFetches >= 2 ? 2 * 1024 ** 3 : 1024 ** 3;
+      return {
+        did: didUri,
+        registered: true,
+        suspended: false,
+        quotaEnforced: true,
+        storage: {
+          usedBytes: 10 * 1024 * 1024,
+          limitBytes,
+          remainingBytes: limitBytes - 10 * 1024 * 1024,
+          messageCount: 12,
+          maxMessages: 0,
+        },
+        leases: quotaFetches >= 2
+          ? [
+              { leaseId: 'lease-1', bytes: 1024 ** 3, expiresAt: '2028-01-15T00:00:00.000Z', active: true },
+              { leaseId: 'lease-2', bytes: 1024 ** 3, expiresAt: '2028-06-20T00:00:00.000Z', active: true },
+            ]
+          : [
+              { leaseId: 'lease-1', bytes: 1024 ** 3, expiresAt: '2028-01-15T00:00:00.000Z', active: true },
+            ],
+      };
+    });
+    mocks.redeemStorageTokenForDid.mockRejectedValueOnce(new TokenAlreadySpentTopUpError());
+
+    const { user } = renderWithProviders(<StoragePage />);
+    expect(await screen.findByText(/10 MiB of 1 GiB used/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^add storage$/i }));
+
+    await waitFor(() => {
+      expect(mocks.toastInfo).toHaveBeenCalledWith(TOKEN_ALREADY_SPENT_TOP_UP_MESSAGE);
+    });
+    expect(mocks.toastError).not.toHaveBeenCalled();
+    expect(await screen.findByText(/10 MiB of 2 GiB used/i)).toBeInTheDocument();
+  });
+
+  it('rejects a hostile custom storage server claiming dwn-cf-east without exposing Add storage', async () => {
+    mocks.endpointsResult.data = ['https://custom-node.example'];
+    mocks.fetchEndpointBlindTokenInfo.mockResolvedValueOnce({
+      endpoint: 'https://custom-node.example',
+      registrationRequirements: ['blind-token-v1'],
+      blindToken: {
+        ...eastDescriptor,
+        registrationUrl: 'https://custom-node.example/registration',
+        quotaUrl: 'https://custom-node.example/registration/quota',
+      },
+    });
+
+    renderWithProviders(<StoragePage />);
+    expect(await screen.findByText(/not authorized for blind-token audience dwn-cf-east/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^add storage$/i })).not.toBeInTheDocument();
   });
 });

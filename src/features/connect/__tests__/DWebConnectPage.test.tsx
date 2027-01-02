@@ -2392,4 +2392,81 @@ describe('DWebConnectPage', () => {
     expect(confirmedCalls).toHaveLength(0);
     expect(mocks.approvePopupConnectRequest).not.toHaveBeenCalled();
   });
+
+  it('clears blocking opener starter storage offer on Mint outage without posting confirmation so tapping Approve again connects cleanly', async () => {
+    const { MintVerificationError } = await import('@/enbox/blind-token-vault');
+    const { STARTER_STORAGE_VERIFICATION_UNAVAILABLE_NOTICE } = await import('../starter-storage-handoff');
+    const sample2Grants = [
+      { aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 },
+      { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', count: 1 },
+    ];
+    const sample2Tokens = [
+      { kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'm-e1', sig: 's-e1' },
+      { kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', msg: 'm-e50', sig: 's-e50' },
+    ];
+    let claimCalls = 0;
+    const confirmedCalls: unknown[] = [];
+    const openerMock = {
+      postMessage: vi.fn((data: Record<string, unknown>) => {
+        if (data.type === 'enbox:check-starter-storage') {
+          queueMicrotask(() => {
+            window.dispatchEvent(new MessageEvent('message', {
+              source: openerMock as unknown as MessageEventSource,
+              origin: 'https://app.example',
+              data: {
+                type: 'enbox:starter-storage-available',
+                requestId: data.requestId,
+                mintUrl: 'https://mint.enbox.id',
+                grants: sample2Grants,
+              },
+            }));
+          });
+        } else if (data.type === 'enbox:claim-starter-storage') {
+          claimCalls += 1;
+          queueMicrotask(() => {
+            window.dispatchEvent(new MessageEvent('message', {
+              source: openerMock as unknown as MessageEventSource,
+              origin: 'https://app.example',
+              data: {
+                type: 'enbox:starter-storage-tokens',
+                requestId: data.requestId,
+                mintUrl: 'https://mint.enbox.id',
+                tokens: sample2Tokens,
+              },
+            }));
+          });
+        } else if (data.type === 'enbox:starter-storage-confirmed') {
+          confirmedCalls.push(data);
+        }
+      }),
+    };
+    Object.defineProperty(window, 'opener', { configurable: true, value: openerMock });
+    mocks.importDwnStorageTokens.mockRejectedValue(
+      new MintVerificationError('Failed to fetch mint config (503): Service Unavailable', { status: 503 }),
+    );
+
+    render(<DWebConnectPage />);
+    expect(await screen.findByText('Cloud storage ready to add')).toBeInTheDocument();
+
+    // Tap 1: Mint outage surfaces notice, clears blocking offer, and does NOT post confirmation.
+    const approve1 = screen.getByRole('button', { name: /approve/i });
+    await waitFor(() => expect(approve1).toBeEnabled());
+    fireEvent.click(approve1);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(STARTER_STORAGE_VERIFICATION_UNAVAILABLE_NOTICE);
+    expect(screen.queryByText('Cloud storage ready to add')).not.toBeInTheDocument();
+    expect(claimCalls).toBe(1);
+    expect(confirmedCalls).toHaveLength(0);
+    expect(mocks.approvePopupConnectRequest).not.toHaveBeenCalled();
+
+    // Tap 2: connects cleanly without re-claiming or confirming unverified starter storage!
+    const approve2 = screen.getByRole('button', { name: /approve/i });
+    await waitFor(() => expect(approve2).toBeEnabled());
+    fireEvent.click(approve2);
+
+    expect(await screen.findByText('Connected!')).toBeInTheDocument();
+    expect(claimCalls).toBe(1);
+    expect(confirmedCalls).toHaveLength(0);
+    expect(mocks.approvePopupConnectRequest).toHaveBeenCalledTimes(1);
+  });
 });

@@ -93,7 +93,11 @@ import {
   normalizeDwnEndpoints,
 } from '@/lib/dwn-endpoints';
 import { evaluateStorageTokenNeeds, hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
-import { getVaultSummary, type BlindTokenVaultSummary } from '@/enbox/blind-token-vault';
+import {
+  getVaultSummary,
+  isMintVerificationOrOutageError,
+  type BlindTokenVaultSummary,
+} from '@/enbox/blind-token-vault';
 import { sanitizeDisplayText } from '@/lib/display-text';
 import { autoCreateIdentity } from '@/lib/auto-identity';
 import {
@@ -141,6 +145,7 @@ import {
   importStarterClaimToVault,
   isMatchingValidInvitePreview,
   probeRemoteStarterStorage,
+  STARTER_STORAGE_VERIFICATION_UNAVAILABLE_NOTICE,
   validateStarterInviteCode,
   type RemoteStarterStorageAvailability,
 } from './starter-storage-handoff';
@@ -227,6 +232,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   const [onboardBusy, setOnboardBusy] = useState(false);
   const onboardAbortRef = useRef<AbortController | null>(null);
   const starterHandoffClaimedRef = useRef(false);
+  const skippedStarterHandoffTokenRef = useRef<string | null>(null);
   const onboardingLeaseWarningRef = useRef<string | null>(null);
   // Preserves the verified ephemeral X25519 handshake key for the active
   // direct_post request across retryable Phase 1 storage-import failures so
@@ -407,13 +413,13 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     const controller = new AbortController();
     void probeRemoteStarterStorage(starterHandoffToken, undefined, controller.signal)
       .then((found) => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && skippedStarterHandoffTokenRef.current !== starterHandoffToken) {
           setRemoteStarter(found);
           setRemoteProbeCheckedToken(starterHandoffToken);
         }
       })
       .catch(() => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && skippedStarterHandoffTokenRef.current !== starterHandoffToken) {
           setRemoteStarter(null);
           setRemoteProbeCheckedToken(starterHandoffToken);
         }
@@ -716,6 +722,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     clearDeepLinkSession();
     resetConnectDecision(decisionStartedRef);
     starterHandoffClaimedRef.current = false;
+    skippedStarterHandoffTokenRef.current = null;
     onboardingLeaseWarningRef.current = null;
     setStarterHandoffToken(undefined);
     setRemoteStarter(null);
@@ -768,6 +775,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       }
       verifiedHandshakeRef.current = null;
       starterHandoffClaimedRef.current = false;
+      skippedStarterHandoffTokenRef.current = null;
       onboardingLeaseWarningRef.current = null;
       setStarterHandoffToken(token);
       setRemoteStarter(null);
@@ -911,9 +919,19 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
           } catch (storageErr) {
             starterHandoffClaimedRef.current = false;
             resetConnectDecision(decisionStartedRef);
+            const isVerificationOrOutage = isMintVerificationOrOutageError(storageErr);
             const detail = storageErr instanceof Error ? storageErr.message : 'vault write failed';
-            const msg = `Could not save your cloud storage tokens into your wallet (${detail}). Your storage was not claimed — try approving again or reconnect.`;
+            const msg = isVerificationOrOutage
+              ? STARTER_STORAGE_VERIFICATION_UNAVAILABLE_NOTICE
+              : `Could not save your cloud storage tokens into your wallet (${detail}). Your storage was not claimed — try approving again or reconnect.`;
+            if (isVerificationOrOutage) {
+              skippedStarterHandoffTokenRef.current = starterHandoffToken;
+            }
             if (mountedRef.current) {
+              if (isVerificationOrOutage) {
+                setRemoteStarter(null);
+                setRemoteProbeCheckedToken(starterHandoffToken);
+              }
               setStorageImportError(msg);
               setStatusMessage('Authorizing...');
               setPhase('request');

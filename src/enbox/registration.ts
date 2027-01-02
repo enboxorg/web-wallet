@@ -25,6 +25,7 @@ import {
 } from './effect/errors';
 import {
   finalizePendingRegistration,
+  MAX_TOKENS_PER_ATTEMPT,
   prepareRegistrationAttemptTokens,
 } from './blind-token-vault';
 import {
@@ -54,6 +55,7 @@ import { annotateOperation } from './effect/observability';
 import { runEnboxPromise } from './effect/runtime';
 import { runRegistrationSingleFlight } from './effect/keyed-single-flight';
 
+export { MAX_TOKENS_PER_ATTEMPT };
 export const DEFAULT_PAID_REGISTRATION_TIMEOUT_MS = 15_000;
 export const DEFAULT_POW_REGISTRATION_TIMEOUT_MS = 120_000;
 export const POW_REGISTRATION_STATUS = 'Completing server proof-of-work verification...';
@@ -301,9 +303,10 @@ async function executeBlindTokenRegistration(
     const deadline = createTimeoutSignal(paidTimeoutMs, options?.signal);
     try {
       const seenTokenKeys = new Set<string>();
+      let attemptedTokens = 0;
       let lastPermanentError: unknown = null;
 
-      while (!deadline.signal.aborted) {
+      while (!deadline.signal.aborted && attemptedTokens < MAX_TOKENS_PER_ATTEMPT) {
         let prepared: Awaited<ReturnType<typeof prepareRegistrationAttemptTokens>>;
         try {
           prepared = await prepareRegistrationAttemptTokens(agent, {
@@ -330,6 +333,7 @@ async function executeBlindTokenRegistration(
           );
         }
         seenTokenKeys.add(batchKey);
+        attemptedTokens += 1;
 
         const blindTokens = prepared.tokens.map(({ kid, msg, sig }) => ({ kid, msg, sig }));
         let hadAmbiguousAttempt = false;

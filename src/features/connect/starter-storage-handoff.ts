@@ -92,6 +92,8 @@ export type OnboardingStorageFundingInput =
   | { source: 'invite'; inviteCode: string };
 
 export const DEFAULT_STARTER_HANDOFF_API_BASE = 'https://private-api.briand.app';
+export const STARTER_STORAGE_VERIFICATION_UNAVAILABLE_NOTICE =
+  "Couldn't verify starter storage right now — you can claim it later in Wallet → Storage. Tap Approve again to connect without it.";
 export const ALLOWED_STARTER_HANDOFF_ORIGINS = new Set([
   'https://private-api.briand.app',
 ]);

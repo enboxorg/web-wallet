@@ -365,7 +365,7 @@ describe('ensureRegistrationEffect', () => {
   });
 
   it('fails clearly on blind-token-only endpoints when no storage tokens are held', async () => {
-    const endpoint = 'https://cf-paid.example';
+    const endpoint = 'https://cf-east.dwn.enbox.id';
     const agent = createAgent();
     agent.rpc.getServerInfo.mockResolvedValue({
       registrationRequirements: ['blind-token-v1'],
@@ -376,8 +376,8 @@ describe('ensureRegistrationEffect', () => {
           { unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 },
           { unit: 'storage-50mb-1yr', bytes: 52_428_800, durationSeconds: 31_536_000 },
         ],
-        registrationUrl: 'https://cf-paid.example/registration',
-        quotaUrl: 'https://cf-paid.example/registration/quota',
+        registrationUrl: `${endpoint}/registration`,
+        quotaUrl: `${endpoint}/registration/quota`,
       },
     });
 
@@ -411,7 +411,7 @@ describe('ensureRegistrationEffect', () => {
 
     clearEndpointBlindTokenCache();
 
-    const endpoint = 'https://cf-east.example';
+    const endpoint = 'https://cf-east.dwn.enbox.id';
     const secretMap = new Map<string, Uint8Array>();
     secretMap.set(
       BLIND_TOKENS_SECRET_KEY,
@@ -629,7 +629,7 @@ describe('ensureRegistrationEffect', () => {
   });
 
   it('strictly validates quota responses, skips spending on already-registered/full nodes, and fails closed on malformed/timeout responses', async () => {
-    const endpoint = 'https://cf-quota.example';
+    const endpoint = 'https://cf-east.dwn.enbox.id';
     const descriptor = {
       audience: 'dwn-cf-east',
       issuerUrls: ['https://mint.enbox.id'],
@@ -727,7 +727,7 @@ describe('ensureRegistrationEffect', () => {
     const { BLIND_TOKENS_SECRET_KEY } = await import('../blind-token-vault');
     clearEndpointBlindTokenCache();
 
-    const endpoint = 'https://cf-overlap.example';
+    const endpoint = 'https://cf-east.dwn.enbox.id';
     const descriptor = {
       audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
       units: [{ unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
@@ -1042,7 +1042,7 @@ describe('ensureRegistrationEffect', () => {
     const { BLIND_TOKENS_SECRET_KEY } = await import('../blind-token-vault');
     clearEndpointBlindTokenCache();
 
-    const endpoint = 'https://cf-reconcile.example';
+    const endpoint = 'https://cf-east.dwn.enbox.id';
     const descriptor = {
       audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
       units: [{ unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
@@ -1230,9 +1230,9 @@ describe('ensureRegistrationEffect', () => {
       } finally { vi.unstubAllGlobals(); }
     }
 
-    // 5. Permanently rejected first token (400 InvalidSignature / 409 TokenAlreadySpent) is dropped and registration automatically succeeds with the next valid token.
+    // 5. Permanently rejected first token (400 InvalidSignature) is dropped and registration succeeds on the 2nd token (within MAX_TOKENS_PER_ATTEMPT = 2).
     {
-      const map = makeSecretStore(3);
+      const map = makeSecretStore(2);
       const agent = attachSecrets(map);
       const postedMsgs: string[] = [];
       let registered = false;
@@ -1250,9 +1250,6 @@ describe('ensureRegistrationEffect', () => {
           if (msg === 'bT0') {
             return new Response(JSON.stringify({ code: 'InvalidSignature', message: 'Invalid signature' }), { status: 400 });
           }
-          if (msg === 'bT1') {
-            return new Response(JSON.stringify({ code: 'TokenAlreadySpent', message: 'Already spent' }), { status: 409 });
-          }
           registered = true;
           return new Response(JSON.stringify({ success: true, grantedBytes: 1024 ** 3 }), { status: 200 });
         }
@@ -1262,8 +1259,56 @@ describe('ensureRegistrationEffect', () => {
         await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:alice'], {
           quotaRetryDelaysMs: [], registrationRetryDelaysMs: [],
         })).resolves.toEqual({ failed: 0, succeeded: 1 });
-        expect(postedMsgs).toEqual(['bT0', 'bT1', 'bT2']);
+        expect(postedMsgs).toEqual(['bT0', 'bT1']);
         expect(await countAudienceTokens(agent, descriptor.audience)).toBe(0);
+      } finally { vi.unstubAllGlobals(); }
+    }
+
+    // 5b. Finding A: 5 permanent rejections stop after MAX_TOKENS_PER_ATTEMPT = 2 (preserving remaining 3 tokens),
+    // and a hostile custom host advertising dwn-cf-east is rejected before spending any token.
+    {
+      const map = makeSecretStore(5);
+      const agent = attachSecrets(map);
+      const postedMsgs: string[] = [];
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === `${endpoint}/registration/quota`) {
+          return new Response(JSON.stringify({ did: 'did:dht:alice', registered: false, suspended: false }), { status: 200 });
+        }
+        if (url === `${endpoint}/registration`) {
+          const body = JSON.parse(String(init?.body)) as { blindTokens: Array<{ msg: string }> };
+          postedMsgs.push(body.blindTokens[0]!.msg);
+          return new Response(JSON.stringify({ code: 'InvalidSignature', message: 'Invalid signature' }), { status: 400 });
+        }
+        return new Response('missing', { status: 404 });
+      }));
+      try {
+        await expect(runWithAgentAndStore(agent, createTokenStore(), [endpoint], ['did:dht:alice'], {
+          quotaRetryDelaysMs: [], registrationRetryDelaysMs: [],
+        })).rejects.toThrow();
+        expect(postedMsgs).toEqual(['bT0', 'bT1']);
+        expect(await countAudienceTokens(agent, descriptor.audience)).toBe(3);
+      } finally { vi.unstubAllGlobals(); }
+
+      const hostileEndpoint = 'https://custom-node.example';
+      const hostileMap = makeSecretStore(5);
+      const hostileAgent = attachSecrets(hostileMap);
+      hostileAgent.rpc.getServerInfo.mockResolvedValue({
+        registrationRequirements: ['blind-token-v1'],
+        blindToken: {
+          ...descriptor,
+          registrationUrl: `${hostileEndpoint}/registration`,
+          quotaUrl: `${hostileEndpoint}/registration/quota`,
+        },
+      });
+      const hostileFetch = vi.fn();
+      vi.stubGlobal('fetch', hostileFetch);
+      try {
+        await expect(runWithAgentAndStore(hostileAgent, createTokenStore(), [hostileEndpoint], ['did:dht:alice'], {
+          quotaRetryDelaysMs: [], registrationRetryDelaysMs: [],
+        })).rejects.toThrow();
+        expect(hostileFetch).not.toHaveBeenCalled();
+        expect(await countAudienceTokens(hostileAgent, descriptor.audience)).toBe(5);
       } finally { vi.unstubAllGlobals(); }
     }
 

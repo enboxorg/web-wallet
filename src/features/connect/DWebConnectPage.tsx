@@ -100,10 +100,15 @@ import {
   importStarterClaimToVault,
   isMatchingValidInvitePreview,
   probeOpenerStarterStorage,
+  STARTER_STORAGE_VERIFICATION_UNAVAILABLE_NOTICE,
   validateStarterInviteCode,
   type OpenerStarterStorageAvailability,
 } from './starter-storage-handoff';
-import { getVaultSummary, type BlindTokenVaultSummary } from '@/enbox/blind-token-vault';
+import {
+  getVaultSummary,
+  isMintVerificationOrOutageError,
+  type BlindTokenVaultSummary,
+} from '@/enbox/blind-token-vault';
 import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 import { evaluateStorageTokenNeeds, hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
 
@@ -410,10 +415,16 @@ export default function DWebConnectPage() {
         } catch (storageErr) {
           openerStarterClaimedRef.current = false;
           resetConnectDecision(decisionStartedRef);
+          const isVerificationOrOutage = isMintVerificationOrOutageError(storageErr);
           const detail = storageErr instanceof Error ? storageErr.message : 'vault write failed';
-          setStorageImportError(
-            `Could not save your cloud storage tokens into your wallet (${detail}). Your storage was not claimed — try approving again or close and reconnect.`,
-          );
+          if (isVerificationOrOutage) {
+            setOpenerStarter(null);
+            setStorageImportError(STARTER_STORAGE_VERIFICATION_UNAVAILABLE_NOTICE);
+          } else {
+            setStorageImportError(
+              `Could not save your cloud storage tokens into your wallet (${detail}). Your storage was not claimed — try approving again or close and reconnect.`,
+            );
+          }
           setStatusMessage('');
           setPhase('request');
           return;
