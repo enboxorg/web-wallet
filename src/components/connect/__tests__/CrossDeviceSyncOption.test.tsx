@@ -9,7 +9,7 @@ describe('CrossDeviceSyncOption', () => {
     render(
       <CrossDeviceSyncOption
         mode="inherit"
-        originDisplay="briand.app"
+        originDisplay="notes.example"
         checked={true}
         onChange={onChange}
         inheritedModules={[
@@ -39,7 +39,7 @@ describe('CrossDeviceSyncOption', () => {
 
     // Count reflects unique module URIs even when both share the leaf name "Notes".
     const checkbox = screen.getByRole('checkbox', {
-      name: 'Also carry over 2 previously approved collections for briand.app',
+      name: 'Also carry over 2 previously approved collections for notes.example',
     });
     expect(checkbox).toBeChecked();
     expect(screen.getByText('a.example/modules/notes/v1')).toBeInTheDocument();
@@ -56,7 +56,7 @@ describe('CrossDeviceSyncOption', () => {
     render(
       <CrossDeviceSyncOption
         mode="inherit"
-        originDisplay="briand.app"
+        originDisplay="notes.example"
         checked={false}
         onChange={vi.fn()}
         inheritedModules={[
@@ -75,7 +75,7 @@ describe('CrossDeviceSyncOption', () => {
     );
 
     expect(screen.getByRole('checkbox', {
-      name: 'Also carry over 5 previously approved collections for briand.app',
+      name: 'Also carry over 5 previously approved collections for notes.example',
     })).not.toBeChecked();
     expect(screen.getByText('Sync changes')).toBeInTheDocument();
     expect(screen.getByText('and 1 more')).toBeInTheDocument();
@@ -88,7 +88,7 @@ describe('CrossDeviceSyncOption', () => {
     const { rerender, container } = render(
       <CrossDeviceSyncOption
         mode="fanout"
-        originDisplay="briand.app"
+        originDisplay="notes.example"
         deviceCount={2}
         moduleUris={[
           'https://a.example/modules/notes/v1',
@@ -101,7 +101,7 @@ describe('CrossDeviceSyncOption', () => {
     );
 
     const checkbox = screen.getByRole('checkbox', {
-      name: 'Also approve on your 2 other active briand.app devices',
+      name: 'Also approve on your 2 other active notes.example devices',
     });
     expect(checkbox).toBeChecked();
     expect(screen.getByText(/Notes \(a\.example\), Notes \(b\.example\), Goals\./i)).toBeInTheDocument();
@@ -111,7 +111,7 @@ describe('CrossDeviceSyncOption', () => {
 
     rerender(
       <CrossDeviceSyncOptions
-        originDisplay="briand.app"
+        originDisplay="notes.example"
         inheritanceModules={[]}
         inheritChecked={true}
         onInheritChange={vi.fn()}

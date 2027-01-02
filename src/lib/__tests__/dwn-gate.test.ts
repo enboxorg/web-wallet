@@ -4,7 +4,7 @@ import type { ServerInfo } from '@enbox/dwn-clients';
 import {
   BLIND_TOKEN_WITH_TOS_UNSUPPORTED_REASON,
   DEV_DWN_ENDPOINT,
-  evaluateCreditNeeds,
+  evaluateStorageNeeds,
   getEndpointBadges,
   parseDwnRegistrationCapabilities,
   probeDwnEndpoint,
@@ -16,7 +16,7 @@ import {
 const validBlindToken = {
   audience: 'dwn-cf-east',
   issuerUrls: ['https://mint.enbox.id'],
-  units: [{ unit: 'storage-50mb-1yr', bytes: 50 * 1024 * 1024, durationSeconds: 31_536_000 }],
+  units: [{ unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
 };
 
 function serverInfo(overrides: Partial<ServerInfo> = {}): ServerInfo {
@@ -71,9 +71,12 @@ describe('dwn-gate', () => {
       { ...validBlindToken, units: [] },
       { ...validBlindToken, units: [{ unit: 'u', bytes: 0, durationSeconds: 10 }] },
       { ...validBlindToken, quotaUrl: 'https://evil.example/registration/quota' },
+      { ...validBlindToken, audience: 'dwn-cf-west' },
     ]) {
       expect(validateBlindTokenDescriptor(bad, 'https://cf-east.dwn.enbox.id').ok).toBe(false);
     }
+    // Spoofed non-canonical host claiming dwn-cf-east is rejected
+    expect(validateBlindTokenDescriptor(validBlindToken, 'https://evil.example').ok).toBe(false);
   });
 
   it('probes /info and /registration/terms-of-service, rejecting blind-token+ToS and invalid metadata', async () => {
@@ -153,81 +156,38 @@ describe('dwn-gate', () => {
     expect(tosTimeout.status).toBe('unreachable');
   });
 
-  it('evaluates shared credits, blocks incompatible mints, and renders clean row badges', () => {
-    const east = { ...validBlindToken, registrationUrl: 'https://east.example/registration', quotaUrl: 'https://east.example/registration/quota' };
-    const west = { ...validBlindToken, audience: 'dwn-cf-west', registrationUrl: 'https://west.example/registration', quotaUrl: 'https://west.example/registration/quota' };
-    const other = { ...east, issuerUrls: ['https://other-mint.example'] };
+  it('evaluates storage grant needs, enforces canonical host/mint compatibility, and renders clean row badges', () => {
+    const east = { ...validBlindToken, registrationUrl: 'https://cf-east.dwn.enbox.id/registration', quotaUrl: 'https://cf-east.dwn.enbox.id/registration/quota' };
+    const west = { ...validBlindToken, audience: 'dwn-cf-west', registrationUrl: 'https://cf-west.dwn.enbox.id/registration', quotaUrl: 'https://cf-west.dwn.enbox.id/registration/quota' };
+    const other = { ...east, audience: 'dwn-other', issuerUrls: ['https://other-mint.example'] };
 
-    expect(evaluateCreditNeeds(['https://east.example', 'https://west.example'], { 'https://east.example': east, 'https://west.example': west }, {
-      mintUrl: 'https://mint.enbox.id', totalCredits: 1, serviceTokenCounts: {},
-    })).toEqual({
-      totalNeeded: 2, coveredCredits: 1, shortfall: 1, incompatibleMintMessage: null, priceUnavailableMessage: null,
-      creditsPerEndpoint: { 'https://east.example': 1, 'https://west.example': 1 },
-    });
-
-    // Finding #3: 2-credit tariff with 1 available mint credit -> shortfall 1.
-    expect(evaluateCreditNeeds(['https://east.example'], { 'https://east.example': east }, {
-      mintUrl: 'https://mint.enbox.id', totalCredits: 1, serviceTokenCounts: {}, serviceTokensByUnit: {},
-    }, {
-      tariffs: { 'https://east.example': { unit: 'storage-50mb-1yr', creditsPerBlock: 2, mintUrl: 'https://mint.enbox.id' } },
-    })).toEqual({
-      totalNeeded: 2, coveredCredits: 1, shortfall: 1, incompatibleMintMessage: null, priceUnavailableMessage: null,
-      creditsPerEndpoint: { 'https://east.example': 2 },
-    });
-
-    // High #2: Unavailable mint price blocks fresh mint exchange instead of guessing 1 credit, while matching service tokens stay covered.
-    const unpriced = evaluateCreditNeeds(['https://east.example'], { 'https://east.example': east }, {
-      mintUrl: 'https://mint.enbox.id', totalCredits: 1, serviceTokenCounts: {}, serviceTokensByUnit: {},
-    }, { unavailableTariffEndpoints: ['https://east.example'] });
-    expect(unpriced.shortfall).toBe(0);
-    expect(unpriced.priceUnavailableMessage).toMatch(/Unable to verify storage pricing/i);
-
-    const coveredDuringOutage = evaluateCreditNeeds(['https://east.example'], { 'https://east.example': east }, {
-      mintUrl: 'https://mint.enbox.id', totalCredits: 0,
-      serviceTokenCounts: { 'dwn-cf-east': { count: 1, totalCredits: 1 } },
-      serviceTokensByUnit: { 'dwn-cf-east': { 'storage-50mb-1yr': 1 } },
-    }, { unavailableTariffEndpoints: ['https://east.example'] });
-    expect(coveredDuringOutage.priceUnavailableMessage).toBeNull();
-    expect(coveredDuringOutage.shortfall).toBe(0);
-
-    // Finding #3: Two endpoints sharing one audience with different supported units + shared universal mint credits.
-    const sharedA = {
-      audience: 'dwn-shared', issuerUrls: ['https://mint.enbox.id'],
-      units: [{ unit: 'unit-50mb', bytes: 50_000_000, durationSeconds: 31_536_000 }],
-      registrationUrl: 'https://a.example/registration', quotaUrl: 'https://a.example/registration/quota',
-    };
-    const sharedB = {
-      audience: 'dwn-shared', issuerUrls: ['https://mint.enbox.id'],
-      units: [{ unit: 'unit-100mb', bytes: 100_000_000, durationSeconds: 31_536_000 }],
-      registrationUrl: 'https://b.example/registration', quotaUrl: 'https://b.example/registration/quota',
-    };
-    expect(evaluateCreditNeeds(
-      ['https://a.example', 'https://b.example'],
-      { 'https://a.example': sharedA, 'https://b.example': sharedB },
-      {
-        mintUrl: 'https://mint.enbox.id', totalCredits: 1,
-        serviceTokenCounts: { 'dwn-shared': { count: 1, totalCredits: 2 } },
-        serviceTokensByUnit: { 'dwn-shared': { 'unit-50mb': 1 } },
-      },
-      {
-        tariffs: {
-          'https://a.example': { unit: 'unit-50mb', creditsPerBlock: 2, mintUrl: 'https://mint.enbox.id' },
-          'https://b.example': { unit: 'unit-100mb', creditsPerBlock: 3, mintUrl: 'https://mint.enbox.id' },
-        },
-      },
+    expect(evaluateStorageNeeds(
+      ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
+      { 'https://cf-east.dwn.enbox.id': east, 'https://cf-west.dwn.enbox.id': west },
+      { totalTokens: 1, byAudience: { 'dwn-cf-east': { 'storage-1gb-1yr': 1 } } },
     )).toEqual({
-      totalNeeded: 5, coveredCredits: 3, shortfall: 2, incompatibleMintMessage: null, priceUnavailableMessage: null,
-      creditsPerEndpoint: { 'https://a.example': 2, 'https://b.example': 3 },
+      totalNeeded: 2,
+      coveredCount: 1,
+      missingEndpoints: ['https://cf-west.dwn.enbox.id'],
+      missingAudiences: ['dwn-cf-west'],
+      incompatibleMintMessage: null,
     });
 
-    const incompatible = evaluateCreditNeeds(['https://other.example'], { 'https://other.example': other }, null);
-    expect(incompatible.shortfall).toBe(0);
-    expect(incompatible.incompatibleMintMessage).toMatch(/does not accept storage credits from mint\.enbox\.id/i);
+    // 50mb agent tokens must not satisfy primary profile ownerDid storage requirement
+    expect(evaluateStorageNeeds(
+      ['https://cf-east.dwn.enbox.id'],
+      { 'https://cf-east.dwn.enbox.id': east },
+      { totalTokens: 1, byAudience: { 'dwn-cf-east': { 'storage-50mb-1yr': 1 } } },
+    ).missingAudiences).toEqual(['dwn-cf-east']);
+
+    const incompatible = evaluateStorageNeeds(['https://other.example'], { 'https://other.example': other }, null);
+    expect(incompatible.missingEndpoints).toEqual([]);
+    expect(incompatible.incompatibleMintMessage).toMatch(/does not accept storage grants from mint\.enbox\.id/i);
 
     expect(getEndpointBadges({ raw: DEV_DWN_ENDPOINT, normalized: DEV_DWN_ENDPOINT, status: 'ready', kind: 'provider-auth', requiresTermsOfService: false }).map((b) => b.label)).toEqual(['Free']);
     expect(getEndpointBadges({ raw: 'https://other.example', normalized: 'https://other.example', status: 'ready', kind: 'provider-auth', requiresTermsOfService: false }).map((b) => b.label)).toEqual(['Provider sign-in']);
     expect(getEndpointBadges({ raw: 'https://open.example', normalized: 'https://open.example', status: 'ready', kind: 'open', requiresTermsOfService: false }).map((b) => b.label)).toEqual(['No signup method advertised']);
-    expect(getEndpointBadges({ raw: 'https://paid.example', normalized: 'https://paid.example', status: 'ready', kind: 'blind-token', requiresTermsOfService: false }).map((b) => b.label)).toEqual(['Invite / credits']);
+    expect(getEndpointBadges({ raw: 'https://paid.example', normalized: 'https://paid.example', status: 'ready', kind: 'blind-token', requiresTermsOfService: false }).map((b) => b.label)).toEqual(['Invite required']);
     expect(getEndpointBadges({
       raw: 'https://mixed.example', normalized: 'https://mixed.example', status: 'ready', kind: 'proof-of-work',
       requiresTermsOfService: false,

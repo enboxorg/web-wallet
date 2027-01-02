@@ -25,6 +25,7 @@ import {
   validateConnectPermissionSemantics,
 } from './connect-request-preflight';
 import { getConnectErrorMessage } from './connect-error';
+import { readStorageHandoffId } from './storage-handoff';
 
 /** Outcome of fetching the sealed deep-link request. */
 export type DeepLinkOutcome =
@@ -53,21 +54,12 @@ export type DeepLinkSession = {
 let deepLinkSession: DeepLinkSession | undefined;
 let deepLinkStarterToken: string | undefined;
 
-const STARTER_HANDOFF_TOKEN_PATTERN = /^[A-Za-z0-9_.-]{12,320}$/;
-
-/** Extracts an optional starter storage handoff token (`?st=`) from a connect URL. */
+/** Extracts an optional storage handoff ID (`?st=`) from a connect URL. */
 export function extractStarterHandoffToken(urlOrHref: string): string | undefined {
-  try {
-    const base = typeof window !== 'undefined' ? window.location.origin : 'https://wallet.enbox.id';
-    const parsed = new URL(urlOrHref, base);
-    const token = parsed.searchParams.get('st')?.trim();
-    return token && STARTER_HANDOFF_TOKEN_PATTERN.test(token) ? token : undefined;
-  } catch {
-    return undefined;
-  }
+  return readStorageHandoffId(urlOrHref);
 }
 
-/** Returns any starter storage handoff token captured from the current connect deep link. */
+/** Returns any storage handoff ID captured from the current connect deep link. */
 export function getDeepLinkStarterToken(): string | undefined {
   return deepLinkSession?.starterHandoffToken ?? deepLinkStarterToken;
 }

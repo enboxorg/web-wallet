@@ -1,10 +1,21 @@
 import { RSABSSA } from '@cloudflare/blindrsa-ts';
 
 export const DEFAULT_MINT_URL = 'https://mint.enbox.id';
+export const STORAGE_UNIT_PRIMARY = 'storage-1gb-1yr';
+export const STORAGE_UNIT_AGENT = 'storage-50mb-1yr';
 export const RSA_MODULUS_BYTES = 256;
 export const RAW_TOKEN_BYTES = 32;
-export const MAX_EXCHANGE_INPUTS = 32;
 export const KID_REGEX = /^([a-z0-9-]+):([a-z0-9-]+):(\d{4}-Q[1-4])$/;
+
+const CANONICAL_AUDIENCE_BY_HOST: Readonly<Record<string, string>> = {
+  'cf-east.dwn.enbox.id': 'dwn-cf-east',
+  'cf-west.dwn.enbox.id': 'dwn-cf-west',
+};
+
+const CANONICAL_HOST_BY_AUDIENCE: Readonly<Record<string, string>> = {
+  'dwn-cf-east': 'cf-east.dwn.enbox.id',
+  'dwn-cf-west': 'cf-west.dwn.enbox.id',
+};
 
 export interface ParsedKeyId {
   kid: string;
@@ -28,37 +39,50 @@ export interface BlindIssuerJwk {
   active: boolean;
 }
 
-export interface MintDenomination {
-  unit: string;
-  credits: number;
-}
-
-export interface TariffEntry {
+export interface MintUnitSpec {
   aud: string;
   unit: string;
-  credits: number;
   description?: string;
 }
 
 export interface MintConfigDocument {
-  version: 1;
+  version: 2;
   issuer: string;
   suite: 'RSABSSA-SHA384-PSS-Randomized';
-  creditValueUsdCents: number;
-  mintDenominations: MintDenomination[];
-  tariffs: TariffEntry[];
+  units: MintUnitSpec[];
   currentEpoch: string;
   keys: BlindIssuerJwk[];
   issuedAt: string;
 }
 
-export interface InvitePreview {
-  valid: boolean;
-  credits: number;
+export interface InviteGrantSpec {
+  aud: string;
+  unit: string;
+  count: number;
+}
+
+export interface InviteScopeSummary {
   remainingUses: number;
-  expiresAt: string | null;
-  /** Normalized (trimmed) invite code that this preview was validated against. */
+  grants: InviteGrantSpec[];
+}
+
+export interface InviteCheckResponse {
+  valid: boolean;
+  template?: string;
+  expiresAt?: string | null;
+  scopes: {
+    storage?: InviteScopeSummary;
+    [scope: string]: InviteScopeSummary | undefined;
+  };
+  /** Normalized (trimmed) invite code that this check was validated against. */
   checkedCode?: string;
+}
+
+export interface StorageHandoffPreview {
+  valid: true;
+  scope: 'storage';
+  grants: InviteGrantSpec[];
+  expiresAt: string;
 }
 
 export interface BlindedRequestItem {
@@ -84,11 +108,7 @@ export interface PreparedBlindState {
   inv: Uint8Array;
 }
 
-export interface ExchangeTargetRequest {
-  aud: string;
-  unit: string;
-  count?: number;
-}
+export interface SerializedPreparedBlindState { kid: string; preparedMsg: string; blindedMsg: string; inv: string; }
 
 export interface StorageLeaseUnitSpec {
   unit: string;
@@ -165,29 +185,8 @@ export class BlindTokenHttpError extends Error {
   }
 }
 
-export class InsufficientCreditsError extends Error {
-  readonly required: number;
-  readonly available: number;
-
-  constructor(required: number, available: number, message?: string) {
-    super(message ?? `Insufficient credits: need ${required}, have ${available}`);
-    this.name = 'InsufficientCreditsError';
-    this.required = required;
-    this.available = available;
-  }
-}
-
-export class UnsupportedStorageTariffError extends Error {
-  readonly audience: string;
-
-  constructor(audience: string) {
-    super(`No active storage tariff found for ${audience}`);
-    this.name = 'UnsupportedStorageTariffError';
-    this.audience = audience;
-  }
-}
-
 const LOCAL_SERVICE_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+const BASE64URL_REGEX = /^[A-Za-z0-9_-]*$/;
 
 export function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
@@ -199,9 +198,7 @@ export function validateBlindTokenServiceUrl(
   options?: { allowQuery?: boolean },
 ): string {
   const trimmed = url.trim();
-  if (trimmed.length === 0) {
-    throw new Error(`${label} cannot be empty`);
-  }
+  if (trimmed.length === 0) throw new Error(`${label} cannot be empty`);
 
   let parsed: URL;
   try {
@@ -215,23 +212,14 @@ export function validateBlindTokenServiceUrl(
     parsed.protocol === 'http:' &&
     LOCAL_SERVICE_HOSTS.has(parsed.hostname);
 
-  if (parsed.protocol !== 'https:' && !isDevLoopback) {
-    throw new Error(`${label} must use HTTPS`);
-  }
-  if (parsed.username !== '' || parsed.password !== '') {
-    throw new Error(`${label} cannot contain credentials`);
-  }
-  if (parsed.hash !== '') {
-    throw new Error(`${label} cannot contain a URL fragment`);
-  }
-  if (!options?.allowQuery && parsed.search !== '') {
-    throw new Error(`${label} cannot contain a query string`);
-  }
+  if (parsed.protocol !== 'https:' && !isDevLoopback) throw new Error(`${label} must use HTTPS`);
+  if (parsed.username !== '' || parsed.password !== '') throw new Error(`${label} cannot contain credentials`);
+  if (parsed.hash !== '') throw new Error(`${label} cannot contain a URL fragment`);
+  if (!options?.allowQuery && parsed.search !== '') throw new Error(`${label} cannot contain a query string`);
 
-  if (options?.allowQuery && parsed.search !== '') {
-    return parsed.toString();
-  }
-  return normalizeBaseUrl(parsed.toString());
+  return options?.allowQuery && parsed.search !== ''
+    ? parsed.toString()
+    : normalizeBaseUrl(parsed.toString());
 }
 
 export function resolveSameOriginEndpointUrl(
@@ -243,264 +231,125 @@ export function resolveSameOriginEndpointUrl(
   const normalizedEndpoint = validateBlindTokenServiceUrl(endpoint, 'DWN endpoint');
   const endpointOrigin = new URL(normalizedEndpoint).origin;
   const trimmedCandidate = candidateUrl?.trim();
-  if (!trimmedCandidate) {
-    return `${normalizedEndpoint}${defaultPath}`;
-  }
+  if (!trimmedCandidate) return `${normalizedEndpoint}${defaultPath}`;
 
-  const validatedCandidate = validateBlindTokenServiceUrl(trimmedCandidate, label, {
-    allowQuery: true,
-  });
+  const validatedCandidate = validateBlindTokenServiceUrl(trimmedCandidate, label, { allowQuery: true });
   const targetOrigin = new URL(validatedCandidate).origin;
   if (targetOrigin !== endpointOrigin) {
-    throw new Error(
-      `${label} origin (${targetOrigin}) must match DWN endpoint origin (${endpointOrigin})`,
-    );
+    throw new Error(`${label} origin (${targetOrigin}) must match DWN endpoint origin (${endpointOrigin})`);
   }
   return validatedCandidate;
 }
 
-export function isMintAcceptedByDescriptor(
-  mintUrl: string,
-  descriptor: ServerBlindTokenDescriptor,
-): boolean {
-  const issuerUrls = descriptor.issuerUrls.map((u) => u.trim()).filter(Boolean);
-  if (issuerUrls.length === 0) {
-    return true;
-  }
-
-  let normalizedMint: string;
+/** Strict canonical host <-> audience binding for Enbox Cloud DWNs. */
+export function getCanonicalAudienceForEndpoint(endpoint: string): string | null {
   try {
-    normalizedMint = validateBlindTokenServiceUrl(mintUrl, 'Mint URL');
+    return CANONICAL_AUDIENCE_BY_HOST[new URL(endpoint).hostname.toLowerCase()] ?? null;
   } catch {
-    return false;
+    return null;
   }
+}
 
-  return issuerUrls.some((candidate) => {
+export function getCanonicalEndpointForAudience(audience: string): string | null {
+  const host = CANONICAL_HOST_BY_AUDIENCE[audience];
+  return host ? `https://${host}` : null;
+}
+
+export function isCanonicalEndpointAudienceMatch(endpoint: string, audience: string): boolean {
+  const expectedAudience = getCanonicalAudienceForEndpoint(endpoint);
+  const expectedHost = CANONICAL_HOST_BY_AUDIENCE[audience];
+  if (!expectedAudience || !expectedHost) return false;
+  return expectedAudience === audience && new URL(endpoint).hostname.toLowerCase() === expectedHost;
+}
+
+export function isCanonicalAudienceClaimValid(endpoint: string, audience: string): boolean {
+  const expectedAudience = getCanonicalAudienceForEndpoint(endpoint);
+  const expectedHost = CANONICAL_HOST_BY_AUDIENCE[audience];
+  if (expectedAudience !== null) return audience === expectedAudience;
+  if (expectedHost !== undefined) return false;
+  return true;
+}
+
+export function isDefaultMintAcceptedByDescriptor(descriptor: ServerBlindTokenDescriptor): boolean {
+  return descriptor.issuerUrls.some((candidate) => {
     try {
-      return validateBlindTokenServiceUrl(candidate, 'Mint URL') === normalizedMint;
+      return validateBlindTokenServiceUrl(candidate, 'Mint URL') === DEFAULT_MINT_URL;
     } catch {
       return false;
     }
   });
 }
 
-export function resolveMintUrl(issuerUrls?: readonly string[], preferred?: string): string {
-  const normalizedIssuers = (issuerUrls ?? [])
-    .map((u) => u.trim())
-    .filter(Boolean)
-    .map((u) => validateBlindTokenServiceUrl(u, 'Mint URL'));
-
-  const trimmedPreferred = preferred?.trim();
-  const normalizedPreferred = trimmedPreferred
-    ? validateBlindTokenServiceUrl(trimmedPreferred, 'Mint URL')
-    : undefined;
-
-  if (normalizedIssuers.length > 0) {
-    if (normalizedPreferred && normalizedIssuers.includes(normalizedPreferred)) {
-      return normalizedPreferred;
-    }
-    return normalizedIssuers[0]!;
-  }
-
-  return normalizedPreferred ?? DEFAULT_MINT_URL;
+/** Strict role-unit binding: 1 GB ONLY to profile `ownerDid !== agentDid`, 50 MB ONLY to `agentDid`. */
+export function getRequiredStorageUnitForDid(targetDid: string, agentDid?: string): string {
+  return agentDid && targetDid === agentDid ? STORAGE_UNIT_AGENT : STORAGE_UNIT_PRIMARY;
 }
 
-const BASE64URL_REGEX = /^[A-Za-z0-9_-]*$/;
+export function isStorageUnitAllowedForDid(unit: string, targetDid: string, agentDid?: string): boolean {
+  if (!targetDid) return false;
+  if (unit === STORAGE_UNIT_PRIMARY) return Boolean(agentDid ? targetDid !== agentDid : true);
+  if (unit === STORAGE_UNIT_AGENT) return Boolean(agentDid && targetDid === agentDid);
+  return false;
+}
+
+export function assertStorageUnitAllowedForDid(unit: string, targetDid: string, agentDid?: string): void {
+  if (unit === STORAGE_UNIT_PRIMARY) {
+    if (!targetDid || (agentDid && targetDid === agentDid)) {
+      throw new Error(`${STORAGE_UNIT_PRIMARY} can only be deposited to a profile DID, never the agent DID.`);
+    }
+    return;
+  }
+  if (unit === STORAGE_UNIT_AGENT) {
+    if (!agentDid || targetDid !== agentDid) {
+      throw new Error(`${STORAGE_UNIT_AGENT} can only be deposited to the wallet agent DID.`);
+    }
+    return;
+  }
+  throw new Error(`Unsupported storage unit: ${unit}`);
+}
+
+export function isTokenAlreadySpentError(error: unknown): boolean {
+  return error instanceof BlindTokenHttpError
+    && error.status === 409
+    && (error.code === 'TokenAlreadySpent' || /already\s+spent/i.test(error.detail));
+}
 
 export function toBase64Url(bytes: Uint8Array): string {
   const chunkSize = 0x8000;
   let binary = '';
   for (let i = 0; i < bytes.byteLength; i += chunkSize) {
-    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
-    binary += String.fromCharCode(...slice);
+    binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength)));
   }
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
 export function fromBase64Url(input: string): Uint8Array {
-  if (typeof input !== 'string' || !BASE64URL_REGEX.test(input)) {
-    throw new Error('Invalid base64url encoding');
-  }
-  if (input.length % 4 === 1) {
-    throw new Error('Invalid base64url length');
-  }
+  if (typeof input !== 'string' || !BASE64URL_REGEX.test(input)) throw new Error('Invalid base64url encoding');
+  if (input.length % 4 === 1) throw new Error('Invalid base64url length');
 
   const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
   const binary = atob(padded);
   const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    out[i] = binary.charCodeAt(i);
-  }
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
   return out;
 }
 
 export function formatKeyId(aud: string, unit: string, epoch: string): string {
   const kid = `${aud}:${unit}:${epoch}`;
-  if (!KID_REGEX.test(kid)) {
-    throw new Error(`Invalid key ID components: ${kid}`);
-  }
+  if (!KID_REGEX.test(kid)) throw new Error(`Invalid key ID components: ${kid}`);
   return kid;
 }
 
 export function parseKeyId(kid: string): ParsedKeyId | null {
-  if (typeof kid !== 'string') {
-    return null;
-  }
+  if (typeof kid !== 'string') return null;
   const match = KID_REGEX.exec(kid);
-  if (!match) {
-    return null;
-  }
-  return {
-    kid,
-    aud: match[1]!,
-    unit: match[2]!,
-    epoch: match[3]!,
-  };
-}
-
-export function decomposeCredits(
-  totalCredits: number,
-  denominations: readonly MintDenomination[],
-): MintDenomination[] {
-  if (!Number.isInteger(totalCredits) || totalCredits < 0) {
-    throw new Error(`Credit total must be a non-negative integer, received ${totalCredits}`);
-  }
-  if (totalCredits === 0) {
-    return [];
-  }
-
-  const sorted = [...denominations]
-    .filter((d) => Number.isInteger(d.credits) && d.credits > 0)
-    .sort((a, b) => b.credits - a.credits);
-
-  if (sorted.length === 0) {
-    throw new Error('No positive mint denominations configured');
-  }
-
-  const result: MintDenomination[] = [];
-  let remaining = totalCredits;
-
-  for (const denom of sorted) {
-    while (remaining >= denom.credits) {
-      result.push(denom);
-      remaining -= denom.credits;
-    }
-  }
-
-  if (remaining !== 0) {
-    throw new Error(`Cannot decompose ${totalCredits} credits cleanly with configured denominations`);
-  }
-
-  return result;
-}
-
-/**
- * Selects the fewest / tightest universal `mint` tokens covering `targetCredits`.
- * Prefers exact subsets (zero change) up to bounded DP threshold before falling back
- * to minimal overshoot.
- */
-export function selectMintInputs<T extends BlindToken>(
-  tokens: readonly T[],
-  targetCredits: number,
-  denominations: readonly MintDenomination[],
-): T[] {
-  if (!Number.isInteger(targetCredits) || targetCredits < 0) {
-    throw new Error(`Target credits must be a non-negative integer, received ${targetCredits}`);
-  }
-  if (targetCredits === 0) {
-    return [];
-  }
-
-  const creditsByUnit = new Map(denominations.map((d) => [d.unit, d.credits]));
-  const priced = tokens
-    .map((token) => {
-      const parsed = parseKeyId(token.kid);
-      const credits = parsed?.aud === 'mint' ? (creditsByUnit.get(parsed.unit) ?? 0) : 0;
-      return { token, credits };
-    })
-    .filter((item) => Number.isInteger(item.credits) && item.credits > 0);
-
-  const totalAvailable = priced.reduce((sum, item) => sum + item.credits, 0);
-  if (totalAvailable < targetCredits) {
-    throw new InsufficientCreditsError(targetCredits, totalAvailable);
-  }
-
-  // Exact single-token match first.
-  const exactSingle = priced.find((item) => item.credits === targetCredits);
-  if (exactSingle) {
-    return [exactSingle.token];
-  }
-
-  // Sort descending so fewer large tokens are preferred for equal sums.
-  const sortedDesc = [...priced].sort((a, b) => b.credits - a.credits);
-
-  if (targetCredits <= 512) {
-    // DP tracking the minimum token count to reach each exact sum <= targetCredits.
-    const counts = new Array<number>(targetCredits + 1).fill(Infinity);
-    const prevSum = new Array<number>(targetCredits + 1).fill(-1);
-    const chosenIdx = new Array<number>(targetCredits + 1).fill(-1);
-    counts[0] = 0;
-
-    for (let i = 0; i < sortedDesc.length; i += 1) {
-      const weight = sortedDesc[i]!.credits;
-      if (weight > targetCredits) continue;
-      for (let sum = targetCredits; sum >= weight; sum -= 1) {
-        const candidateCount = counts[sum - weight]! + 1;
-        if (candidateCount < counts[sum]!) {
-          counts[sum] = candidateCount;
-          prevSum[sum] = sum - weight;
-          chosenIdx[sum] = i;
-        }
-      }
-    }
-
-    if (Number.isFinite(counts[targetCredits]!) && counts[targetCredits]! <= MAX_EXCHANGE_INPUTS) {
-      const exact: T[] = [];
-      let cur = targetCredits;
-      while (cur > 0) {
-        const idx = chosenIdx[cur]!;
-        exact.push(sortedDesc[idx]!.token);
-        cur = prevSum[cur]!;
-      }
-      return exact;
-    }
-  }
-
-  // Fallback 1: smallest single token strictly greater than targetCredits (only 1 input + clean change).
-  const singleLarger = [...priced]
-    .filter((item) => item.credits > targetCredits)
-    .sort((a, b) => a.credits - b.credits)[0];
-
-  // Fallback 2: greedy descending cover (minimizes input token count when target exceeds any single note).
-  const greedy: T[] = [];
-  let accumulated = 0;
-  for (const item of sortedDesc) {
-    greedy.push(item.token);
-    accumulated += item.credits;
-    if (accumulated >= targetCredits) {
-      break;
-    }
-  }
-
-  const chosen = singleLarger && greedy.length > 1 ? [singleLarger.token] : greedy;
-  if (chosen.length > MAX_EXCHANGE_INPUTS) {
-    throw new Error(
-      `Need ${chosen.length} small tokens to cover ${targetCredits} credits (max ${MAX_EXCHANGE_INPUTS}); refresh credits to consolidate denominations`,
-    );
-  }
-  return chosen;
+  return match ? { kid, aud: match[1]!, unit: match[2]!, epoch: match[3]! } : null;
 }
 
 export async function importPublicIssuerKey(jwk: BlindIssuerJwk): Promise<CryptoKey> {
   return crypto.subtle.importKey(
     'jwk',
-    {
-      kty: jwk.kty,
-      n: jwk.n,
-      e: jwk.e,
-      alg: jwk.alg,
-      ext: true,
-    },
+    { kty: jwk.kty, n: jwk.n, e: jwk.e, alg: jwk.alg, ext: true },
     { name: 'RSA-PSS', hash: 'SHA-384' },
     true,
     ['verify'],
@@ -511,25 +360,14 @@ export async function createBlindedToken(
   publicKey: CryptoKey,
   kid: string,
 ): Promise<{ state: PreparedBlindState; request: BlindedRequestItem }> {
-  if (!parseKeyId(kid)) {
-    throw new Error(`Invalid key ID: ${kid}`);
-  }
+  if (!parseKeyId(kid)) throw new Error(`Invalid key ID: ${kid}`);
   const suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
   const raw = crypto.getRandomValues(new Uint8Array(RAW_TOKEN_BYTES));
   const preparedMsg = suite.prepare(raw);
   const { blindedMsg, inv } = await suite.blind(publicKey, preparedMsg);
-
   return {
-    state: {
-      kid,
-      preparedMsg,
-      blindedMsg,
-      inv,
-    },
-    request: {
-      kid,
-      blindedMsg: toBase64Url(blindedMsg),
-    },
+    state: { kid, preparedMsg, blindedMsg, inv },
+    request: { kid, blindedMsg: toBase64Url(blindedMsg) },
   };
 }
 
@@ -544,11 +382,7 @@ export async function finalizeBlindToken(
   }
   const suite = RSABSSA.SHA384.PSS.Randomized({ supportsRSARAW: false });
   const sig = await suite.finalize(publicKey, state.preparedMsg, blindSig, state.inv);
-  return {
-    kid: state.kid,
-    msg: toBase64Url(state.preparedMsg),
-    sig: toBase64Url(sig),
-  };
+  return { kid: state.kid, msg: toBase64Url(state.preparedMsg), sig: toBase64Url(sig) };
 }
 
 function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -581,311 +415,234 @@ async function readErrorPayload(res: Response, signal?: AbortSignal): Promise<{ 
 }
 
 export async function fetchMintConfig(
-  mintUrl: string = DEFAULT_MINT_URL,
-  fetchFn: typeof fetch = fetch,
-  signal?: AbortSignal,
+  options?: { fetchFn?: typeof fetch; signal?: AbortSignal },
 ): Promise<MintConfigDocument> {
-  const validatedMintUrl = validateBlindTokenServiceUrl(mintUrl, 'Mint URL');
+  const fetchFn = options?.fetchFn ?? fetch;
+  const signal = options?.signal;
   const res = await raceAbort(
-    signal ? fetchFn(`${validatedMintUrl}/.well-known/mint-config.json`, { signal }) : fetchFn(`${validatedMintUrl}/.well-known/mint-config.json`),
+    signal
+      ? fetchFn(`${DEFAULT_MINT_URL}/.well-known/mint-config.json`, { signal })
+      : fetchFn(`${DEFAULT_MINT_URL}/.well-known/mint-config.json`),
     signal,
   );
   if (!res.ok) {
     const err = await readErrorPayload(res, signal);
-    throw new BlindTokenHttpError(
-      `Failed to fetch mint config (${res.status}): ${err.detail}`,
-      { status: res.status, code: err.code, detail: err.detail },
-    );
+    throw new BlindTokenHttpError(`Failed to fetch mint config (${res.status}): ${err.detail}`, {
+      status: res.status, code: err.code, detail: err.detail,
+    });
   }
-  return (await raceAbort(res.json(), signal)) as MintConfigDocument;
+  const config = (await raceAbort(res.json(), signal)) as Partial<MintConfigDocument>;
+  if (config?.version !== 2 || !Array.isArray(config.keys) || typeof config.currentEpoch !== 'string') {
+    throw new Error('Mint config is invalid or unsupported (expected version 2).');
+  }
+  return config as MintConfigDocument;
 }
 
-export async function previewInvite(params: {
-  mintUrl?: string;
-  inviteCode: string;
-  fetchFn?: typeof fetch;
-}): Promise<InvitePreview> {
-  const fetchFn = params.fetchFn ?? fetch;
-  const mintUrl = resolveMintUrl(undefined, params.mintUrl);
-  const res = await fetchFn(`${mintUrl}/v1/invites/info`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ inviteCode: params.inviteCode.trim() }),
-  });
-  if (!res.ok) {
-    const err = await readErrorPayload(res);
-    throw new BlindTokenHttpError(
-      `Invite check failed (${res.status}): ${err.detail}`,
-      { status: res.status, code: err.code, detail: err.detail },
-    );
-  }
-  return (await res.json()) as InvitePreview;
-}
-
-interface PreparedSlot {
-  state: PreparedBlindState;
-  request: BlindedRequestItem;
-  publicKey: CryptoKey;
-}
-
-function findActiveKey(
-  config: MintConfigDocument,
-  aud: string,
-  unit: string,
-  epoch: string,
-): BlindIssuerJwk {
-  const kid = formatKeyId(aud, unit, epoch);
-  const jwk = config.keys.find((entry) => entry.kid === kid && entry.active);
-  if (!jwk) {
-    throw new Error(`Mint config does not contain an active signing key for ${kid}`);
-  }
-  return jwk;
-}
-
-async function prepareOutputs(
-  specs: ReadonlyArray<{ aud: string; unit: string }>,
-  config: MintConfigDocument,
-): Promise<PreparedSlot[]> {
-  const keyCache = new Map<string, CryptoKey>();
-  const slots: PreparedSlot[] = [];
-
-  for (const spec of specs) {
-    const kid = formatKeyId(spec.aud, spec.unit, config.currentEpoch);
-    let publicKey = keyCache.get(kid);
-    if (!publicKey) {
-      const jwk = findActiveKey(config, spec.aud, spec.unit, config.currentEpoch);
-      publicKey = await importPublicIssuerKey(jwk);
-      keyCache.set(kid, publicKey);
-    }
-    const { state, request } = await createBlindedToken(publicKey, kid);
-    slots.push({ state, request, publicKey });
-  }
-
-  return slots;
-}
-
-async function finalizeSlots(
-  slots: readonly PreparedSlot[],
-  signatures: readonly BlindSignatureItem[],
-): Promise<BlindToken[]> {
-  if (signatures.length !== slots.length) {
-    throw new Error(`Expected ${slots.length} blind signatures, received ${signatures.length}`);
-  }
-
-  const tokens: BlindToken[] = [];
-  for (let i = 0; i < slots.length; i += 1) {
-    const slot = slots[i]!;
-    const sigItem = signatures[i]!;
-    if (sigItem.kid !== slot.state.kid) {
-      throw new Error(`Signature kid mismatch at index ${i}: expected ${slot.state.kid}, got ${sigItem.kid}`);
-    }
-    tokens.push(await finalizeBlindToken(slot.publicKey, slot.state, sigItem.blindSig));
-  }
-  return tokens;
-}
-
-function resolveUnitCredits(config: MintConfigDocument, aud: string, unit: string): number {
-  if (aud === 'mint') {
-    const denom = config.mintDenominations.find((d) => d.unit === unit);
-    if (!denom) {
-      throw new Error(`Unknown mint denomination unit: ${unit}`);
-    }
-    return denom.credits;
-  }
-  const tariff = config.tariffs.find((t) => t.aud === aud && t.unit === unit);
-  if (!tariff) {
-    throw new Error(`Unknown service tariff: ${aud}:${unit}`);
-  }
-  return tariff.credits;
-}
-
-export async function claimInvite(params: {
-  mintUrl?: string;
-  inviteCode: string;
-  credits?: number;
-  config?: MintConfigDocument;
-  fetchFn?: typeof fetch;
-}): Promise<{ tokens: BlindToken[]; credits: number; config: MintConfigDocument }> {
-  const fetchFn = params.fetchFn ?? fetch;
-  const mintUrl = resolveMintUrl(undefined, params.mintUrl);
-  const inviteCode = params.inviteCode.trim();
-  const config = params.config ?? (await fetchMintConfig(mintUrl, fetchFn));
-
-  let credits = params.credits;
-  if (credits === undefined) {
-    const preview = await previewInvite({ mintUrl, inviteCode, fetchFn });
-    if (!preview.valid || preview.remainingUses <= 0) {
-      throw new Error('Invite is invalid, exhausted, or expired');
-    }
-    credits = preview.credits;
-  }
-
-  const denominations = decomposeCredits(credits, config.mintDenominations);
-  const slots = await prepareOutputs(
-    denominations.map((denom) => ({ aud: 'mint', unit: denom.unit })),
-    config,
-  );
-
-  const res = await fetchFn(`${mintUrl}/v1/invites/redeem`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      inviteCode,
-      outputs: slots.map((s) => s.request),
-    }),
-  });
-  if (!res.ok) {
-    const err = await readErrorPayload(res);
-    throw new BlindTokenHttpError(
-      `Invite redemption failed (${res.status}): ${err.detail}`,
-      { status: res.status, code: err.code, detail: err.detail },
-    );
-  }
-
-  const body = (await res.json()) as { signatures: BlindSignatureItem[] };
-  const tokens = await finalizeSlots(slots, body.signatures);
-  return { tokens, credits, config };
-}
-
-export async function exchangeTokens(params: {
-  mintUrl?: string;
-  inputs: readonly BlindToken[];
-  targetOutputs?: readonly ExchangeTargetRequest[];
-  config?: MintConfigDocument;
-  fetchFn?: typeof fetch;
-  signal?: AbortSignal;
-}): Promise<{ tokens: BlindToken[]; change: BlindToken[]; config: MintConfigDocument }> {
-  if (params.inputs.length === 0) {
-    throw new Error('exchangeTokens requires at least one input token');
-  }
-  if (params.inputs.length > MAX_EXCHANGE_INPUTS) {
-    throw new Error(
-      `exchangeTokens accepts at most ${MAX_EXCHANGE_INPUTS} input tokens per swap, received ${params.inputs.length}`,
-    );
-  }
-
-  const fetchFn = params.fetchFn ?? fetch;
-  const mintUrl = resolveMintUrl(undefined, params.mintUrl);
-  const config = params.config ?? (await fetchMintConfig(mintUrl, fetchFn, params.signal));
-
-  let inputCredits = 0;
-  for (const input of params.inputs) {
-    const parsed = parseKeyId(input.kid);
-    if (!parsed || parsed.aud !== 'mint') {
-      throw new Error(`Exchange input must be a universal mint token, received ${input.kid}`);
-    }
-    inputCredits += resolveUnitCredits(config, 'mint', parsed.unit);
-  }
-
-  const targetSpecs: Array<{ aud: string; unit: string }> = [];
-  const nonMintAudiences = new Set<string>();
-  let targetCredits = 0;
-
-  for (const target of params.targetOutputs ?? []) {
-    const count = target.count ?? 1;
-    if (!Number.isInteger(count) || count <= 0) {
-      throw new Error(`Target output count must be a positive integer, received ${count}`);
-    }
-    if (target.aud !== 'mint') {
-      nonMintAudiences.add(target.aud);
-    }
-    const unitCredits = resolveUnitCredits(config, target.aud, target.unit);
-    targetCredits += unitCredits * count;
-    for (let i = 0; i < count; i += 1) {
-      targetSpecs.push({ aud: target.aud, unit: target.unit });
-    }
-  }
-
-  if (nonMintAudiences.size > 1) {
-    throw new Error(
-      'exchangeTokens allows at most one target service audience per swap to prevent cross-service correlation',
-    );
-  }
-
-  const changeCredits = inputCredits - targetCredits;
-  if (changeCredits < 0) {
-    throw new Error(`Insufficient input credits (${inputCredits}) for requested outputs (${targetCredits})`);
-  }
-
-  const changeSpecs = decomposeCredits(changeCredits, config.mintDenominations).map((d) => ({
-    aud: 'mint',
-    unit: d.unit,
-  }));
-
-  const targetSlots = await prepareOutputs(targetSpecs, config);
-  const changeSlots = await prepareOutputs(changeSpecs, config);
-  const allSlots = [...targetSlots, ...changeSlots];
-
-  if (allSlots.length === 0) {
-    throw new Error('exchangeTokens requires at least one requested output or change output');
-  }
-
+export async function checkInviteCode(
+  code: string,
+  options?: { fetchFn?: typeof fetch; signal?: AbortSignal },
+): Promise<InviteCheckResponse> {
+  const trimmed = code.trim();
+  const fetchFn = options?.fetchFn ?? fetch;
+  const signal = options?.signal;
   const res = await raceAbort(
-    fetchFn(`${mintUrl}/v1/exchange`, {
+    fetchFn(`${DEFAULT_MINT_URL}/v1/invites/check`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        inputs: params.inputs,
-        outputs: allSlots.map((s) => s.request),
-      }),
-      ...(params.signal ? { signal: params.signal } : {}),
+      body: JSON.stringify({ code: trimmed }),
+      ...(signal ? { signal } : {}),
     }),
-    params.signal,
+    signal,
   );
   if (!res.ok) {
-    const err = await readErrorPayload(res, params.signal);
-    throw new BlindTokenHttpError(
-      `Token exchange failed (${res.status}): ${err.detail}`,
-      { status: res.status, code: err.code, detail: err.detail },
-    );
+    const err = await readErrorPayload(res, signal);
+    throw new BlindTokenHttpError(`Invite check failed (${res.status}): ${err.detail}`, {
+      status: res.status, code: err.code, detail: err.detail,
+    });
   }
-
-  const body = (await raceAbort(res.json(), params.signal)) as { signatures: BlindSignatureItem[] };
-  const allTokens = await finalizeSlots(allSlots, body.signatures);
-
-  return {
-    tokens: allTokens.slice(0, targetSlots.length),
-    change: allTokens.slice(targetSlots.length),
-    config,
-  };
+  const body = (await raceAbort(res.json(), signal)) as InviteCheckResponse;
+  return { ...body, checkedCode: trimmed };
 }
 
-/**
- * Selects the highest-capacity storage lease unit supported by both the DWN endpoint
- * and an active key+tariff on the mint.
- */
-export function chooseStorageUnit(
-  config: MintConfigDocument,
-  descriptor: ServerBlindTokenDescriptor,
-): { tariff: TariffEntry; unitSpec: StorageLeaseUnitSpec } {
-  const candidates = descriptor.units
-    .map((unitSpec) => {
-      const tariff = config.tariffs.find(
-        (t) => t.aud === descriptor.audience && t.unit === unitSpec.unit,
-      );
-      if (!tariff) {
-        return undefined;
-      }
-      const hasActiveKey = config.keys.some(
-        (k) =>
-          k.aud === descriptor.audience &&
-          k.unit === unitSpec.unit &&
-          k.epoch === config.currentEpoch &&
-          k.active,
-      );
-      if (!hasActiveKey) {
-        return undefined;
-      }
-      return { tariff, unitSpec };
-    })
-    .filter((entry): entry is { tariff: TariffEntry; unitSpec: StorageLeaseUnitSpec } => Boolean(entry))
-    .sort((a, b) => b.unitSpec.bytes - a.unitSpec.bytes);
-
-  const selected = candidates[0];
-  if (!selected) {
-    throw new UnsupportedStorageTariffError(descriptor.audience);
+export async function previewStorageHandoff(
+  handoffId: string,
+  options?: { fetchFn?: typeof fetch; signal?: AbortSignal },
+): Promise<StorageHandoffPreview> {
+  const trimmed = handoffId.trim();
+  const fetchFn = options?.fetchFn ?? fetch;
+  const signal = options?.signal;
+  const res = await raceAbort(
+    fetchFn(`${DEFAULT_MINT_URL}/v1/handoff/${encodeURIComponent(trimmed)}`, {
+      ...(signal ? { signal } : {}),
+    }),
+    signal,
+  );
+  if (!res.ok) {
+    const err = await readErrorPayload(res, signal);
+    throw new BlindTokenHttpError(`Storage handoff preview failed (${res.status}): ${err.detail}`, {
+      status: res.status, code: err.code, detail: err.detail,
+    });
   }
-  return selected;
+  const body = (await raceAbort(res.json(), signal)) as Partial<StorageHandoffPreview>;
+  if (body?.valid !== true || body.scope !== 'storage' || !Array.isArray(body.grants) || body.grants.length === 0) {
+    throw new Error('Storage handoff response is invalid.');
+  }
+  return body as StorageHandoffPreview;
+}
+
+async function getIssuerKey(
+  config: MintConfigDocument, kid: string, activeOnly: boolean, cache: Map<string, CryptoKey>,
+): Promise<CryptoKey> {
+  const cached = cache.get(kid);
+  if (cached) return cached;
+  const jwk = config.keys.find((entry) => entry.kid === kid && (!activeOnly || entry.active));
+  if (!jwk) throw new Error(`Mint config does not contain ${activeOnly ? 'an active' : 'a'} signing key for ${kid}`);
+  const key = await importPublicIssuerKey(jwk);
+  cache.set(kid, key);
+  return key;
+}
+
+export async function redeemStorageGrantFromMint(
+  params: ({ code: string } | { handoffId: string }) & {
+    grants?: readonly InviteGrantSpec[];
+    requestId?: string;
+    prepared?: readonly SerializedPreparedBlindState[];
+    onPrepared?: (prepared: SerializedPreparedBlindState[], requestId: string) => Promise<void>;
+    onRedeemHttpError?: (err: BlindTokenHttpError) => Promise<void>;
+    config?: MintConfigDocument;
+    fetchFn?: typeof fetch;
+    signal?: AbortSignal;
+  },
+): Promise<{ tokens: BlindToken[]; epoch: string; grants: InviteGrantSpec[]; config: MintConfigDocument }> {
+  const fetchFn = params.fetchFn ?? fetch;
+  const signal = params.signal;
+  const keyCache = new Map<string, CryptoKey>();
+  let config = params.config;
+  let grants: InviteGrantSpec[] | undefined;
+  let prepared: SerializedPreparedBlindState[];
+  const requestId = params.requestId ?? crypto.randomUUID();
+
+  if (params.prepared?.length) {
+    prepared = [...params.prepared];
+  } else {
+    config ??= await fetchMintConfig({ fetchFn, signal });
+    if (params.grants?.length) grants = [...params.grants];
+    else if ('handoffId' in params) grants = (await previewStorageHandoff(params.handoffId, { fetchFn, signal })).grants;
+    else {
+      const checked = await checkInviteCode(params.code, { fetchFn, signal });
+      const s = checked.scopes?.storage;
+      if (!checked.valid || !s || s.remainingUses <= 0 || s.grants.length === 0) {
+        throw new Error('This storage invite code is invalid, already used, or expired.');
+      }
+      grants = s.grants;
+    }
+    prepared = [];
+    for (const grant of grants) {
+      if (!Number.isInteger(grant.count) || grant.count <= 0) throw new Error(`Invalid storage grant count for ${grant.aud}:${grant.unit}`);
+      const kid = formatKeyId(grant.aud, grant.unit, config.currentEpoch);
+      const publicKey = await getIssuerKey(config, kid, true, keyCache);
+      for (let i = 0; i < grant.count; i += 1) {
+        const { state, request } = await createBlindedToken(publicKey, kid);
+        prepared.push({ kid, preparedMsg: toBase64Url(state.preparedMsg), blindedMsg: request.blindedMsg, inv: toBase64Url(state.inv) });
+      }
+    }
+    if (prepared.length === 0) throw new Error('No storage grants available to redeem.');
+    await params.onPrepared?.(prepared, requestId);
+  }
+
+  const outputs = prepared.map(({ kid, blindedMsg }) => ({ kid, blindedMsg }));
+  const payload = 'handoffId' in params
+    ? { handoffId: params.handoffId.trim(), scope: 'storage' as const, outputs, requestId }
+    : { code: params.code.trim(), scope: 'storage' as const, outputs, requestId };
+
+  const res = await raceAbort(
+    fetchFn(`${DEFAULT_MINT_URL}/v1/invites/redeem`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload), ...(signal ? { signal } : {}),
+    }),
+    signal,
+  );
+  if (!res.ok) {
+    const err = await readErrorPayload(res, signal);
+    const httpErr = new BlindTokenHttpError(`Storage grant redemption failed (${res.status}): ${err.detail}`, {
+      status: res.status, code: err.code, detail: err.detail,
+    });
+    await params.onRedeemHttpError?.(httpErr);
+    throw httpErr;
+  }
+
+  const body = (await raceAbort(res.json(), signal)) as { epoch?: string; signatures: BlindSignatureItem[] };
+  if (!Array.isArray(body.signatures) || body.signatures.length !== prepared.length) {
+    throw new Error(`Expected ${prepared.length} blind signatures, received ${body.signatures?.length ?? 0}`);
+  }
+  const resolvedConfig = config ?? (await fetchMintConfig({ fetchFn, signal }));
+  const grantMap = new Map<string, InviteGrantSpec>();
+  const tokens: BlindToken[] = [];
+  for (let i = 0; i < prepared.length; i += 1) {
+    const item = prepared[i]!;
+    const sigItem = body.signatures[i]!;
+    if (sigItem.kid !== item.kid) throw new Error(`Signature kid mismatch at index ${i}: expected ${item.kid}, got ${sigItem.kid}`);
+    const p = parseKeyId(item.kid);
+    if (p) grantMap.set(`${p.aud}:${p.unit}`, { aud: p.aud, unit: p.unit, count: (grantMap.get(`${p.aud}:${p.unit}`)?.count ?? 0) + 1 });
+    const publicKey = await getIssuerKey(resolvedConfig, item.kid, false, keyCache);
+    tokens.push(await finalizeBlindToken(publicKey, {
+      kid: item.kid, preparedMsg: fromBase64Url(item.preparedMsg),
+      blindedMsg: fromBase64Url(item.blindedMsg), inv: fromBase64Url(item.inv),
+    }, sigItem.blindSig));
+  }
+  return { tokens, epoch: body.epoch ?? resolvedConfig.currentEpoch, grants: grants ?? [...grantMap.values()], config: resolvedConfig };
+}
+
+export function doesStorageGrantsCoverAudiences(
+  grants: readonly InviteGrantSpec[],
+  requiredAudiences?: readonly string[],
+): boolean {
+  if (!requiredAudiences || requiredAudiences.length === 0) return grants.length > 0;
+  return requiredAudiences.every((aud) =>
+    grants.some((g) => g.aud === aud && g.unit === STORAGE_UNIT_PRIMARY && g.count > 0),
+  );
+}
+
+export function isMatchingValidInviteCheck(
+  preview: InviteCheckResponse | null | undefined,
+  code: string,
+  requiredAudiences?: readonly string[],
+): boolean {
+  const trimmed = code.trim();
+  const storage = preview?.scopes?.storage;
+  if (!trimmed || !preview?.valid || !storage || storage.remainingUses <= 0 || preview.checkedCode !== trimmed) {
+    return false;
+  }
+  return doesStorageGrantsCoverAudiences(storage.grants, requiredAudiences);
+}
+
+export async function validateStorageInviteCode(params: {
+  code: string;
+  requiredAudiences?: readonly string[];
+  cachedPreview?: InviteCheckResponse | null;
+  fetchFn?: typeof fetch;
+  signal?: AbortSignal;
+}): Promise<{ code: string; preview: InviteCheckResponse }> {
+  const trimmed = params.code.trim();
+  if (!trimmed) throw new Error('Enter an Enbox Cloud storage invite code first.');
+  if (isMatchingValidInviteCheck(params.cachedPreview, trimmed, params.requiredAudiences)) {
+    return { code: trimmed, preview: params.cachedPreview! };
+  }
+  const preview = await checkInviteCode(trimmed, { fetchFn: params.fetchFn, signal: params.signal });
+  const storage = preview.scopes?.storage;
+  if (!preview.valid || !storage || storage.remainingUses <= 0 || storage.grants.length === 0) {
+    throw new Error('This storage invite code is invalid, already used, or expired.');
+  }
+  if (!doesStorageGrantsCoverAudiences(storage.grants, params.requiredAudiences)) {
+    throw new Error('This invite code does not include storage for all selected cloud DWN nodes.');
+  }
+  return { code: trimmed, preview };
+}
+
+export function formatStorageGrantsSummary(grants: readonly InviteGrantSpec[]): string {
+  if (grants.some((g) => g.unit === STORAGE_UNIT_PRIMARY)) return '1 GB cloud storage for 1 year';
+  if (grants.some((g) => g.unit === STORAGE_UNIT_AGENT)) return '50 MB sync storage for 1 year';
+  return 'Cloud storage';
 }
 
 export interface EndpointBlindTokenInfo {
@@ -898,43 +655,34 @@ const INFO_CACHE_TTL_MS = 60_000;
 const endpointInfoCache = new Map<string, { fetchedAt: number; info: EndpointBlindTokenInfo }>();
 
 export function clearEndpointBlindTokenCache(endpoint?: string): void {
-  if (endpoint) {
-    endpointInfoCache.delete(normalizeBaseUrl(endpoint));
-  } else {
-    endpointInfoCache.clear();
-  }
+  if (endpoint) endpointInfoCache.delete(normalizeBaseUrl(endpoint));
+  else endpointInfoCache.clear();
 }
 
-/**
- * Reads `GET <endpoint>/info` directly so `blindToken` is preserved even when
- * `@enbox/dwn-clients`'s `ServerInfo` mapper omits extension fields.
- */
 export async function fetchEndpointBlindTokenInfo(
   endpoint: string,
-  options?: { fetchFn?: typeof fetch; forceRefresh?: boolean; nowMs?: number },
+  options?: { fetchFn?: typeof fetch; forceRefresh?: boolean; nowMs?: number; signal?: AbortSignal },
 ): Promise<EndpointBlindTokenInfo> {
   const normalized = validateBlindTokenServiceUrl(endpoint, 'DWN endpoint');
   const nowMs = options?.nowMs ?? Date.now();
-  const useCache = !options?.fetchFn && !options?.forceRefresh;
-
-  if (useCache) {
+  if (!options?.fetchFn && !options?.forceRefresh) {
     const cached = endpointInfoCache.get(normalized);
-    if (cached && nowMs - cached.fetchedAt < INFO_CACHE_TTL_MS) {
-      return cached.info;
-    }
+    if (cached && nowMs - cached.fetchedAt < INFO_CACHE_TTL_MS) return cached.info;
   }
 
   const fetchFn = options?.fetchFn ?? fetch;
-  const res = await fetchFn(`${normalized}/info`);
+  const res = await raceAbort(
+    options?.signal ? fetchFn(`${normalized}/info`, { signal: options.signal }) : fetchFn(`${normalized}/info`),
+    options?.signal,
+  );
   if (!res.ok) {
-    const err = await readErrorPayload(res);
-    throw new BlindTokenHttpError(
-      `Failed to fetch server info (${res.status}): ${err.detail}`,
-      { status: res.status, code: err.code, detail: err.detail },
-    );
+    const err = await readErrorPayload(res, options?.signal);
+    throw new BlindTokenHttpError(`Failed to fetch server info (${res.status}): ${err.detail}`, {
+      status: res.status, code: err.code, detail: err.detail,
+    });
   }
 
-  const body = (await res.json()) as {
+  const body = (await raceAbort(res.json(), options?.signal)) as {
     registrationRequirements?: unknown;
     blindToken?: ServerBlindTokenDescriptor;
   };
@@ -945,11 +693,7 @@ export async function fetchEndpointBlindTokenInfo(
       : [],
     blindToken: body.blindToken,
   };
-
-  if (!options?.fetchFn) {
-    endpointInfoCache.set(normalized, { fetchedAt: nowMs, info });
-  }
-
+  if (!options?.fetchFn) endpointInfoCache.set(normalized, { fetchedAt: nowMs, info });
   return info;
 }
 
@@ -960,28 +704,22 @@ export async function postBlindTokenRegistration(params: {
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
 }): Promise<DwnRegistrationBlindTokenResult> {
-  const registrationUrl = validateBlindTokenServiceUrl(params.registrationUrl, 'registrationUrl', {
-    allowQuery: true,
-  });
+  const registrationUrl = validateBlindTokenServiceUrl(params.registrationUrl, 'registrationUrl', { allowQuery: true });
   const fetchFn = params.fetchFn ?? fetch;
   const res = await raceAbort(
     fetchFn(registrationUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        registrationData: { did: params.did },
-        blindTokens: params.blindTokens,
-      }),
+      body: JSON.stringify({ registrationData: { did: params.did }, blindTokens: params.blindTokens }),
       ...(params.signal ? { signal: params.signal } : {}),
     }),
     params.signal,
   );
   if (!res.ok) {
     const err = await readErrorPayload(res, params.signal);
-    throw new BlindTokenHttpError(
-      `DWN blind-token registration failed (${res.status}): ${err.detail}`,
-      { status: res.status, code: err.code, detail: err.detail },
-    );
+    throw new BlindTokenHttpError(`DWN blind-token registration failed (${res.status}): ${err.detail}`, {
+      status: res.status, code: err.code, detail: err.detail,
+    });
   }
   return (await raceAbort(res.json(), params.signal)) as DwnRegistrationBlindTokenResult;
 }
@@ -991,9 +729,7 @@ async function resolveDidSigner(agent: DidPopAgentLike, didUri: string): Promise
     return agent.agentDid.getSigner();
   }
   const identity = await agent.identity?.get?.({ didUri });
-  if (typeof identity?.did?.getSigner === 'function') {
-    return identity.did.getSigner();
-  }
+  if (typeof identity?.did?.getSigner === 'function') return identity.did.getSigner();
   throw new Error(`No signing key available for DID ${didUri}`);
 }
 
@@ -1006,45 +742,28 @@ export async function buildDidPopHeader(params: {
   lifetimeSeconds?: number;
   nowMs?: number;
 }): Promise<string> {
-  const signer =
-    params.signer ??
-    (params.agent ? await resolveDidSigner(params.agent, params.didUri) : undefined);
-  if (!signer) {
-    throw new Error(`No signer or agent provided for DID ${params.didUri}`);
-  }
+  const signer = params.signer ?? (params.agent ? await resolveDidSigner(params.agent, params.didUri) : undefined);
+  if (!signer) throw new Error(`No signer or agent provided for DID ${params.didUri}`);
 
   const rawKeyId = signer.keyId || '';
   const kid = rawKeyId.startsWith('#')
     ? `${params.didUri}${rawKeyId}`
-    : rawKeyId.includes('#')
-      ? rawKeyId
-      : `${params.didUri}#${rawKeyId || '0'}`;
+    : rawKeyId.includes('#') ? rawKeyId : `${params.didUri}#${rawKeyId || '0'}`;
 
   const encoder = new TextEncoder();
-  const headerB64 = toBase64Url(
-    encoder.encode(
-      JSON.stringify({
-        alg: signer.algorithm || 'EdDSA',
-        kid,
-        typ: 'dwn-pop+jwt',
-      }),
-    ),
-  );
-
+  const headerB64 = toBase64Url(encoder.encode(JSON.stringify({
+    alg: signer.algorithm || 'EdDSA', kid, typ: 'dwn-pop+jwt',
+  })));
   const iat = Math.floor((params.nowMs ?? Date.now()) / 1000);
   const ttl = Math.min(300, Math.max(1, params.lifetimeSeconds ?? 120));
-  const payloadB64 = toBase64Url(
-    encoder.encode(
-      JSON.stringify({
-        iss: params.didUri,
-        sub: params.didUri,
-        aud: normalizeBaseUrl(params.audience),
-        scope: params.scope ?? 'registration.quota',
-        iat,
-        exp: iat + ttl,
-      }),
-    ),
-  );
+  const payloadB64 = toBase64Url(encoder.encode(JSON.stringify({
+    iss: params.didUri,
+    sub: params.didUri,
+    aud: normalizeBaseUrl(params.audience),
+    scope: params.scope ?? 'registration.quota',
+    iat,
+    exp: iat + ttl,
+  })));
 
   const signingInput = `${headerB64}.${payloadB64}`;
   const sig = await signer.sign({ data: encoder.encode(signingInput) });
@@ -1063,12 +782,7 @@ export async function fetchEndpointQuota(params: {
 }): Promise<DwnQuotaResponse> {
   const fetchFn = params.fetchFn ?? fetch;
   const endpoint = validateBlindTokenServiceUrl(params.endpoint, 'DWN endpoint');
-  const url = resolveSameOriginEndpointUrl(
-    endpoint,
-    params.quotaUrl,
-    '/registration/quota',
-    'quotaUrl',
-  );
+  const url = resolveSameOriginEndpointUrl(endpoint, params.quotaUrl, '/registration/quota', 'quotaUrl');
   const authHeader = await buildDidPopHeader({
     didUri: params.didUri,
     audience: endpoint,
@@ -1088,10 +802,9 @@ export async function fetchEndpointQuota(params: {
   );
   if (!res.ok) {
     const err = await readErrorPayload(res, params.signal);
-    throw new BlindTokenHttpError(
-      `Failed to fetch storage quota (${res.status}): ${err.detail}`,
-      { status: res.status, code: err.code, detail: err.detail },
-    );
+    throw new BlindTokenHttpError(`Failed to fetch storage quota (${res.status}): ${err.detail}`, {
+      status: res.status, code: err.code, detail: err.detail,
+    });
   }
   return (await raceAbort(res.json(), params.signal)) as DwnQuotaResponse;
 }

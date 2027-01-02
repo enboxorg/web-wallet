@@ -26,7 +26,7 @@ import {
   planOriginGrantInheritance,
 } from '../cross-device-grants';
 
-const BRIAND_URI = 'https://briand.app/modules/briand/v1';
+const CHAT_URI = 'https://chat.example/modules/chat/v1';
 const PLACES_URI = 'https://enbox.id/modules/places/v1';
 const NOTES_URI = 'https://enbox.id/modules/notes/v1';
 
@@ -87,8 +87,8 @@ function makeGrant(params: {
       id        : `session-${params.grantee}`,
       createdAt : params.createdAt ?? '2026-11-20T00:00:00.000Z',
       expiresAt : params.expiresAt ?? '2999-01-01T00:00:00.000Z',
-      appName   : 'Briand',
-      origin    : params.origin ?? 'https://briand.app',
+      appName   : 'ChatApp',
+      origin    : params.origin ?? 'https://chat.example',
       transport : params.transport ?? 'postMessage',
     },
     revoke: vi.fn(),
@@ -106,17 +106,17 @@ describe('cross-device-grants', () => {
   });
 
   it('validates trusted origins, restricts loopback http when disabled, and checks verified-origin sessions strictly', () => {
-    expect(normalizeVerifiedOrigin('https://briand.app/chat')).toBe('https://briand.app');
+    expect(normalizeVerifiedOrigin('https://chat.example/chat')).toBe('https://chat.example');
     expect(normalizeVerifiedOrigin('http://localhost:5173/path')).toBe('http://localhost:5173');
     expect(normalizeVerifiedOrigin('http://localhost:5173/path', { allowLocalHttp: false })).toBeUndefined();
-    expect(normalizeVerifiedOrigin('https://briand.app/chat', { allowLocalHttp: false })).toBe('https://briand.app');
-    expect(normalizeVerifiedOrigin('http://briand.app')).toBeUndefined();
+    expect(normalizeVerifiedOrigin('https://chat.example/chat', { allowLocalHttp: false })).toBe('https://chat.example');
+    expect(normalizeVerifiedOrigin('http://chat.example')).toBeUndefined();
 
     expect(isVerifiedOriginSession({
       id        : 's1',
       createdAt : '2026-11-20T00:00:00.000Z',
       expiresAt : '2999-01-01T00:00:00.000Z',
-      origin    : 'https://briand.app',
+      origin    : 'https://chat.example',
       transport : 'postMessage',
     })).toBe(true);
 
@@ -125,38 +125,38 @@ describe('cross-device-grants', () => {
       id        : 's2',
       createdAt : '2026-11-20T00:00:00.000Z',
       expiresAt : '2999-01-01T00:00:00.000Z',
-      origin    : 'https://briand.app',
+      origin    : 'https://chat.example',
       transport : 'relay',
     })).toBe(false);
   });
 
   it('plans inheritance from verified-origin sessions while excluding relay, expired, other-origin, and revocation grants', () => {
-    const requested = [makePermissionRequest(BRIAND_URI, ['Read', 'Write'])];
+    const requested = [makePermissionRequest(CHAT_URI, ['Read', 'Write'])];
     const activePermissions: DwnPermissionGrant[] = [
-      // Verified session grants for Briand (already requested) and Places (extra)
-      makeGrant({ id: 'g1', grantee: 'did:jwk:dev-a', module: BRIAND_URI, method: 'Read', origin: 'https://briand.app', transport: 'postMessage' }),
-      makeGrant({ id: 'g2', grantee: 'did:jwk:dev-a', module: BRIAND_URI, method: 'Write', origin: 'https://briand.app', transport: 'postMessage' }),
-      makeGrant({ id: 'g3', grantee: 'did:jwk:dev-a', module: PLACES_URI, method: 'Read', origin: 'https://briand.app', transport: 'postMessage' }),
-      makeGrant({ id: 'g4', grantee: 'did:jwk:dev-a', module: PLACES_URI, method: 'Write', origin: 'https://briand.app', transport: 'postMessage' }),
+      // Verified session grants for ChatApp (already requested) and Places (extra)
+      makeGrant({ id: 'g1', grantee: 'did:jwk:dev-a', module: CHAT_URI, method: 'Read', origin: 'https://chat.example', transport: 'postMessage' }),
+      makeGrant({ id: 'g2', grantee: 'did:jwk:dev-a', module: CHAT_URI, method: 'Write', origin: 'https://chat.example', transport: 'postMessage' }),
+      makeGrant({ id: 'g3', grantee: 'did:jwk:dev-a', module: PLACES_URI, method: 'Read', origin: 'https://chat.example', transport: 'postMessage' }),
+      makeGrant({ id: 'g4', grantee: 'did:jwk:dev-a', module: PLACES_URI, method: 'Write', origin: 'https://chat.example', transport: 'postMessage' }),
       // Legacy unsupported Records.Query & PermissionsModule revocation grants must be filtered out
-      makeGrant({ id: 'g-query', grantee: 'did:jwk:dev-a', module: PLACES_URI, method: 'Query', origin: 'https://briand.app', transport: 'postMessage' }),
-      makeGrant({ id: 'g-rev', grantee: 'did:jwk:dev-a', module: DwnPermissionsModule.uri, method: 'Write', contextId: 'g3', origin: 'https://briand.app', transport: 'postMessage' }),
+      makeGrant({ id: 'g-query', grantee: 'did:jwk:dev-a', module: PLACES_URI, method: 'Query', origin: 'https://chat.example', transport: 'postMessage' }),
+      makeGrant({ id: 'g-rev', grantee: 'did:jwk:dev-a', module: DwnPermissionsModule.uri, method: 'Write', contextId: 'g3', origin: 'https://chat.example', transport: 'postMessage' }),
       // Relay-transport session spoofing the same origin must be ignored
-      makeGrant({ id: 'g-relay', grantee: 'did:jwk:spoof', module: NOTES_URI, method: 'Read', origin: 'https://briand.app', transport: 'relay' }),
+      makeGrant({ id: 'g-relay', grantee: 'did:jwk:spoof', module: NOTES_URI, method: 'Read', origin: 'https://chat.example', transport: 'relay' }),
       // Expired grant must be ignored
-      makeGrant({ id: 'g-expired', grantee: 'did:jwk:old', module: NOTES_URI, method: 'Read', origin: 'https://briand.app', transport: 'postMessage', expiresAt: '2020-01-01T00:00:00.000Z' }),
+      makeGrant({ id: 'g-expired', grantee: 'did:jwk:old', module: NOTES_URI, method: 'Read', origin: 'https://chat.example', transport: 'postMessage', expiresAt: '2020-01-01T00:00:00.000Z' }),
       // Different origin must be ignored
       makeGrant({ id: 'g-other', grantee: 'did:jwk:other-app', module: NOTES_URI, method: 'Read', origin: 'https://notes.example', transport: 'postMessage' }),
     ];
 
     const plan = planOriginGrantInheritance({
-      verifiedOrigin       : 'https://briand.app',
+      verifiedOrigin       : 'https://chat.example',
       activePermissions,
       requestedPermissions : requested,
       now                  : new Date('2026-11-30T00:00:00.000Z'),
     });
 
-    expect(plan.verifiedOrigin).toBe('https://briand.app');
+    expect(plan.verifiedOrigin).toBe('https://chat.example');
     expect(plan.sourceSessionCount).toBe(1);
     expect(plan.modules).toHaveLength(1);
     expect(plan.modules[0].moduleUri).toBe(PLACES_URI);
@@ -170,20 +170,20 @@ describe('cross-device-grants', () => {
     const requested = [makePermissionRequest(PLACES_URI, ['Read', 'Write'])];
     const activePermissions: DwnPermissionGrant[] = [
       // Requesting device B (excluded on refresh)
-      makeGrant({ id: 'gb1', grantee: 'did:jwk:dev-b', module: BRIAND_URI, method: 'Read', origin: 'https://briand.app', transport: 'postMessage', createdAt: '2026-11-29T00:00:00.000Z' }),
+      makeGrant({ id: 'gb1', grantee: 'did:jwk:dev-b', module: CHAT_URI, method: 'Read', origin: 'https://chat.example', transport: 'postMessage', createdAt: '2026-11-29T00:00:00.000Z' }),
       // Sibling A already holds Places Read -> needs only Places Write
-      makeGrant({ id: 'ga1', grantee: 'did:jwk:dev-a', module: PLACES_URI, method: 'Read', origin: 'https://briand.app', transport: 'postMessage', createdAt: '2026-11-28T00:00:00.000Z' }),
+      makeGrant({ id: 'ga1', grantee: 'did:jwk:dev-a', module: PLACES_URI, method: 'Read', origin: 'https://chat.example', transport: 'postMessage', createdAt: '2026-11-28T00:00:00.000Z' }),
       // Sibling C already holds Places Read + Write -> skipped
-      makeGrant({ id: 'gc1', grantee: 'did:jwk:dev-c', module: PLACES_URI, method: 'Read', origin: 'https://briand.app', transport: 'postMessage', createdAt: '2026-11-27T00:00:00.000Z' }),
-      makeGrant({ id: 'gc2', grantee: 'did:jwk:dev-c', module: PLACES_URI, method: 'Write', origin: 'https://briand.app', transport: 'postMessage', createdAt: '2026-11-27T00:00:00.000Z' }),
-      // Sibling D has Briand -> needs full Places Read + Write
-      makeGrant({ id: 'gd1', grantee: 'did:jwk:dev-d', module: BRIAND_URI, method: 'Read', origin: 'https://briand.app', transport: 'postMessage', createdAt: '2026-11-26T00:00:00.000Z' }),
+      makeGrant({ id: 'gc1', grantee: 'did:jwk:dev-c', module: PLACES_URI, method: 'Read', origin: 'https://chat.example', transport: 'postMessage', createdAt: '2026-11-27T00:00:00.000Z' }),
+      makeGrant({ id: 'gc2', grantee: 'did:jwk:dev-c', module: PLACES_URI, method: 'Write', origin: 'https://chat.example', transport: 'postMessage', createdAt: '2026-11-27T00:00:00.000Z' }),
+      // Sibling D has ChatApp -> needs full Places Read + Write
+      makeGrant({ id: 'gd1', grantee: 'did:jwk:dev-d', module: CHAT_URI, method: 'Read', origin: 'https://chat.example', transport: 'postMessage', createdAt: '2026-11-26T00:00:00.000Z' }),
       // Spoofed relay sibling -> ignored
-      makeGrant({ id: 'gr1', grantee: 'did:jwk:relay-dev', module: BRIAND_URI, method: 'Read', origin: 'https://briand.app', transport: 'relay', createdAt: '2026-11-25T00:00:00.000Z' }),
+      makeGrant({ id: 'gr1', grantee: 'did:jwk:relay-dev', module: CHAT_URI, method: 'Read', origin: 'https://chat.example', transport: 'relay', createdAt: '2026-11-25T00:00:00.000Z' }),
     ];
 
     const plan = planOriginGrantFanOut({
-      verifiedOrigin       : 'https://briand.app',
+      verifiedOrigin       : 'https://chat.example',
       activePermissions,
       excludeDelegateDid   : 'did:jwk:dev-b',
       requestedPermissions : requested,
@@ -201,7 +201,7 @@ describe('cross-device-grants', () => {
     ]);
 
     const capped = planOriginGrantFanOut({
-      verifiedOrigin       : 'https://briand.app',
+      verifiedOrigin       : 'https://chat.example',
       activePermissions,
       excludeDelegateDid   : 'did:jwk:dev-b',
       requestedPermissions : requested,
@@ -224,15 +224,15 @@ describe('cross-device-grants', () => {
     const summary = await applyCrossDeviceGrants({
       agent                     : { id: 'agent-1' } as any,
       ownerDid                  : 'did:dht:alice',
-      verifiedOrigin            : 'https://briand.app',
+      verifiedOrigin            : 'https://chat.example',
       approvedSessionTtlSeconds : 604_800,
       primaryDelegateDid        : 'did:jwk:new-device',
       primaryRequest            : {
-        appName        : 'Briand',
-        clientMetadata : { origin: 'https://briand.app' },
+        appName        : 'ChatApp',
+        clientMetadata : { origin: 'https://chat.example' },
       },
       inheritance: {
-        verifiedOrigin     : 'https://briand.app',
+        verifiedOrigin     : 'https://chat.example',
         sourceSessionCount : 1,
         modules            : [
           {
@@ -248,18 +248,18 @@ describe('cross-device-grants', () => {
         ],
       },
       fanOut: {
-        verifiedOrigin : 'https://briand.app',
+        verifiedOrigin : 'https://chat.example',
         moduleUris     : [NOTES_URI],
         targets        : [
           {
             delegateDid        : 'did:jwk:failing-sibling',
-            session            : { id: 's1', createdAt: '2026-11-20T00:00:00Z', expiresAt: '2999-01-01T00:00:00Z', transport: 'postMessage', origin: 'https://briand.app' },
+            session            : { id: 's1', createdAt: '2026-11-20T00:00:00Z', expiresAt: '2999-01-01T00:00:00Z', transport: 'postMessage', origin: 'https://chat.example' },
             expiresAt          : '2999-01-01T00:00:00Z',
             permissionRequests : [makePermissionRequest(NOTES_URI, ['Read'])],
           },
           {
             delegateDid        : 'did:jwk:healthy-sibling',
-            session            : { id: 's2', createdAt: '2026-11-21T00:00:00Z', expiresAt: '2999-01-01T00:00:00Z', transport: 'postMessage', origin: 'https://briand.app' },
+            session            : { id: 's2', createdAt: '2026-11-21T00:00:00Z', expiresAt: '2999-01-01T00:00:00Z', transport: 'postMessage', origin: 'https://chat.example' },
             expiresAt          : '2999-01-01T00:00:00Z',
             permissionRequests : [makePermissionRequest(NOTES_URI, ['Read'])],
           },
@@ -277,7 +277,7 @@ describe('cross-device-grants', () => {
     expect(mocks.executeConnectApproval.mock.calls[0][0]).toMatchObject({
       providerDid             : 'did:dht:alice',
       transport               : 'postMessage',
-      verifiedRequesterOrigin : 'https://briand.app',
+      verifiedRequesterOrigin : 'https://chat.example',
       request                 : expect.objectContaining({
         delegateDid        : 'did:jwk:new-device',
         permissionRequests : [
@@ -335,15 +335,15 @@ describe('cross-device-grants', () => {
     const summary = await applyCrossDeviceGrants({
       agent                     : inspectionAgent as any,
       ownerDid                  : 'did:dht:alice',
-      verifiedOrigin            : 'https://briand.app',
+      verifiedOrigin            : 'https://chat.example',
       approvedSessionTtlSeconds : 604_800,
       primaryDelegateDid        : 'did:jwk:new-device',
       primaryRequest            : {
-        appName        : 'Briand',
-        clientMetadata : { origin: 'https://briand.app' },
+        appName        : 'ChatApp',
+        clientMetadata : { origin: 'https://chat.example' },
       },
       inheritance: {
-        verifiedOrigin     : 'https://briand.app',
+        verifiedOrigin     : 'https://chat.example',
         sourceSessionCount : 1,
         modules            : [
           {
@@ -373,15 +373,15 @@ describe('cross-device-grants', () => {
     const summary = await applyCrossDeviceGrants({
       agent                     : { id: 'agent-1' } as any,
       ownerDid                  : 'did:dht:alice',
-      verifiedOrigin            : 'https://briand.app',
+      verifiedOrigin            : 'https://chat.example',
       approvedSessionTtlSeconds : 604_800,
       primaryDelegateDid        : 'did:jwk:new-device',
       primaryRequest            : {
-        appName        : 'Briand',
-        clientMetadata : { origin: 'https://briand.app' },
+        appName        : 'ChatApp',
+        clientMetadata : { origin: 'https://chat.example' },
       },
       inheritance: {
-        verifiedOrigin     : 'https://briand.app',
+        verifiedOrigin     : 'https://chat.example',
         sourceSessionCount : 1,
         modules            : [
           {
@@ -403,10 +403,10 @@ describe('cross-device-grants', () => {
   });
 
   it('uses strict scope allowlist, collapses narrower scopes, and marks extendsRequested', () => {
-    const requested = [makePermissionRequest(BRIAND_URI, ['Read'])];
+    const requested = [makePermissionRequest(CHAT_URI, ['Read'])];
     const activePermissions: DwnPermissionGrant[] = [
-      // Already requested Read, plus extra Write on Briand -> extendsRequested: true
-      makeGrant({ id: 'g-briand-write', grantee: 'did:jwk:dev-a', module: BRIAND_URI, method: 'Write' }),
+      // Already requested Read, plus extra Write on ChatApp -> extendsRequested: true
+      makeGrant({ id: 'g-chat-write', grantee: 'did:jwk:dev-a', module: CHAT_URI, method: 'Write' }),
       // Narrower path scope on Places in dev-a + module-wide Read in dev-b -> collapse to module-wide
       {
         ...makeGrant({ id: 'g-places-narrow', grantee: 'did:jwk:dev-a', module: PLACES_URI, method: 'Read' }),
@@ -420,7 +420,7 @@ describe('cross-device-grants', () => {
     ];
 
     const plan = planOriginGrantInheritance({
-      verifiedOrigin       : 'https://briand.app',
+      verifiedOrigin       : 'https://chat.example',
       activePermissions,
       requestedPermissions : requested,
       now                  : new Date('2026-11-30T00:00:00.000Z'),
@@ -428,8 +428,8 @@ describe('cross-device-grants', () => {
 
     expect(plan.modules).toEqual([
       {
-        moduleUri        : BRIAND_URI,
-        scopes           : [{ interface: 'Records', method: 'Write', module: BRIAND_URI }],
+        moduleUri        : CHAT_URI,
+        scopes           : [{ interface: 'Records', method: 'Write', module: CHAT_URI }],
         extendsRequested : true,
       },
       {
@@ -454,11 +454,11 @@ describe('cross-device-grants', () => {
       // Newest sibling already holds Places Read -> should NOT consume maxTargets
       makeGrant({ id: 'gc1', grantee: 'did:jwk:dev-newest', module: PLACES_URI, method: 'Read', createdAt: '2026-11-29T00:00:00.000Z' }),
       // Older sibling needs Places Read -> must still be selected with maxTargets: 1
-      makeGrant({ id: 'gd1', grantee: 'did:jwk:dev-older', module: BRIAND_URI, method: 'Read', createdAt: '2026-11-25T00:00:00.000Z' }),
+      makeGrant({ id: 'gd1', grantee: 'did:jwk:dev-older', module: CHAT_URI, method: 'Read', createdAt: '2026-11-25T00:00:00.000Z' }),
     ];
 
     const plan = planOriginGrantFanOut({
-      verifiedOrigin       : 'https://briand.app',
+      verifiedOrigin       : 'https://chat.example',
       activePermissions,
       requestedPermissions : requested,
       maxTargets           : 1,
@@ -473,25 +473,25 @@ describe('cross-device-grants', () => {
     const summary = await applyCrossDeviceGrants({
       agent                     : { id: 'agent-1' } as any,
       ownerDid                  : 'did:dht:alice',
-      verifiedOrigin            : 'https://briand.app',
+      verifiedOrigin            : 'https://chat.example',
       approvedSessionTtlSeconds : 604_800,
-      approvedModuleOverrides   : [NOTES_URI, BRIAND_URI],
+      approvedModuleOverrides   : [NOTES_URI, CHAT_URI],
       primaryDelegateDid        : 'did:jwk:new-device',
-      primaryRequest            : { appName: 'Briand', clientMetadata: { origin: 'https://briand.app' } },
+      primaryRequest            : { appName: 'ChatApp', clientMetadata: { origin: 'https://chat.example' } },
       now                       : baseNow,
       fanOut                    : {
-        verifiedOrigin : 'https://briand.app',
+        verifiedOrigin : 'https://chat.example',
         moduleUris     : [NOTES_URI],
         targets        : [
           {
             delegateDid        : 'did:jwk:short-lived',
-            session            : { id: 's1', createdAt: '2026-11-29T23:00:00Z', expiresAt: '2026-11-30T00:30:00.000Z', transport: 'postMessage', origin: 'https://briand.app' },
+            session            : { id: 's1', createdAt: '2026-11-29T23:00:00Z', expiresAt: '2026-11-30T00:30:00.000Z', transport: 'postMessage', origin: 'https://chat.example' },
             expiresAt          : '2026-11-30T00:30:00.000Z',
             permissionRequests : [makePermissionRequest(NOTES_URI, ['Read'])],
           },
           {
             delegateDid        : 'did:jwk:already-expired',
-            session            : { id: 's2', createdAt: '2026-11-20T00:00:00Z', expiresAt: '2026-11-29T00:00:00.000Z', transport: 'postMessage', origin: 'https://briand.app' },
+            session            : { id: 's2', createdAt: '2026-11-20T00:00:00Z', expiresAt: '2026-11-29T00:00:00.000Z', transport: 'postMessage', origin: 'https://chat.example' },
             expiresAt          : '2026-11-29T00:00:00.000Z',
             permissionRequests : [makePermissionRequest(NOTES_URI, ['Read'])],
           },
@@ -517,17 +517,17 @@ describe('cross-device-grants', () => {
       await applyCrossDeviceGrants({
         agent                     : { id: 'agent-1' } as any,
         ownerDid                  : 'did:dht:alice',
-        verifiedOrigin            : 'https://briand.app',
+        verifiedOrigin            : 'https://chat.example',
         approvedSessionTtlSeconds : 604_800,
         primaryDelegateDid        : 'did:jwk:new-device',
-        primaryRequest            : { appName: 'Briand', clientMetadata: { origin: 'https://briand.app' } },
+        primaryRequest            : { appName: 'ChatApp', clientMetadata: { origin: 'https://chat.example' } },
         fanOutBudgetMs            : 25,
         fanOut                    : {
-          verifiedOrigin : 'https://briand.app',
+          verifiedOrigin : 'https://chat.example',
           moduleUris     : [NOTES_URI],
           targets        : [{
             delegateDid        : 'did:jwk:stalled',
-            session            : { id: 's3', createdAt: '2026-11-20T00:00:00Z', expiresAt: '2999-01-01T00:00:00Z', transport: 'postMessage', origin: 'https://briand.app' },
+            session            : { id: 's3', createdAt: '2026-11-20T00:00:00Z', expiresAt: '2999-01-01T00:00:00Z', transport: 'postMessage', origin: 'https://chat.example' },
             expiresAt          : '2999-01-01T00:00:00Z',
             permissionRequests : [makePermissionRequest(NOTES_URI, ['Read'])],
           }],
@@ -541,14 +541,14 @@ describe('cross-device-grants', () => {
   });
 
   it('filters planOriginGrantInheritance by installedModuleUris when provided', () => {
-    const requested = [makePermissionRequest(BRIAND_URI, ['Read'])];
+    const requested = [makePermissionRequest(CHAT_URI, ['Read'])];
     const activePermissions: DwnPermissionGrant[] = [
       makeGrant({ id: 'g-places', grantee: 'did:jwk:dev-a', module: PLACES_URI, method: 'Read' }),
       makeGrant({ id: 'g-notes', grantee: 'did:jwk:dev-a', module: NOTES_URI, method: 'Read' }),
     ];
 
     const filtered = planOriginGrantInheritance({
-      verifiedOrigin       : 'https://briand.app',
+      verifiedOrigin       : 'https://chat.example',
       activePermissions,
       requestedPermissions : requested,
       installedModuleUris  : new Set([PLACES_URI]),
@@ -557,7 +557,7 @@ describe('cross-device-grants', () => {
     expect(filtered.modules.map((module) => module.moduleUri)).toEqual([PLACES_URI]);
 
     const noneInstalled = planOriginGrantInheritance({
-      verifiedOrigin       : 'https://briand.app',
+      verifiedOrigin       : 'https://chat.example',
       activePermissions,
       requestedPermissions : requested,
       installedModuleUris  : new Set(),
@@ -584,11 +584,11 @@ describe('cross-device-grants', () => {
       },
     ];
     const activePermissions: DwnPermissionGrant[] = [
-      makeGrant({ id: 'gd1', grantee: 'did:jwk:dev-d', module: BRIAND_URI, method: 'Read' }),
+      makeGrant({ id: 'gd1', grantee: 'did:jwk:dev-d', module: CHAT_URI, method: 'Read' }),
     ];
 
     const plan = planOriginGrantFanOut({
-      verifiedOrigin       : 'https://briand.app',
+      verifiedOrigin       : 'https://chat.example',
       activePermissions,
       requestedPermissions : requested,
       now                  : new Date('2026-11-30T00:00:00.000Z'),

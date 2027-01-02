@@ -172,10 +172,6 @@ vi.mock('@/features/auth/RestoreWalletPage', () => ({
 vi.mock('@/lib/auto-identity', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/auto-identity')>(),
   autoCreateIdentity: (...args: unknown[]) => mocks.autoCreateIdentity(...args),
-}));
-
-vi.mock('@/features/connect/starter-storage-handoff', async (importOriginal) => ({
-  ...await importOriginal<typeof import('@/features/connect/starter-storage-handoff')>(),
   applyOnboardingStorageFunding: (...args: unknown[]) => mocks.applyOnboardingStorageFunding(...args),
 }));
 

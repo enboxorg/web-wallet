@@ -20,7 +20,7 @@ export function getOnboardingDecisionHint({
   hasGateError,
 }: OnboardingDecisionHintParams): string {
   if (hasGateError || isChecking) return intro;
-  const storageTarget = isEnboxCloudCredit ? 'Enbox Cloud storage' : 'storage credits';
+  const storageTarget = isEnboxCloudCredit ? 'Enbox Cloud storage' : 'cloud storage';
   if (needsInvite && needsTerms) {
     return `Enter your invite code and accept the node terms above to activate ${storageTarget}, or switch to a free dev or self-hosted DWN in Network options.`;
   }

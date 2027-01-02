@@ -4,6 +4,7 @@ import {
   QrCode,
   Shield,
   KeyRound,
+  HardDrive,
   Settings,
 } from 'lucide-react';
 import type { NavItem } from '@/components/layout/types';
@@ -42,6 +43,13 @@ export const sidebarItems: NavItem[] = [
     label: 'Backup',
     icon: <KeyRound size={20} />,
     section: 'Settings',
+  },
+  {
+    path: '/storage',
+    label: 'Storage',
+    icon: <HardDrive size={20} />,
+    section: 'Settings',
+    activePrefixes: ['/settings/storage'],
   },
 ];
 

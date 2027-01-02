@@ -24,7 +24,7 @@ const mocks = vi.hoisted(() => ({
   profile                   : undefined as any,
   endpoints                 : ['https://dwn.example'] as string[],
   getVaultSummary           : vi.fn(),
-  claimAndStoreInvite       : vi.fn(),
+  redeemStorageGrant        : vi.fn(),
 }));
 
 vi.mock('react-router', async () => {
@@ -71,7 +71,7 @@ vi.mock('@/enbox/hooks/use-identity-mutations', () => ({
 vi.mock('@/enbox/blind-token-vault', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/enbox/blind-token-vault')>(),
   getVaultSummary: (...args: unknown[]) => mocks.getVaultSummary(...args),
-  claimAndStoreInvite: (...args: unknown[]) => mocks.claimAndStoreInvite(...args),
+  redeemStorageGrant: (...args: unknown[]) => mocks.redeemStorageGrant(...args),
 }));
 
 vi.mock('@/enbox/registration', async (importOriginal) => ({
@@ -103,8 +103,7 @@ describe('EditIdentityPage', () => {
     });
     mocks.endpoints = ['https://dwn.example'];
     mocks.getVaultSummary.mockResolvedValue({
-      mintUrl: 'https://mint.enbox.id', totalCredits: 0, mintTokenCount: 0,
-      expiredMintTokenCount: 0, denominations: [], serviceTokenCounts: {}, totalServiceTokenCount: 0,
+      totalTokens: 0, expiredTokenCount: 0, byAudience: {},
     });
     const mockSigner = { algorithm: 'EdDSA', keyId: '#sig-0', sign: vi.fn(async () => new Uint8Array([1, 2, 3, 4])) };
     useAuthStore.setState({
@@ -342,7 +341,7 @@ describe('EditIdentityPage', () => {
     await waitFor(() => expect(mocks.updateEndpoints).toHaveBeenCalledWith(expect.objectContaining({
       did: testDid, endpoints: ['https://dwn.example', 'https://cf-east.dwn.enbox.id'],
     })));
-    expect(mocks.claimAndStoreInvite).not.toHaveBeenCalled();
+    expect(mocks.redeemStorageGrant).not.toHaveBeenCalled();
     unmount();
 
     // Unknown quota fails closed on save with 0 invites claimed.
@@ -351,10 +350,10 @@ describe('EditIdentityPage', () => {
     renderWithProviders(<EditIdentityPage />, { initialRoute: `/identity/${encodeURIComponent(testDid)}/edit` });
     fireEvent.click(screen.getByRole('button', { name: /add endpoint/i }));
     fireEvent.change(screen.getByLabelText('DWN endpoint 2'), { target: { value: 'https://cf-east.dwn.enbox.id' } });
-    expect(await screen.findByText('Invite / credits')).toBeInTheDocument();
+    expect(await screen.findByText('Invite required')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/Could not verify existing registration status/i);
-    expect(mocks.claimAndStoreInvite).not.toHaveBeenCalled();
+    expect(mocks.redeemStorageGrant).not.toHaveBeenCalled();
     expect(mocks.updateEndpoints).not.toHaveBeenCalled();
   });
 
@@ -370,7 +369,7 @@ describe('EditIdentityPage', () => {
           registrationRequirements: ['blind-token-v1'],
           blindToken: {
             audience: 'dwn-other', issuerUrls: ['https://other-mint.example'],
-            units: [{ unit: 'storage-50mb-1yr', bytes: 52_428_800, durationSeconds: 31_536_000 }],
+            units: [{ unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
           },
         }), { status: 200 });
       }
@@ -386,30 +385,26 @@ describe('EditIdentityPage', () => {
     expect(screen.getByRole('button', { name: /save changes/i })).toBeDisabled();
 
     fireEvent.change(screen.getByLabelText('DWN endpoint 1'), { target: { value: 'https://other-mint-node.example' } });
-    expect(await screen.findByRole('alert')).toHaveTextContent(/does not accept storage credits from mint\.enbox\.id/i);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/does not accept storage grants from mint\.enbox\.id/i);
     expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /save changes/i })).toBeDisabled();
   });
 
-  it('reuses a persisted pending registration token on Edit retry without demanding a second invite, while other DIDs still see 0 credits', async () => {
+  it('reuses a persisted pending registration token on Edit retry without demanding a second invite, while other DIDs still see shortfall', async () => {
     vi.restoreAllMocks();
     const { BLIND_TOKENS_SECRET_KEY } = await import('@/enbox/blind-token-vault');
     const paidEp = 'https://cf-east.dwn.enbox.id';
     const vaultBytes = new TextEncoder().encode(JSON.stringify({
-      version: 1,
-      mintUrl: 'https://mint.enbox.id',
-      mintCredits: [],
-      serviceTokens: {
-        'dwn-cf-east': [{
-          kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', msg: 'm-pending', sig: 's-pending',
-          credits: 1, addedAt: '2026-11-23T00:00:00.000Z',
-        }],
-      },
+      version: 2,
+      tokens: [{
+        kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'm-pending', sig: 's-pending',
+        aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', addedAt: '2026-11-23T00:00:00.000Z',
+      }],
       pendingRegistrations: [{
         did: testDid,
         endpoint: paidEp,
         audience: 'dwn-cf-east',
-        tokenIds: ['dwn-cf-east:storage-50mb-1yr:2026-Q4:m-pending'],
+        tokenIds: ['dwn-cf-east:storage-1gb-1yr:2026-Q4:m-pending'],
         createdAt: '2026-11-23T00:00:00.000Z',
       }],
     }));
@@ -422,25 +417,14 @@ describe('EditIdentityPage', () => {
         secrets,
       } as never,
     });
-    let mintOnline = false;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
-      if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
-        if (!mintOnline) return new Response('outage', { status: 503 });
-        return new Response(JSON.stringify({
-          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
-          mintDenominations: [{ unit: 'c1', credits: 1 }],
-          tariffs: [{ aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', credits: 1 }],
-          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
-          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
-        }), { status: 200 });
-      }
       if (url === `${paidEp}/info`) {
         return new Response(JSON.stringify({
           registrationRequirements: ['blind-token-v1'],
           blindToken: {
             audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
-            units: [{ unit: 'storage-50mb-1yr', bytes: 52_428_800, durationSeconds: 31_536_000 }],
+            units: [{ unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
           },
         }), { status: 200 });
       }
@@ -450,21 +434,20 @@ describe('EditIdentityPage', () => {
       return new Response(JSON.stringify({ registrationRequirements: [] }), { status: 200 });
     });
 
-    // 1. Same DID retrying the failed paid endpoint EVEN DURING MINT 503: NO invite box, save proceeds directly to updateEndpoints.
+    // 1. Same DID retrying the failed paid endpoint: NO invite box, save proceeds directly to updateEndpoints.
     const { unmount } = renderWithProviders(<EditIdentityPage />, { initialRoute: `/identity/${encodeURIComponent(testDid)}/edit` });
     fireEvent.click(screen.getByRole('button', { name: /add endpoint/i }));
     fireEvent.change(screen.getByLabelText('DWN endpoint 2'), { target: { value: paidEp } });
-    expect(await screen.findByText('Invite / credits')).toBeInTheDocument();
+    expect(await screen.findByText('Invite required')).toBeInTheDocument();
     expect(screen.queryByPlaceholderText(/ENBOX-/i)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
     await waitFor(() => expect(mocks.updateEndpoints).toHaveBeenCalledWith(expect.objectContaining({
       did: testDid, endpoints: ['https://dwn.example', paidEp],
     })));
-    expect(mocks.claimAndStoreInvite).not.toHaveBeenCalled();
+    expect(mocks.redeemStorageGrant).not.toHaveBeenCalled();
     unmount();
 
-    // 2. Different DID cannot reuse testDid's pending token: once mint is online, sees 0 credits and invite box is shown.
-    mintOnline = true;
+    // 2. Different DID cannot reuse testDid's pending token: invite box is shown.
     mocks.updateEndpoints.mockClear();
     mocks.activeDid = 'did:dht:other-did';
     mocks.identities = [createMockIdentity({ did: 'did:dht:other-did', name: 'Other' })];
@@ -603,8 +586,9 @@ describe('EditIdentityPage', () => {
     let remainingCredits = 1;
     let quotaFetchesAfterRegister = 0;
     mocks.getVaultSummary.mockImplementation(async () => ({
-      mintUrl: 'https://mint.enbox.id', totalCredits: remainingCredits, mintTokenCount: remainingCredits,
-      expiredMintTokenCount: 0, denominations: [], serviceTokenCounts: {}, totalServiceTokenCount: 0,
+      totalTokens: remainingCredits,
+      expiredTokenCount: 0,
+      byAudience: remainingCredits > 0 ? { 'dwn-cf-east': { 'storage-1gb-1yr': remainingCredits } } : {},
     }));
     mocks.ensureRegistrationForDids.mockImplementationOnce(async () => {
       registered = true;
@@ -618,17 +602,8 @@ describe('EditIdentityPage', () => {
           registrationRequirements: ['blind-token-v1'],
           blindToken: {
             audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
-            units: [{ unit: 'storage-50mb-1yr', bytes: 52_428_800, durationSeconds: 31_536_000 }],
+            units: [{ unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
           },
-        }), { status: 200 });
-      }
-      if (url === 'https://mint.enbox.id/.well-known/mint-config.json') {
-        return new Response(JSON.stringify({
-          version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
-          mintDenominations: [{ unit: 'c1', credits: 1 }],
-          tariffs: [{ aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', credits: 1 }],
-          currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
-          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true }],
         }), { status: 200 });
       }
       if (url === `${paidEp}/registration/quota`) {
@@ -636,8 +611,8 @@ describe('EditIdentityPage', () => {
         return new Response(JSON.stringify(registered
           ? {
             did: testDid, registered: true, suspended: false, quotaEnforced: true,
-            storage: { usedBytes: 0, limitBytes: 52_428_800, remainingBytes: 52_428_800, messageCount: 0, maxMessages: 1000 },
-            leases: [{ leaseId: 'l1', bytes: 52_428_800, expiresAt: '2027-01-01T00:00:00Z', active: true }],
+            storage: { usedBytes: 0, limitBytes: 1024 ** 3, remainingBytes: 1024 ** 3, messageCount: 0, maxMessages: 1000 },
+            leases: [{ leaseId: 'l1', bytes: 1024 ** 3, expiresAt: '2027-01-01T00:00:00Z', active: true }],
           }
           : { did: testDid, registered: false, suspended: false }), { status: 200 });
       }

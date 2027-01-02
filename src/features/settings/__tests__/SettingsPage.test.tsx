@@ -47,11 +47,11 @@ describe('SettingsPage', () => {
     ).toBeInTheDocument();
   });
 
-  it('shows Credits & Storage link with description', () => {
+  it('shows Storage link with description', () => {
     render(<SettingsPage />);
-    expect(screen.getByText('Credits & Storage')).toBeInTheDocument();
+    expect(screen.getByText('Storage')).toBeInTheDocument();
     expect(
-      screen.getByText(/invite credits, blind tokens, and dwn storage leases/i),
+      screen.getByText(/cloud dwn storage leases and invite redemption/i),
     ).toBeInTheDocument();
   });
 
@@ -83,10 +83,10 @@ describe('SettingsPage', () => {
     expect(mockNavigate).toHaveBeenCalledWith('/settings/backup');
   });
 
-  it('navigates to /settings/credits when Credits & Storage is clicked', async () => {
+  it('navigates to /storage when Storage is clicked', async () => {
     const user = userEvent.setup();
     render(<SettingsPage />);
-    await user.click(screen.getByText('Credits & Storage'));
-    expect(mockNavigate).toHaveBeenCalledWith('/settings/credits');
+    await user.click(screen.getByText('Storage'));
+    expect(mockNavigate).toHaveBeenCalledWith('/storage');
   });
 });
