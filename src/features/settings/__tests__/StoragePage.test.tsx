@@ -113,7 +113,11 @@ describe('StoragePage', () => {
       valid: true, checkedCode: 'ENBOX-STORAGE-1', expiresAt: null,
       scopes: { storage: { remainingUses: 1, grants: [{ aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 }] } },
     });
-    mocks.redeemStorageGrant.mockResolvedValue({ tokens: [], grants: [], summary: { totalTokens: 2, expiredTokenCount: 0, byAudience: {} } });
+    mocks.redeemStorageGrant.mockResolvedValue({
+      tokens: [{ kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'm1', sig: 's1', aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', addedAt: '2026-11-01T00:00:00.000Z' }],
+      grants: [],
+      summary: { totalTokens: 2, expiredTokenCount: 0, byAudience: {} },
+    });
     mocks.depositStoredTokensForTargets.mockResolvedValue({
       deposited: [{ endpoint: 'https://cf-east.dwn.enbox.id', did: 'did:dht:owner1', unit: 'storage-1gb-1yr', count: 1, registration: { success: true } }],
       alreadySpent: 0, failed: [], remainingTokens: 0,
@@ -130,6 +134,7 @@ describe('StoragePage', () => {
       ownerDid: 'did:dht:owner1',
       agentDid: 'did:dht:agent',
       endpoints: ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
+      tokenIds: ['dwn-cf-east:storage-1gb-1yr:2026-Q4:m1'],
     });
   });
 

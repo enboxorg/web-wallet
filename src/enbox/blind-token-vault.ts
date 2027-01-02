@@ -4,6 +4,7 @@ import {
   type DidPopAgentLike,
   type DwnRegistrationBlindTokenResult,
   fetchEndpointBlindTokenInfo,
+  getCanonicalAudienceForEndpoint,
   getRequiredStorageUnitForDid,
   type InviteGrantSpec,
   isCanonicalEndpointAudienceMatch,
@@ -13,6 +14,7 @@ import {
   postBlindTokenRegistration,
   redeemStorageGrantFromMint,
   resolveSameOriginEndpointUrl,
+  type SerializedPreparedBlindState,
   type ServerBlindTokenDescriptor,
   STORAGE_UNIT_AGENT,
   STORAGE_UNIT_PRIMARY,
@@ -42,12 +44,16 @@ export interface StoredBlindToken extends BlindToken {
   addedAt: string;
   notAfter?: string;
   redeemBefore?: string;
+  targetDid?: string;
 }
+
+export interface PendingRedeemRecord { key: string; requestId: string; prepared: SerializedPreparedBlindState[]; expiresAt: string; }
 
 export interface BlindTokenVaultData {
   version: 2;
   tokens: StoredBlindToken[];
   pendingRegistrations?: PendingRegistrationAttempt[];
+  pendingRedeem?: PendingRedeemRecord;
 }
 
 export interface BlindTokenVaultSummary {
@@ -79,8 +85,15 @@ export interface DepositTargetsResult {
   remainingTokens: number;
 }
 
+const PENDING_REDEEM_TTL_MS = 10 * 60 * 1000;
 const vaultLocks = new WeakMap<object, Promise<unknown>>();
 const inFlightTokens = new WeakMap<object, Set<string>>();
+
+async function pendingRedeemKey(params: { code: string } | { handoffId: string }): Promise<string> {
+  if ('handoffId' in params) return `handoff:${params.handoffId.trim()}`;
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(params.code.trim())));
+  return `code:${Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
 
 export function tokenIdentityKey(token: Pick<BlindToken, 'kid' | 'msg'>): string {
   return `${token.kid}:${token.msg}`;
@@ -141,7 +154,18 @@ function normalizeStoredToken(raw: unknown): StoredBlindToken | null {
     addedAt: typeof c.addedAt === 'string' ? c.addedAt : new Date().toISOString(),
     ...(typeof c.notAfter === 'string' ? { notAfter: c.notAfter } : {}),
     ...(typeof c.redeemBefore === 'string' ? { redeemBefore: c.redeemBefore } : {}),
+    ...(typeof c.targetDid === 'string' && c.targetDid ? { targetDid: c.targetDid } : {}),
   };
+}
+
+function normalizePendingRedeem(raw: unknown): PendingRedeemRecord | null {
+  const c = raw && typeof raw === 'object' ? (raw as Partial<PendingRedeemRecord>) : null;
+  if (typeof c?.key !== 'string' || !c.key || typeof c.requestId !== 'string' || !c.requestId
+    || typeof c.expiresAt !== 'string' || !Number.isFinite(Date.parse(c.expiresAt)) || !Array.isArray(c.prepared)) return null;
+  const prepared = c.prepared.filter((i): i is SerializedPreparedBlindState =>
+    Boolean(i && [i.kid, i.preparedMsg, i.blindedMsg, i.inv].every((v) => typeof v === 'string' && v.length > 0)),
+  );
+  return prepared.length > 0 ? { key: c.key, requestId: c.requestId, prepared, expiresAt: c.expiresAt } : null;
 }
 
 function normalizePendingAttempt(raw: unknown): PendingRegistrationAttempt | null {
@@ -174,10 +198,11 @@ function parseVaultBytes(bytes: Uint8Array | undefined): BlindTokenVaultData {
   const pendingRegistrations = Array.isArray(parsed.pendingRegistrations)
     ? parsed.pendingRegistrations.map(normalizePendingAttempt).filter((a): a is PendingRegistrationAttempt => a !== null)
     : [];
+  const pendingRedeem = normalizePendingRedeem(parsed.pendingRedeem);
   return {
-    version: 2,
-    tokens,
+    version: 2, tokens,
     ...(pendingRegistrations.length > 0 ? { pendingRegistrations } : {}),
+    ...(pendingRedeem ? { pendingRedeem } : {}),
   };
 }
 
@@ -248,29 +273,65 @@ export async function getVaultSummary(
 export async function redeemStorageGrant(
   agent: BlindTokenVaultAgent,
   params: ({ code: string } | { handoffId: string }) & {
-    grants?: readonly InviteGrantSpec[];
-    requestId?: string;
-    config?: MintConfigDocument;
-    fetchFn?: typeof fetch;
-    signal?: AbortSignal;
+    grants?: readonly InviteGrantSpec[]; requestId?: string; config?: MintConfigDocument;
+    fetchFn?: typeof fetch; signal?: AbortSignal; nowMs?: number;
   },
 ): Promise<{ tokens: StoredBlindToken[]; grants: InviteGrantSpec[]; summary: BlindTokenVaultSummary }> {
-  if (!hasEncryptedSecrets(agent)) {
-    throw new Error('Unlock your wallet before redeeming a storage grant.');
-  }
-  const redeemed = await redeemStorageGrantFromMint(params);
+  if (!hasEncryptedSecrets(agent)) throw new Error('Unlock your wallet before redeeming a storage grant.');
+  const nowMs = params.nowMs ?? Date.now();
+  const key = await pendingRedeemKey(params);
+  const existing = (await loadBlindTokenVault(agent)).pendingRedeem;
+  const reusable = existing && existing.key === key && Date.parse(existing.expiresAt) > nowMs ? existing : undefined;
+  let activeRequestId = reusable?.requestId;
+
+  const redeemed = await redeemStorageGrantFromMint({
+    ...params,
+    ...(reusable ? { prepared: reusable.prepared, requestId: reusable.requestId } : {}),
+    onPrepared: async (prepared, requestId) => {
+      activeRequestId = requestId;
+      const pendingRedeem: PendingRedeemRecord = { key, requestId, prepared, expiresAt: new Date(nowMs + PENDING_REDEEM_TTL_MS).toISOString() };
+      await withVaultLock(agent, async () => saveBlindTokenVault(agent, { ...(await loadBlindTokenVault(agent)), version: 2, pendingRedeem }));
+    },
+    onRedeemHttpError: async (err) => {
+      if (err.status < 400 || err.status >= 500 || err.status === 429 || err.code === 'InvalidOutputKey') return;
+      await withVaultLock(agent, async () => {
+        const { pendingRedeem, ...rest } = await loadBlindTokenVault(agent);
+        if (pendingRedeem?.requestId === activeRequestId) await saveBlindTokenVault(agent, { ...rest, version: 2 });
+      });
+    },
+  });
   const enriched = enrichTokensWithConfig(redeemed.tokens, redeemed.config);
 
   const summary = await withVaultLock(agent, async () => {
     const vault = await loadBlindTokenVault(agent);
     const existingKeys = new Set(vault.tokens.map(tokenIdentityKey));
-    const fresh = enriched.filter((t) => !existingKeys.has(tokenIdentityKey(t)));
-    const nextVault: BlindTokenVaultData = { ...vault, version: 2, tokens: [...vault.tokens, ...fresh] };
+    const { pendingRedeem: cur, ...rest } = vault;
+    const nextVault: BlindTokenVaultData = {
+      ...rest, version: 2,
+      tokens: [...vault.tokens, ...enriched.filter((t) => !existingKeys.has(tokenIdentityKey(t)))],
+      ...(cur && cur.requestId !== activeRequestId ? { pendingRedeem: cur } : {}),
+    };
     await saveBlindTokenVault(agent, nextVault);
-    return summarizeBlindTokenVault(nextVault);
+    return summarizeBlindTokenVault(nextVault, nowMs);
   });
-
   return { tokens: enriched, grants: redeemed.grants, summary };
+}
+
+async function tagTokensTargetDid(
+  agent: BlindTokenVaultAgent,
+  resolveDid: (token: StoredBlindToken, pendingIds: Set<string>) => string | undefined,
+): Promise<void> {
+  if (!hasEncryptedSecrets(agent)) return;
+  await withVaultLock(agent, async () => {
+    const vault = await loadBlindTokenVault(agent);
+    const pendingIds = getPendingTokenIds(vault);
+    let changed = false;
+    const tokens = vault.tokens.map((t) => {
+      const next = resolveDid(t, pendingIds);
+      return next && t.targetDid !== next ? ((changed = true), { ...t, targetDid: next }) : t;
+    });
+    if (changed) await saveBlindTokenVault(agent, { ...vault, tokens });
+  });
 }
 
 /** Check vault storage tokens and redeem `inviteCode` only when a blind-token shortfall remains. */
@@ -304,6 +365,7 @@ export async function depositStoredTokensForTargets(
     ownerDid?: string;
     agentDid?: string;
     endpoints: readonly string[];
+    tokenIds?: readonly string[];
     descriptorsByEndpoint?: Readonly<Record<string, ServerBlindTokenDescriptor>>;
     fetchFn?: typeof fetch;
     signal?: AbortSignal;
@@ -316,6 +378,7 @@ export async function depositStoredTokensForTargets(
   const nowMs = params.nowMs ?? Date.now();
   const agentDid = params.agentDid ?? agent.agentDid?.uri;
   const ownerDid = params.ownerDid && params.ownerDid !== agentDid ? params.ownerDid : undefined;
+  const allowedIds = params.tokenIds !== undefined ? new Set(params.tokenIds) : null;
   const inFlight = getInFlightSet(agent);
 
   const normalizedEndpoints = [...new Set(params.endpoints.map(normalizeDwnEndpoint))];
@@ -331,6 +394,14 @@ export async function depositStoredTokensForTargets(
         });
         descriptor = info.blindToken;
       } catch (err) {
+        const failedAud = getCanonicalAudienceForEndpoint(endpoint);
+        if (failedAud) {
+          await tagTokensTargetDid(agent, (t, pendingIds) => {
+            const k = tokenIdentityKey(t);
+            if (t.aud !== failedAud || t.targetDid || isTokenExpired(t, nowMs) || pendingIds.has(k) || inFlight.has(k) || (allowedIds && !allowedIds.has(k))) return undefined;
+            return t.unit === STORAGE_UNIT_PRIMARY ? ownerDid : t.unit === STORAGE_UNIT_AGENT ? agentDid : undefined;
+          }).catch(() => undefined);
+        }
         failed.push({
           endpoint,
           did: ownerDid ?? agentDid ?? '',
@@ -362,11 +433,9 @@ export async function depositStoredTokensForTargets(
         const matches = vault.tokens.filter((t) => {
           const key = tokenIdentityKey(t);
           return (
-            t.aud === descriptor!.audience
-            && t.unit === unit
-            && !isTokenExpired(t, nowMs)
-            && !pendingIds.has(key)
-            && !inFlight.has(key)
+            t.aud === descriptor!.audience && t.unit === unit
+            && (!allowedIds || allowedIds.has(key)) && (!t.targetDid || t.targetDid === did)
+            && !isTokenExpired(t, nowMs) && !pendingIds.has(key) && !inFlight.has(key)
           );
         });
         for (const token of matches) inFlight.add(tokenIdentityKey(token));
@@ -392,7 +461,9 @@ export async function depositStoredTokensForTargets(
             await removeVaultTokens(agent, [token]);
             alreadySpent += 1;
           } else {
-            inFlight.delete(tokenIdentityKey(token));
+            const failedKey = tokenIdentityKey(token);
+            try { await tagTokensTargetDid(agent, (t) => (tokenIdentityKey(t) === failedKey ? did : undefined)); }
+            finally { inFlight.delete(failedKey); }
             failed.push({
               endpoint,
               did,
@@ -458,9 +529,9 @@ export async function finalizePendingRegistration(
     const nextTokens = spentIds.size > 0
       ? vault.tokens.filter((t) => !spentIds.has(tokenIdentityKey(t)))
       : vault.tokens;
+    const { pendingRegistrations: _pending, ...rest } = vault;
     await saveBlindTokenVault(agent, {
-      version: 2,
-      tokens: nextTokens,
+      ...rest, version: 2, tokens: nextTokens,
       ...(remainingPending.length > 0 ? { pendingRegistrations: remainingPending } : {}),
     });
     return true;
@@ -513,11 +584,9 @@ export async function prepareRegistrationAttemptTokens(
     const candidate = vault.tokens.find((t) => {
       const key = tokenIdentityKey(t);
       return (
-        t.aud === params.descriptor.audience
-        && t.unit === requiredUnit
-        && !isTokenExpired(t, nowMs)
-        && !pendingIds.has(key)
-        && !inFlight.has(key)
+        t.aud === params.descriptor.audience && t.unit === requiredUnit
+        && (!t.targetDid || t.targetDid === params.did)
+        && !isTokenExpired(t, nowMs) && !pendingIds.has(key) && !inFlight.has(key)
       );
     });
     if (!candidate) {
@@ -537,7 +606,7 @@ export async function prepareRegistrationAttemptTokens(
         createdAt: new Date(nowMs).toISOString(),
       },
     ];
-    await saveBlindTokenVault(agent, { version: 2, tokens: vault.tokens, pendingRegistrations: nextPending });
+    await saveBlindTokenVault(agent, { ...vault, version: 2, tokens: vault.tokens, pendingRegistrations: nextPending });
     inFlight.add(tokenId);
     return [candidate];
   });

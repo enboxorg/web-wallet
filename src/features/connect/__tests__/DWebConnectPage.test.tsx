@@ -1735,6 +1735,59 @@ describe('DWebConnectPage', () => {
     }
   });
 
+  it('shows a non-blocking inline notice on Done when popup storage handoff partially deposits', async () => {
+    const grants = [{ aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 }];
+    mocks.firstTime = false;
+    mocks.dwnEndpoints = ['https://cf-east.dwn.enbox.id'];
+    useAuthStore.setState({ initialized: true, firstTime: false, agent: mocks.agent as never });
+    mocks.transport.awaitRequest.mockResolvedValue(connectRequest());
+    mocks.transport.sendResponseAwaitingAck.mockResolvedValue(true);
+    mocks.approvePopupConnectRequest.mockResolvedValue('sealed-token');
+    mocks.redeemStorageGrant.mockResolvedValue({
+      tokens: [{ kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'm1', sig: 's1', aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', addedAt: '2026-11-01T00:00:00.000Z' }],
+      grants,
+      summary: { totalTokens: 1, expiredTokenCount: 0, byAudience: {} },
+    });
+    mocks.depositStoredTokensForTargets.mockResolvedValue({
+      deposited: [], alreadySpent: 0,
+      failed: [{ endpoint: 'https://cf-east.dwn.enbox.id', did: 'did:dht:alice', unit: 'storage-1gb-1yr', error: '503' }],
+      remainingTokens: 1,
+    });
+    const openerMock = {
+      postMessage: vi.fn((data: Record<string, unknown>) => {
+        if (data.type === 'enbox:get-storage-handoff') {
+          queueMicrotask(() => {
+            window.dispatchEvent(new MessageEvent('message', {
+              source: openerMock as unknown as MessageEventSource,
+              origin: 'https://app.example',
+              data: { type: 'enbox:storage-handoff', handoffId: 'popupPartialHandoff24' },
+            }));
+          });
+        }
+      }),
+    };
+    Object.defineProperty(window, 'opener', { configurable: true, value: openerMock });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input) === 'https://mint.enbox.id/v1/handoff/popupPartialHandoff24') {
+        return new Response(JSON.stringify({ valid: true, scope: 'storage', grants, expiresAt: '2027-01-01T00:00:00.000Z' }), { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    try {
+      render(<DWebConnectPage />);
+      const approveBtn = await screen.findByRole('button', { name: 'Approve' });
+      await waitFor(() => expect(approveBtn).toBeEnabled());
+      fireEvent.click(approveBtn);
+
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(screen.getByText("Included storage couldn't be applied automatically — retry in Settings → Storage.")).toBeInTheDocument();
+    } finally {
+      mocks.dwnEndpoints = ['https://dwn.example'];
+      fetchSpy.mockRestore();
+    }
+  });
+
   it('upserts a published identity into the identities cache when PoW is cancelled during popup autoCreateIdentity', async () => {
     const publishedIdentity = { did: { uri: 'did:dht:published-popup' }, metadata: { name: 'Cedar Wren' } };
     mocks.firstTime = true;

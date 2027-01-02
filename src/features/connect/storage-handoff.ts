@@ -4,8 +4,11 @@ import {
 } from '@/lib/blind-tokens';
 import {
   type BlindTokenVaultAgent, depositStoredTokensForTargets,
-  type DepositTargetsResult, redeemStorageGrant,
+  type DepositTargetsResult, redeemStorageGrant, tokenIdentityKey,
 } from '@/enbox/blind-token-vault';
+
+export const STORAGE_HANDOFF_RETRY_NOTICE =
+  "Included storage couldn't be applied automatically — retry in Settings → Storage.";
 
 const HANDOFF_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -68,7 +71,10 @@ export async function resolveStorageHandoffPreview(
 
 export type ApplyStorageHandoffResult =
   | { status: 'unavailable' }
-  | ({ status: 'applied'; grants: InviteGrantSpec[] } & DepositTargetsResult);
+  | ({ status: 'applied'; grants: InviteGrantSpec[]; unappliedTokens?: number } & DepositTargetsResult);
+
+export const isStorageHandoffIncomplete = (result: ApplyStorageHandoffResult | null): boolean =>
+  !result || (result.status === 'applied' && (result.failed.length > 0 || (result.unappliedTokens ?? 0) > 0));
 
 /** Redeems `handoffId` from `DEFAULT_MINT_URL` (saving to vault first) and deposits to ownerDid/agentDid. */
 export async function applyStorageHandoff(params: {
@@ -96,9 +102,12 @@ export async function applyStorageHandoff(params: {
     throw err;
   }
 
+  const redeemedTokens = redeemed.tokens ?? [];
   const deposit = await depositStoredTokensForTargets(params.vault, {
     ownerDid: params.ownerDid, agentDid: params.agentDid, endpoints: params.endpoints,
+    tokenIds: redeemedTokens.map(tokenIdentityKey),
     descriptorsByEndpoint: params.descriptorsByEndpoint, fetchFn: params.fetchFn, signal: params.signal,
   });
-  return { status: 'applied', grants: redeemed.grants, ...deposit };
+  const unappliedTokens = Math.max(0, redeemedTokens.length - deposit.deposited.length - deposit.alreadySpent);
+  return { status: 'applied', grants: redeemed.grants, unappliedTokens, ...deposit };
 }

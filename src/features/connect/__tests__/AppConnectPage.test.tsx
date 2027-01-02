@@ -2474,6 +2474,43 @@ describe('AppConnectPage', () => {
         agentDid: 'did:dht:agent',
       }));
       expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(screen.queryByText(/Settings → Storage/i)).not.toBeInTheDocument();
+    } finally {
+      mocks.dwnEndpoints = ['https://dwn.example'];
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('shows a non-blocking inline notice on Connected when storage handoff fails or partially deposits', async () => {
+    mocks.authState.firstTime = false;
+    mocks.dwnEndpoints = ['https://cf-east.dwn.enbox.id'];
+    mocks.identities = [{ did: { uri: 'did:dht:alice' }, metadata: { name: 'Alice' } }];
+    const unlockedAgent = { ...mocks.agent, agentDid: { uri: 'did:dht:agent' } };
+    useAuthStore.setState({ initialized: true, firstTime: false, agent: unlockedAgent as never });
+    mocks.fetchConnectRequest.mockResolvedValue(connectRequest);
+    const grants = [{ aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', count: 1 }];
+    mocks.redeemStorageGrant.mockRejectedValue(new Error('503 Mint unavailable'));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input) === 'https://mint.enbox.id/v1/handoff/failingHandoff24') {
+        return new Response(JSON.stringify({ valid: true, scope: 'storage', grants, expiresAt: '2027-01-01T00:00:00.000Z' }), { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    try {
+      setPageUrl(`?st=failingHandoff24${DEEP_LINK_FRAGMENT}`);
+      renderWithProviders(<AppConnectPage />, {
+        initialRoute: `/connect/app?st=failingHandoff24${DEEP_LINK_FRAGMENT}`,
+      });
+
+      const approve = await screen.findByRole('button', { name: 'Approve' });
+      await waitFor(() => expect(approve).toBeEnabled());
+      fireEvent.click(approve);
+      expect(await screen.findByRole('heading', { name: 'Match the 3 symbols' })).toBeInTheDocument();
+      await confirmMatchingSymbols();
+
+      expect(await screen.findByText('Connected!')).toBeInTheDocument();
+      expect(screen.getByText("Included storage couldn't be applied automatically — retry in Settings → Storage.")).toBeInTheDocument();
     } finally {
       mocks.dwnEndpoints = ['https://dwn.example'];
       fetchSpy.mockRestore();

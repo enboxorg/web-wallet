@@ -138,9 +138,8 @@ import {
   validateStorageInviteCode,
 } from '@/lib/blind-tokens';
 import {
-  applyStorageHandoff,
-  readStorageHandoffId,
-  resolveStorageHandoffPreview,
+  applyStorageHandoff, isStorageHandoffIncomplete, readStorageHandoffId,
+  resolveStorageHandoffPreview, STORAGE_HANDOFF_RETRY_NOTICE,
 } from './storage-handoff';
 import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 
@@ -230,6 +229,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
   );
   const [handoffPreview, setHandoffPreview] = useState<StorageHandoffPreview | null>(null);
   const [handoffCheckedId, setHandoffCheckedId] = useState<string | null>(null);
+  const [storageHandoffNotice, setStorageHandoffNotice] = useState<string | null>(null);
   const [starterInviteCode, setStarterInviteCode] = useState('');
   const [starterInvitePreview, setStarterInvitePreview] = useState<InviteCheckResponse | null>(null);
   const [onboardDwnEndpoints, setOnboardDwnEndpoints] = useState<string[]>(() => [...defaultDwnEndpoints]);
@@ -626,6 +626,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
       : { request, promise: originVerification };
     setFailedReplyMode(undefined);
     setRedirectReturnError(null);
+    setStorageHandoffNotice(null);
     setVerificationHandshake(undefined);
     setHandshakeError(null);
     setRedirectOriginVerified(false);
@@ -649,6 +650,7 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
     setIsDeepLinkCeremony(false);
     setFailedReplyMode(undefined);
     setRedirectReturnError(null);
+    setStorageHandoffNotice(null);
     setConnectionRequest(undefined);
     setVerificationHandshake(undefined);
     setHandshakeError(null);
@@ -782,15 +784,11 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
         const handoffEndpoints = resolvedEndpoints && resolvedEndpoints.length > 0
           ? resolvedEndpoints
           : defaultDwnEndpoints;
-        await applyStorageHandoff({
-          handoffId: storageHandoffId,
-          ownerDid: approveAsDid,
-          agentDid: liveAgent.agentDid?.uri,
-          endpoints: handoffEndpoints,
-          vault: liveAgent,
-        }).catch((err) => {
-          console.warn('Storage handoff failed:', err);
-        });
+        const handoffResult = await applyStorageHandoff({
+          handoffId: storageHandoffId, ownerDid: approveAsDid, agentDid: liveAgent.agentDid?.uri,
+          endpoints: handoffEndpoints, vault: liveAgent,
+        }).catch((err) => { console.warn('Storage handoff failed:', err); return null; });
+        if (isStorageHandoffIncomplete(handoffResult)) setStorageHandoffNotice(STORAGE_HANDOFF_RETRY_NOTICE);
       }
 
       setStatusMessage(
@@ -1826,13 +1824,18 @@ export default function AppConnectPage({ standalone = false }: { standalone?: bo
             tone="success"
             icon={<Check />}
             title={authenticationOnly ? 'Signed in!' : 'Connected!'}
-            message={
-              redirectReturnUrl
-                ? `Returning to ${displayAppName ?? redirectOriginDisplay ?? 'the app'}...`
-                : relayConfirmed
-                  ? 'The requesting application confirmed the connection.'
-                  : `You can return to ${displayAppName ?? 'the app'} now.`
-            }
+            message={(
+              <>
+                <p>
+                  {redirectReturnUrl
+                    ? `Returning to ${displayAppName ?? redirectOriginDisplay ?? 'the app'}...`
+                    : relayConfirmed
+                      ? 'The requesting application confirmed the connection.'
+                      : `You can return to ${displayAppName ?? 'the app'} now.`}
+                </p>
+                {storageHandoffNotice && <ConsentNotice tone="warning" role="status" className="mt-3 text-left">{storageHandoffNotice}</ConsentNotice>}
+              </>
+            )}
             action={redirectReturnUrl ? (
               <div className="w-full space-y-2.5">
                 {redirectReturnError && (

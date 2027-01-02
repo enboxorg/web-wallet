@@ -97,10 +97,8 @@ import {
   validateStorageInviteCode,
 } from '@/lib/blind-tokens';
 import {
-  applyStorageHandoff,
-  readStorageHandoffId,
-  requestOpenerStorageHandoff,
-  resolveStorageHandoffPreview,
+  applyStorageHandoff, isStorageHandoffIncomplete, readStorageHandoffId,
+  requestOpenerStorageHandoff, resolveStorageHandoffPreview, STORAGE_HANDOFF_RETRY_NOTICE,
 } from './storage-handoff';
 import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 import { hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
@@ -156,6 +154,7 @@ export default function DWebConnectPage() {
   const [storageHandoffId, setStorageHandoffId] = useState<string | undefined>(() => readStorageHandoffId());
   const [handoffPreview, setHandoffPreview] = useState<StorageHandoffPreview | null>(null);
   const [handoffCheckedOrigin, setHandoffCheckedOrigin] = useState<string | null>(null);
+  const [storageHandoffNotice, setStorageHandoffNotice] = useState<string | null>(null);
   const [starterInviteCode, setStarterInviteCode] = useState('');
   const [starterInvitePreview, setStarterInvitePreview] = useState<InviteCheckResponse | null>(null);
   const [onboardDwnEndpoints, setOnboardDwnEndpoints] = useState<string[]>(() => [...defaultDwnEndpoints]);
@@ -371,6 +370,7 @@ export default function DWebConnectPage() {
         throw new Error('This profile uses an ID type the app does not support.');
       }
 
+      let handoffIncomplete = false;
       if (storageHandoffId && !isRefresh && !handoffAppliedRef.current) {
         handoffAppliedRef.current = true;
         setStatusMessage('Applying cloud storage...');
@@ -380,15 +380,12 @@ export default function DWebConnectPage() {
         const handoffEndpoints = resolvedEndpoints && resolvedEndpoints.length > 0
           ? resolvedEndpoints
           : defaultDwnEndpoints;
-        await applyStorageHandoff({
-          handoffId: storageHandoffId,
-          ownerDid: approveAsDid,
-          agentDid: liveAgent.agentDid?.uri,
-          endpoints: handoffEndpoints,
-          vault: liveAgent,
-        }).catch((err) => {
-          console.warn('Storage handoff failed:', err);
-        });
+        const handoffResult = await applyStorageHandoff({
+          handoffId: storageHandoffId, ownerDid: approveAsDid, agentDid: liveAgent.agentDid?.uri,
+          endpoints: handoffEndpoints, vault: liveAgent,
+        }).catch((err) => { console.warn('Storage handoff failed:', err); return null; });
+        handoffIncomplete = isStorageHandoffIncomplete(handoffResult);
+        if (handoffIncomplete) setStorageHandoffNotice(STORAGE_HANDOFF_RETRY_NOTICE);
       }
 
       // The agent ceremony owns module preparation end to end:
@@ -454,7 +451,7 @@ export default function DWebConnectPage() {
 
       // Only an acknowledged response is safe to auto-close. Older dapps
       // retain a manual close affordance after the response is delivered.
-      if (confirmed) {
+      if (confirmed && !handoffIncomplete) {
         if (autoCloseTimerRef.current !== null) {
           window.clearTimeout(autoCloseTimerRef.current);
         }
@@ -847,10 +844,17 @@ export default function DWebConnectPage() {
           tone="success"
           icon={<Check />}
           title={connectionConfirmed ? (authenticationOnly ? 'Signed in!' : 'Connected!') : 'Connection response sent'}
-          message={connectionConfirmed
-            ? 'This window will close automatically.'
-            : 'Return to the app to finish, then close this window.'}
-          action={!connectionConfirmed && (
+          message={(
+            <>
+              <p>
+                {connectionConfirmed && !storageHandoffNotice
+                  ? 'This window will close automatically.'
+                  : 'Return to the app to finish, then close this window.'}
+              </p>
+              {storageHandoffNotice && <ConsentNotice tone="warning" role="status" className="mt-3 text-left">{storageHandoffNotice}</ConsentNotice>}
+            </>
+          )}
+          action={(!connectionConfirmed || storageHandoffNotice) && (
             <Button variant="secondary" className="w-full" onClick={() => window.close()}>
               Close
             </Button>

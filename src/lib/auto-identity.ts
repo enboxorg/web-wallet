@@ -15,6 +15,7 @@ import {
   depositStoredTokensForTargets,
   getVaultSummary,
   redeemStorageGrant,
+  tokenIdentityKey,
 } from '@/enbox/blind-token-vault';
 import { createIdentity } from '@/enbox/mutations/identity-mutations';
 import {
@@ -119,10 +120,12 @@ export async function applyOnboardingStorageFunding(params: {
 }): Promise<void> {
   const { agent, dwnEndpoints, funding, serverInfoByEndpoint, acceptedTermsHashesByEndpoint, signal, onStatus } = params;
 
+  let redeemedTokenIds: string[] | undefined;
   if (funding.source === 'handoff') {
     onStatus?.('Applying included cloud storage...');
     try {
-      await redeemStorageGrant(agent, { handoffId: funding.handoffId, signal });
+      const redeemed = await redeemStorageGrant(agent, { handoffId: funding.handoffId, signal });
+      redeemedTokenIds = (redeemed.tokens ?? []).map(tokenIdentityKey);
     } catch (err) {
       if (err instanceof BlindTokenHttpError && (err.status === 404 || err.status === 410)) {
         if ((params.blindEndpoints?.length ?? 0) > 0) {
@@ -136,7 +139,8 @@ export async function applyOnboardingStorageFunding(params: {
   } else if (funding.source === 'invite' && (params.blindEndpoints?.length ?? 0) > 0) {
     throwIfRegistrationAborted(signal);
     onStatus?.('Redeeming storage invite...');
-    await redeemStorageGrant(agent, { code: funding.inviteCode, signal });
+    const redeemed = await redeemStorageGrant(agent, { code: funding.inviteCode, signal });
+    redeemedTokenIds = (redeemed.tokens ?? []).map(tokenIdentityKey);
     throwIfRegistrationAborted(signal);
   } else {
     throwIfRegistrationAborted(signal);
@@ -180,6 +184,7 @@ export async function applyOnboardingStorageFunding(params: {
     await depositStoredTokensForTargets(agent, {
       agentDid: agent.agentDid.uri,
       endpoints: paidEndpoints,
+      ...(redeemedTokenIds ? { tokenIds: redeemedTokenIds } : {}),
       descriptorsByEndpoint,
       signal,
     }).catch(() => undefined);

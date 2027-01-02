@@ -25,7 +25,7 @@ import {
 } from '@/lib/blind-tokens';
 import {
   type BlindTokenVaultSummary, depositStoredTokensForTargets,
-  getReusablePendingRegistrationEndpoints, getVaultSummary, redeemStorageGrant,
+  getReusablePendingRegistrationEndpoints, getVaultSummary, redeemStorageGrant, tokenIdentityKey,
 } from '@/enbox/blind-token-vault';
 import { ensureRegistrationForDids } from '@/enbox/registration';
 import { applyStorageHandoff, formatHandoffBadgeLabel, validateStorageHandoffId } from '@/features/connect/storage-handoff';
@@ -227,9 +227,12 @@ export default function StoragePage() {
     if (!code) { setInviteError('Enter an invite code first.'); return; }
     setInviteBusy('redeem'); setInviteError(null);
     try {
-      await redeemStorageGrant(agent, { code });
+      const redeemed = await redeemStorageGrant(agent, { code });
       setInviteCode(''); setInvitePreview(null);
-      await reportDeposit(await depositStoredTokensForTargets(agent, { ownerDid: activeOwnerDid, agentDid, endpoints: activeEndpoints }));
+      await reportDeposit(await depositStoredTokensForTargets(agent, {
+        ownerDid: activeOwnerDid, agentDid, endpoints: activeEndpoints,
+        tokenIds: (redeemed.tokens ?? []).map(tokenIdentityKey),
+      }));
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to redeem storage invite';
       setInviteError(msg); toast.error(msg);

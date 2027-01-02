@@ -108,6 +108,8 @@ export interface PreparedBlindState {
   inv: Uint8Array;
 }
 
+export interface SerializedPreparedBlindState { kid: string; preparedMsg: string; blindedMsg: string; inv: string; }
+
 export interface StorageLeaseUnitSpec {
   unit: string;
   bytes: number;
@@ -488,43 +490,25 @@ export async function previewStorageHandoff(
   return body as StorageHandoffPreview;
 }
 
-interface PreparedSlot {
-  state: PreparedBlindState;
-  request: BlindedRequestItem;
-  publicKey: CryptoKey;
-}
-
-async function prepareGrantOutputs(
-  grants: readonly InviteGrantSpec[],
-  config: MintConfigDocument,
-): Promise<PreparedSlot[]> {
-  const keyCache = new Map<string, CryptoKey>();
-  const slots: PreparedSlot[] = [];
-
-  for (const grant of grants) {
-    if (!Number.isInteger(grant.count) || grant.count <= 0) {
-      throw new Error(`Invalid storage grant count for ${grant.aud}:${grant.unit}`);
-    }
-    const kid = formatKeyId(grant.aud, grant.unit, config.currentEpoch);
-    let publicKey = keyCache.get(kid);
-    if (!publicKey) {
-      const jwk = config.keys.find((entry) => entry.kid === kid && entry.active);
-      if (!jwk) throw new Error(`Mint config does not contain an active signing key for ${kid}`);
-      publicKey = await importPublicIssuerKey(jwk);
-      keyCache.set(kid, publicKey);
-    }
-    for (let i = 0; i < grant.count; i += 1) {
-      const { state, request } = await createBlindedToken(publicKey, kid);
-      slots.push({ state, request, publicKey });
-    }
-  }
-  return slots;
+async function getIssuerKey(
+  config: MintConfigDocument, kid: string, activeOnly: boolean, cache: Map<string, CryptoKey>,
+): Promise<CryptoKey> {
+  const cached = cache.get(kid);
+  if (cached) return cached;
+  const jwk = config.keys.find((entry) => entry.kid === kid && (!activeOnly || entry.active));
+  if (!jwk) throw new Error(`Mint config does not contain ${activeOnly ? 'an active' : 'a'} signing key for ${kid}`);
+  const key = await importPublicIssuerKey(jwk);
+  cache.set(kid, key);
+  return key;
 }
 
 export async function redeemStorageGrantFromMint(
   params: ({ code: string } | { handoffId: string }) & {
     grants?: readonly InviteGrantSpec[];
     requestId?: string;
+    prepared?: readonly SerializedPreparedBlindState[];
+    onPrepared?: (prepared: SerializedPreparedBlindState[], requestId: string) => Promise<void>;
+    onRedeemHttpError?: (err: BlindTokenHttpError) => Promise<void>;
     config?: MintConfigDocument;
     fetchFn?: typeof fetch;
     signal?: AbortSignal;
@@ -532,61 +516,81 @@ export async function redeemStorageGrantFromMint(
 ): Promise<{ tokens: BlindToken[]; epoch: string; grants: InviteGrantSpec[]; config: MintConfigDocument }> {
   const fetchFn = params.fetchFn ?? fetch;
   const signal = params.signal;
-  const config = params.config ?? (await fetchMintConfig({ fetchFn, signal }));
+  const keyCache = new Map<string, CryptoKey>();
+  let config = params.config;
+  let grants: InviteGrantSpec[] | undefined;
+  let prepared: SerializedPreparedBlindState[];
+  const requestId = params.requestId ?? crypto.randomUUID();
 
-  let grants: InviteGrantSpec[];
-  if (params.grants && params.grants.length > 0) {
-    grants = [...params.grants];
-  } else if ('handoffId' in params) {
-    const preview = await previewStorageHandoff(params.handoffId, { fetchFn, signal });
-    grants = preview.grants;
+  if (params.prepared?.length) {
+    prepared = [...params.prepared];
   } else {
-    const checked = await checkInviteCode(params.code, { fetchFn, signal });
-    const storageScope = checked.scopes?.storage;
-    if (!checked.valid || !storageScope || storageScope.remainingUses <= 0 || storageScope.grants.length === 0) {
-      throw new Error('This storage invite code is invalid, already used, or expired.');
+    config ??= await fetchMintConfig({ fetchFn, signal });
+    if (params.grants?.length) grants = [...params.grants];
+    else if ('handoffId' in params) grants = (await previewStorageHandoff(params.handoffId, { fetchFn, signal })).grants;
+    else {
+      const checked = await checkInviteCode(params.code, { fetchFn, signal });
+      const s = checked.scopes?.storage;
+      if (!checked.valid || !s || s.remainingUses <= 0 || s.grants.length === 0) {
+        throw new Error('This storage invite code is invalid, already used, or expired.');
+      }
+      grants = s.grants;
     }
-    grants = storageScope.grants;
+    prepared = [];
+    for (const grant of grants) {
+      if (!Number.isInteger(grant.count) || grant.count <= 0) throw new Error(`Invalid storage grant count for ${grant.aud}:${grant.unit}`);
+      const kid = formatKeyId(grant.aud, grant.unit, config.currentEpoch);
+      const publicKey = await getIssuerKey(config, kid, true, keyCache);
+      for (let i = 0; i < grant.count; i += 1) {
+        const { state, request } = await createBlindedToken(publicKey, kid);
+        prepared.push({ kid, preparedMsg: toBase64Url(state.preparedMsg), blindedMsg: request.blindedMsg, inv: toBase64Url(state.inv) });
+      }
+    }
+    if (prepared.length === 0) throw new Error('No storage grants available to redeem.');
+    await params.onPrepared?.(prepared, requestId);
   }
 
-  const slots = await prepareGrantOutputs(grants, config);
-  if (slots.length === 0) throw new Error('No storage grants available to redeem.');
-
-  const requestId = params.requestId ?? crypto.randomUUID();
+  const outputs = prepared.map(({ kid, blindedMsg }) => ({ kid, blindedMsg }));
   const payload = 'handoffId' in params
-    ? { handoffId: params.handoffId.trim(), scope: 'storage' as const, outputs: slots.map((s) => s.request), requestId }
-    : { code: params.code.trim(), scope: 'storage' as const, outputs: slots.map((s) => s.request), requestId };
+    ? { handoffId: params.handoffId.trim(), scope: 'storage' as const, outputs, requestId }
+    : { code: params.code.trim(), scope: 'storage' as const, outputs, requestId };
 
   const res = await raceAbort(
     fetchFn(`${DEFAULT_MINT_URL}/v1/invites/redeem`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-      ...(signal ? { signal } : {}),
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload), ...(signal ? { signal } : {}),
     }),
     signal,
   );
   if (!res.ok) {
     const err = await readErrorPayload(res, signal);
-    throw new BlindTokenHttpError(`Storage grant redemption failed (${res.status}): ${err.detail}`, {
+    const httpErr = new BlindTokenHttpError(`Storage grant redemption failed (${res.status}): ${err.detail}`, {
       status: res.status, code: err.code, detail: err.detail,
     });
+    await params.onRedeemHttpError?.(httpErr);
+    throw httpErr;
   }
 
   const body = (await raceAbort(res.json(), signal)) as { epoch?: string; signatures: BlindSignatureItem[] };
-  if (!Array.isArray(body.signatures) || body.signatures.length !== slots.length) {
-    throw new Error(`Expected ${slots.length} blind signatures, received ${body.signatures?.length ?? 0}`);
+  if (!Array.isArray(body.signatures) || body.signatures.length !== prepared.length) {
+    throw new Error(`Expected ${prepared.length} blind signatures, received ${body.signatures?.length ?? 0}`);
   }
+  const resolvedConfig = config ?? (await fetchMintConfig({ fetchFn, signal }));
+  const grantMap = new Map<string, InviteGrantSpec>();
   const tokens: BlindToken[] = [];
-  for (let i = 0; i < slots.length; i += 1) {
-    const slot = slots[i]!;
+  for (let i = 0; i < prepared.length; i += 1) {
+    const item = prepared[i]!;
     const sigItem = body.signatures[i]!;
-    if (sigItem.kid !== slot.state.kid) {
-      throw new Error(`Signature kid mismatch at index ${i}: expected ${slot.state.kid}, got ${sigItem.kid}`);
-    }
-    tokens.push(await finalizeBlindToken(slot.publicKey, slot.state, sigItem.blindSig));
+    if (sigItem.kid !== item.kid) throw new Error(`Signature kid mismatch at index ${i}: expected ${item.kid}, got ${sigItem.kid}`);
+    const p = parseKeyId(item.kid);
+    if (p) grantMap.set(`${p.aud}:${p.unit}`, { aud: p.aud, unit: p.unit, count: (grantMap.get(`${p.aud}:${p.unit}`)?.count ?? 0) + 1 });
+    const publicKey = await getIssuerKey(resolvedConfig, item.kid, false, keyCache);
+    tokens.push(await finalizeBlindToken(publicKey, {
+      kid: item.kid, preparedMsg: fromBase64Url(item.preparedMsg),
+      blindedMsg: fromBase64Url(item.blindedMsg), inv: fromBase64Url(item.inv),
+    }, sigItem.blindSig));
   }
-  return { tokens, epoch: body.epoch ?? config.currentEpoch, grants, config };
+  return { tokens, epoch: body.epoch ?? resolvedConfig.currentEpoch, grants: grants ?? [...grantMap.values()], config: resolvedConfig };
 }
 
 export function doesStorageGrantsCoverAudiences(
