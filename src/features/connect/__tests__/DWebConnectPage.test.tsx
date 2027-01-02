@@ -2469,4 +2469,28 @@ describe('DWebConnectPage', () => {
     expect(confirmedCalls).toHaveLength(0);
     expect(mocks.approvePopupConnectRequest).toHaveBeenCalledTimes(1);
   });
+
+  it('cancels the pending auto-close timer when unmounted after confirmed approval', async () => {
+    const { unmount } = render(<DWebConnectPage />);
+    const approve = await screen.findByRole('button', { name: 'Approve' });
+    await waitFor(() => expect(approve).toBeEnabled());
+
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(approve);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText('Connected!')).toBeInTheDocument();
+
+      unmount();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(window.close).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

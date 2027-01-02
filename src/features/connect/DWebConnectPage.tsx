@@ -158,6 +158,8 @@ export default function DWebConnectPage() {
   const [onboardError, setOnboardError] = useState<string | null>(null);
   const [onboardBusy, setOnboardBusy] = useState(false);
   const onboardAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const autoCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openerStarterClaimedRef = useRef(false);
   const onboardingLeaseWarningRef = useRef<string | null>(null);
   const [openerStarter, setOpenerStarter] = useState<OpenerStarterStorageAvailability | null>(null);
@@ -279,9 +281,17 @@ export default function DWebConnectPage() {
     setShowOverrideConfirm(false);
   }, [approvalDid, connectRequest]);
 
-  // Abort any in-flight onboarding registration if the popup unmounts.
-  useEffect(() => () => {
-    onboardAbortRef.current?.abort(createRegistrationAbortError());
+  // Abort any in-flight onboarding registration and cancel pending auto-close if the popup unmounts.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      onboardAbortRef.current?.abort(createRegistrationAbortError());
+      if (autoCloseTimerRef.current !== null) {
+        clearTimeout(autoCloseTimerRef.current);
+        autoCloseTimerRef.current = null;
+      }
+    };
   }, []);
 
   // Not opened as a popup
@@ -524,8 +534,16 @@ export default function DWebConnectPage() {
 
       // Only an acknowledged response without pending storage warnings is safe
       // to auto-close. Keep the popup open if a DWN lease needs attention.
-      if (confirmed && !leaseWarning) {
-        setTimeout(() => window.close(), 3000);
+      if (confirmed && !leaseWarning && mountedRef.current) {
+        if (autoCloseTimerRef.current !== null) {
+          clearTimeout(autoCloseTimerRef.current);
+        }
+        autoCloseTimerRef.current = setTimeout(() => {
+          autoCloseTimerRef.current = null;
+          if (typeof window !== 'undefined') {
+            window.close();
+          }
+        }, 3000);
       }
     } catch (err) {
       console.error('DWeb connect error:', err);
