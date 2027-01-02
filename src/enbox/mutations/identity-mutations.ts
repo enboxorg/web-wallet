@@ -30,15 +30,13 @@ import {
   type RegistrationExecutionOptions,
 } from '../registration';
 import { getVaultSummary } from '../blind-token-vault';
-import { fetchEndpointBlindTokenInfo, type MintConfigDocument, type ServerBlindTokenDescriptor } from '@/lib/blind-tokens';
+import { fetchEndpointBlindTokenInfo, type ServerBlindTokenDescriptor } from '@/lib/blind-tokens';
 import {
   BLIND_TOKEN_WITH_TOS_UNSUPPORTED_REASON,
   createTimeoutSignal,
   DEFAULT_GATE_TIMEOUT_MS,
-  type EndpointTariffCost,
-  evaluateCreditNeeds,
+  evaluateStorageNeeds,
   parseDwnRegistrationCapabilities,
-  resolveEndpointTariff,
   selectPreferredRegistrationMethod,
   validateBlindTokenDescriptor,
 } from '@/lib/dwn-gate';
@@ -229,7 +227,6 @@ export interface CreateIdentityParams {
   avatar?: Blob;
   hero?: Blob;
   dwnEndpoints: string[];
-  storageBlocksPerEndpoint?: number;
   serverInfoByEndpoint?: Record<string, ServerInfo>;
   acceptedTermsHashesByEndpoint?: Record<string, string>;
   signal?: AbortSignal;
@@ -297,27 +294,11 @@ function preflightIdentityCreationGatesEffect(
 
     if (blindEndpoints.length > 0) {
       const summary = yield* Effect.tryPromise({ try: () => getVaultSummary(agent), catch: sdkError('identity.preflightVault') });
-      const mintConfigs = new Map<string, { config: MintConfigDocument | null; error?: string }>();
-      const blindTariffs: Record<string, EndpointTariffCost> = {};
-      const unavailableTariffEndpoints: string[] = [];
-      for (const ep of blindEndpoints) {
-        const res = yield* Effect.tryPromise({
-          try: () => resolveEndpointTariff(blindDescriptors[ep]!, { preferredMintUrl: summary?.mintUrl, mintConfigs }),
-          catch: sdkError('identity.preflightTariff'),
-        });
-        if (res.status === 'unsupported') return yield* Effect.fail(new Error(res.reason));
-        if (res.status === 'ok') blindTariffs[ep] = res.tariff;
-        else unavailableTariffEndpoints.push(ep);
-      }
-      const needs = evaluateCreditNeeds(blindEndpoints, blindDescriptors, summary, {
-        tariffs: blindTariffs,
-        unavailableTariffEndpoints,
-      });
+      const needs = evaluateStorageNeeds(blindEndpoints, blindDescriptors, summary);
       if (needs.incompatibleMintMessage) return yield* Effect.fail(new Error(needs.incompatibleMintMessage));
-      if (needs.priceUnavailableMessage) return yield* Effect.fail(new Error(needs.priceUnavailableMessage));
-      if (needs.shortfall > 0) {
+      if (needs.missingEndpoints.length > 0) {
         return yield* Effect.fail(new Error(
-          `Insufficient credits: need ${needs.totalNeeded}, have ${needs.coveredCredits} to register with ${blindEndpoints.join(', ')}. Claim a storage invite or add credits first.`,
+          `A storage grant is required to register with ${needs.missingEndpoints.join(', ')}. Redeem a storage invite in Settings -> Storage first.`,
         ));
       }
     }
@@ -409,7 +390,6 @@ export function createIdentityEffect(params: CreateIdentityParams) {
       //    sync option setup hot-adds a subscription that requires the DID
       //    to be a recognised tenant on the remote DWN.
       const regOptions: RegistrationExecutionOptions = {
-        ...(params.storageBlocksPerEndpoint ? { storageBlocksPerEndpoint: params.storageBlocksPerEndpoint } : {}),
         ...(resolvedServerInfo ? { serverInfoByEndpoint: resolvedServerInfo } : {}),
         ...(params.acceptedTermsHashesByEndpoint
           ? { acceptedTermsHashesByEndpoint: params.acceptedTermsHashesByEndpoint }

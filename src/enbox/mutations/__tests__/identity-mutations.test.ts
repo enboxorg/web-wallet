@@ -656,7 +656,7 @@ describe('identity mutations', () => {
     });
   });
 
-  it('fails BEFORE identity.create on missing ToS, blind-token+ToS, missing blindToken metadata, or missing credits (0 leaked DIDs)', async () => {
+  it('fails BEFORE identity.create on missing ToS, blind-token+ToS, missing blindToken metadata, or missing storage grant (0 leaked DIDs)', async () => {
     const agent = createAgent('did:dht:never-leaked') as ReturnType<typeof createAgent> & {
       secrets: { get: ReturnType<typeof vi.fn>; put: ReturnType<typeof vi.fn> };
       rpc: { getServerInfo: ReturnType<typeof vi.fn> };
@@ -686,102 +686,42 @@ describe('identity mutations', () => {
     } finally { fetchSpy.mockRestore(); }
     expect(agent.identity.create).not.toHaveBeenCalled();
 
-    // Direct GET /info returns valid blindToken when rpc.getServerInfo strips it -> blocks before identity.create when credits missing.
-    const mintConfig = {
-      version: 1, issuer: 'https://mint.enbox.id', suite: 'RSABSSA-SHA384-PSS-Randomized', creditValueUsdCents: 25,
-      mintDenominations: [{ unit: 'c1', credits: 1 }],
-      tariffs: [
-        { aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', credits: 1 },
-        { aud: 'dwn-expensive', unit: 'storage-100mb-1yr', credits: 2 },
-      ],
-      currentEpoch: '2026-Q4', issuedAt: '2026-10-01T00:00:00.000Z',
-      keys: [
-        { kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-cf-east:storage-50mb-1yr:2026-Q4', aud: 'dwn-cf-east', unit: 'storage-50mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true },
-        { kty: 'RSA', n: 'n', e: 'AQAB', alg: 'PS384', use: 'sig', kid: 'dwn-expensive:storage-100mb-1yr:2026-Q4', aud: 'dwn-expensive', unit: 'storage-100mb-1yr', epoch: '2026-Q4', notAfter: '2027-01-01T00:00:00.000Z', redeemBefore: '2028-01-01T00:00:00.000Z', active: true },
-      ],
-    };
+    // Direct GET /info returns valid blindToken when rpc.getServerInfo strips it -> blocks before identity.create when storage grant missing.
     agent.rpc.getServerInfo.mockResolvedValueOnce({ registrationRequirements: ['blind-token-v1'] });
-    const fallbackSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      if (String(input).endsWith('/.well-known/mint-config.json')) {
-        return new Response(JSON.stringify(mintConfig), { status: 200 });
-      }
-      return new Response(JSON.stringify({
+    const fallbackSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({
         registrationRequirements: ['blind-token-v1'],
         blindToken: {
           audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
-          units: [{ unit: 'storage-50mb-1yr', bytes: 52_428_800, durationSeconds: 31_536_000 }],
+          units: [{ unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
         },
-      }), { status: 200 });
-    });
+      }), { status: 200 }),
+    );
     try {
-      await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://fallback.example'] }))
-        .rejects.toThrow(/Insufficient credits/i);
+      await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://cf-east.dwn.enbox.id'] }))
+        .rejects.toThrow(/storage grant is required/i);
     } finally { fallbackSpy.mockRestore(); }
     expect(agent.identity.create).not.toHaveBeenCalled();
 
-    // Finding #3: 2-credit mint tariff with only 1 credit in vault fails preflight BEFORE identity.create (0 leaked DIDs).
+    // When vault holds a matching storage-1gb-1yr token, preflight passes even without hitting Mint.
     const { BLIND_TOKENS_SECRET_KEY } = await import('../../blind-token-vault');
     const vaultBytes = new TextEncoder().encode(JSON.stringify({
-      version: 1, mintUrl: 'https://mint.enbox.id',
-      mintCredits: [{ kid: 'mint:c1:2026-Q4', msg: 'm1', sig: 's1', credits: 1, addedAt: '2026-11-23T00:00:00.000Z' }],
-      serviceTokens: {},
+      version: 2,
+      tokens: [{
+        kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', msg: 'sm1', sig: 'ss1',
+        aud: 'dwn-cf-east', unit: 'storage-1gb-1yr', addedAt: '2026-11-23T00:00:00.000Z',
+      }],
     }));
     agent.secrets.get.mockImplementation(async (k: string) => (k === BLIND_TOKENS_SECRET_KEY ? vaultBytes : undefined));
     agent.rpc.getServerInfo.mockResolvedValueOnce({
       registrationRequirements: ['blind-token-v1'],
       blindToken: {
-        audience: 'dwn-expensive', issuerUrls: ['https://mint.enbox.id'],
-        units: [{ unit: 'storage-100mb-1yr', bytes: 104_857_600, durationSeconds: 31_536_000 }],
+        audience: 'dwn-cf-east', issuerUrls: ['https://mint.enbox.id'],
+        units: [{ unit: 'storage-1gb-1yr', bytes: 1024 ** 3, durationSeconds: 31_536_000 }],
       },
     });
-    const tariffSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      if (String(input).endsWith('/.well-known/mint-config.json')) {
-        return new Response(JSON.stringify(mintConfig), { status: 200 });
-      }
-      return new Response('missing', { status: 404 });
-    });
-    try {
-      await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://expensive.example'] }))
-        .rejects.toThrow(/Insufficient credits: need 2, have 1/i);
-    } finally { tariffSpy.mockRestore(); }
-    expect(agent.identity.create).not.toHaveBeenCalled();
-
-    // High #2: Mint outage (503) blocks identity creation BEFORE DID publication when a fresh mint exchange is needed.
-    agent.rpc.getServerInfo.mockResolvedValueOnce({
-      registrationRequirements: ['blind-token-v1'],
-      blindToken: {
-        audience: 'dwn-expensive', issuerUrls: ['https://mint.enbox.id'],
-        units: [{ unit: 'storage-100mb-1yr', bytes: 104_857_600, durationSeconds: 31_536_000 }],
-      },
-    });
-    const outageSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('unavailable', { status: 503 }));
-    try {
-      await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://outage.example'] }))
-        .rejects.toThrow(/Unable to verify storage pricing/i);
-    } finally { outageSpy.mockRestore(); }
-    expect(agent.identity.create).not.toHaveBeenCalled();
-
-    // High #2 preservation: When vault already holds a matching service token, mint 503 does NOT block identity creation.
-    const serviceVaultBytes = new TextEncoder().encode(JSON.stringify({
-      version: 1, mintUrl: 'https://mint.enbox.id',
-      mintCredits: [],
-      serviceTokens: {
-        'dwn-expensive': [{ kid: 'dwn-expensive:storage-100mb-1yr:2026-Q4', msg: 'sm1', sig: 'ss1', credits: 2, addedAt: '2026-11-23T00:00:00.000Z' }],
-      },
-    }));
-    agent.secrets.get.mockImplementation(async (k: string) => (k === BLIND_TOKENS_SECRET_KEY ? serviceVaultBytes : undefined));
-    agent.rpc.getServerInfo.mockResolvedValueOnce({
-      registrationRequirements: ['blind-token-v1'],
-      blindToken: {
-        audience: 'dwn-expensive', issuerUrls: ['https://mint.enbox.id'],
-        units: [{ unit: 'storage-100mb-1yr', bytes: 104_857_600, durationSeconds: 31_536_000 }],
-      },
-    });
-    const serviceOutageSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('unavailable', { status: 503 }));
-    try {
-      await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://outage.example'] }))
-        .resolves.toMatchObject({ did: { uri: 'did:dht:never-leaked' } });
-    } finally { serviceOutageSpy.mockRestore(); }
+    await expect(createIdentity(agent, { persona: 'P', displayName: 'A', dwnEndpoints: ['https://cf-east.dwn.enbox.id'] }))
+      .resolves.toMatchObject({ did: { uri: 'did:dht:never-leaked' } });
     expect(agent.identity.create).toHaveBeenCalledOnce();
   });
 });

@@ -13,7 +13,7 @@ const DWebConnectPage = lazy(() => import('@/features/connect/DWebConnectPage'))
 const SettingsPage = lazy(() => import('@/features/settings/SettingsPage'));
 const SecurityPage = lazy(() => import('@/features/settings/SecurityPage'));
 const BackupPage = lazy(() => import('@/features/settings/BackupPage'));
-const CreditsPage = lazy(() => import('@/features/settings/CreditsPage'));
+const StoragePage = lazy(() => import('@/features/settings/StoragePage'));
 const NotFoundPage = lazy(() => import('@/features/NotFoundPage'));
 
 export const routes: RouteObject[] = [
@@ -29,6 +29,7 @@ export const routes: RouteObject[] = [
   { path: 'settings', element: <SettingsPage /> },
   { path: 'settings/security', element: <SecurityPage /> },
   { path: 'settings/backup', element: <BackupPage /> },
-  { path: 'settings/credits', element: <CreditsPage /> },
+  { path: 'storage', element: <StoragePage /> },
+  { path: 'settings/storage', element: <StoragePage /> },
   { path: '*', element: <NotFoundPage /> },
 ];

@@ -18,6 +18,7 @@ import {
   getVaultSummary,
   type BlindTokenVaultSummary,
 } from '@/enbox/blind-token-vault';
+import { redeemInviteForShortfall } from '@/lib/auto-identity';
 import {
   checkBlindTokenTenantStatus,
   createRegistrationAbortError,
@@ -28,11 +29,10 @@ import {
   throwIfRegistrationAborted,
   type BlindTokenTenantQuotaStatus,
 } from '@/enbox/registration';
-import type { InvitePreview } from '@/lib/blind-tokens';
-import { evaluateCreditNeeds, formatEndpointHost, hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
+import type { InviteCheckResponse } from '@/lib/blind-tokens';
+import { evaluateStorageNeeds, formatEndpointHost, hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
 import { type GateSnapshot, useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 import { POW_PROGRESS_DETAIL } from '@/features/connect/connect-progress';
-import { claimInviteForShortfall } from '@/features/connect/starter-storage-handoff';
 
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
@@ -83,7 +83,7 @@ function EditIdentityForm({ did }: { did: string }) {
   const [reusablePendingEndpoints, setReusablePendingEndpoints] = useState<Set<string>>(() => new Set());
   const [quotaByEndpoint, setQuotaByEndpoint] = useState<Record<string, BlindTokenTenantQuotaStatus>>({});
   const [inviteCode, setInviteCode] = useState('');
-  const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
+  const [invitePreview, setInvitePreview] = useState<InviteCheckResponse | null>(null);
   const [savingEndpoints, setSavingEndpoints] = useState(false);
   const [registering, setRegistering] = useState(false);
   const [registrationStatus, setRegistrationStatus] = useState<string | null>(null);
@@ -109,7 +109,7 @@ function EditIdentityForm({ did }: { did: string }) {
   const isBusy = updateProfile.isPending || updateEndpoints.isPending || savingEndpoints || registering;
 
   const gates = useDwnEndpointGates(dwnEndpoints);
-  const creditEndpointsKey = gates.creditEndpoints.join('|');
+  const blindEndpointsKey = gates.blindEndpoints.join('|');
 
   const checkQuotas = (eps: readonly string[], descriptors: typeof gates.blindDescriptors) =>
     Promise.all(eps.map(async (ep) => [
@@ -120,12 +120,12 @@ function EditIdentityForm({ did }: { did: string }) {
     ] as const));
 
   useEffect(() => {
-    if (!agent || gates.creditEndpoints.length === 0) { setQuotaByEndpoint({}); setReusablePendingEndpoints(new Set()); return; }
+    if (!agent || gates.blindEndpoints.length === 0) { setQuotaByEndpoint({}); setReusablePendingEndpoints(new Set()); return; }
     let cancelled = false;
     void Promise.all([
       getVaultSummary(agent).catch(() => null),
       getReusablePendingRegistrationEndpoints(agent, did),
-      checkQuotas(gates.creditEndpoints, gates.blindDescriptors),
+      checkQuotas(gates.blindEndpoints, gates.blindDescriptors),
     ]).then(([summary, reusable, statuses]) => {
       if (!cancelled) {
         setVaultSummary(summary);
@@ -135,21 +135,18 @@ function EditIdentityForm({ did }: { did: string }) {
     });
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agent, did, creditEndpointsKey]);
+  }, [agent, did, blindEndpointsKey]);
 
-  const unregisteredCreditEndpoints = useMemo(
-    () => gates.creditEndpoints.filter((ep) => quotaByEndpoint[ep]?.state === 'unregistered' && !reusablePendingEndpoints.has(ep)),
-    [gates.creditEndpoints, quotaByEndpoint, reusablePendingEndpoints],
+  const unregisteredBlindEndpoints = useMemo(
+    () => gates.blindEndpoints.filter((ep) => quotaByEndpoint[ep]?.state === 'unregistered' && !reusablePendingEndpoints.has(ep)),
+    [gates.blindEndpoints, quotaByEndpoint, reusablePendingEndpoints],
   );
-  const lowStorageEndpoints = useMemo(() => gates.creditEndpoints.filter((ep) => { const s = quotaByEndpoint[ep]; return s?.state === 'registered' && s.lowStorage; }), [gates.creditEndpoints, quotaByEndpoint]);
-  const creditNeeds = useMemo(
-    () => evaluateCreditNeeds(unregisteredCreditEndpoints, gates.blindDescriptors, vaultSummary, {
-      tariffs: gates.blindTariffs,
-      unavailableTariffEndpoints: gates.unavailableTariffEndpoints,
-    }),
-    [unregisteredCreditEndpoints, gates.blindDescriptors, gates.blindTariffs, gates.unavailableTariffEndpoints, vaultSummary],
+  const lowStorageEndpoints = useMemo(() => gates.blindEndpoints.filter((ep) => { const s = quotaByEndpoint[ep]; return s?.state === 'registered' && s.lowStorage; }), [gates.blindEndpoints, quotaByEndpoint]);
+  const storageNeeds = useMemo(
+    () => evaluateStorageNeeds(unregisteredBlindEndpoints, gates.blindDescriptors, vaultSummary),
+    [unregisteredBlindEndpoints, gates.blindDescriptors, vaultSummary],
   );
-  const creditBlock = creditNeeds.incompatibleMintMessage ?? creditNeeds.priceUnavailableMessage;
+  const creditBlock = storageNeeds.incompatibleMintMessage;
 
   // Avatar state
   const [avatarFile, setAvatarFile] = useState<File | null>(null);
@@ -218,15 +215,15 @@ function EditIdentityForm({ did }: { did: string }) {
   }
 
   function refreshVaultAndPendingState(
-    creditEndpoints: readonly string[] = gates.creditEndpoints,
+    blindEndpoints: readonly string[] = gates.blindEndpoints,
     blindDescriptors: typeof gates.blindDescriptors = gates.blindDescriptors,
   ) {
     if (!agent) return;
     void Promise.all([
       getVaultSummary(agent).catch(() => null),
       getReusablePendingRegistrationEndpoints(agent, did),
-      creditEndpoints.length > 0
-        ? checkQuotas(creditEndpoints, blindDescriptors)
+      blindEndpoints.length > 0
+        ? checkQuotas(blindEndpoints, blindDescriptors)
         : Promise.resolve(null),
     ]).then(([summary, reusable, statuses]) => {
       setVaultSummary(summary);
@@ -236,17 +233,17 @@ function EditIdentityForm({ did }: { did: string }) {
   }
 
   async function ensureCreditFundingForSubmit(snapshot: GateSnapshot): Promise<boolean> {
-    if (snapshot.creditEndpoints.length === 0 || !agent) return true;
+    if (snapshot.blindEndpoints.length === 0 || !agent) return true;
     const [reusable, statuses] = await Promise.all([
       getReusablePendingRegistrationEndpoints(agent, did),
-      checkQuotas(snapshot.creditEndpoints, snapshot.blindDescriptors),
+      checkQuotas(snapshot.blindEndpoints, snapshot.blindDescriptors),
     ]);
     setReusablePendingEndpoints(reusable);
     setQuotaByEndpoint(Object.fromEntries(statuses));
     const blocked = statuses.find(([, s]) => s.state === 'suspended' || s.state === 'unknown');
     if (blocked) {
       const msg = blocked[1].state === 'suspended'
-        ? `Account is suspended on ${blocked[0]}. No storage credit or invite was spent.`
+        ? `Account is suspended on ${blocked[0]}. No storage grant or invite was spent.`
         : formatUnknownQuotaError(blocked[0], blocked[1].state === 'unknown' ? blocked[1].error : undefined);
       setEndpointError(msg);
       toast.error(msg);
@@ -256,13 +253,16 @@ function EditIdentityForm({ did }: { did: string }) {
       .filter(([ep, s]) => s.state === 'unregistered' && !reusable.has(ep))
       .map(([ep]) => ep);
     if (unregistered.length > 0) {
-      const funded = await claimInviteForShortfall({
-        agent, creditEndpoints: unregistered, blindDescriptors: snapshot.blindDescriptors,
-        blindTariffs: snapshot.blindTariffs, unavailableTariffEndpoints: snapshot.unavailableTariffEndpoints,
-        inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary,
+      const funded = await redeemInviteForShortfall({
+        agent,
+        blindEndpoints: unregistered,
+        blindDescriptors: snapshot.blindDescriptors,
+        inviteCode,
+        cachedPreview: invitePreview,
+        fallbackSummary: vaultSummary,
       });
       setVaultSummary(funded.summary);
-      if (funded.claimed) { setInviteCode(''); setInvitePreview(null); }
+      if (funded.redeemed) { setInviteCode(''); setInvitePreview(null); }
     }
     return true;
   }
@@ -338,7 +338,7 @@ function EditIdentityForm({ did }: { did: string }) {
       }
       setRegistrationStatus(null);
       setRegistering(false);
-      refreshVaultAndPendingState(verifiedSnapshot?.creditEndpoints, verifiedSnapshot?.blindDescriptors);
+      refreshVaultAndPendingState(verifiedSnapshot?.blindEndpoints, verifiedSnapshot?.blindDescriptors);
     }
   }
 
@@ -531,15 +531,23 @@ function EditIdentityForm({ did }: { did: string }) {
             {lowStorageEndpoints.length > 0 && (
               <div role="status" className="flex items-start gap-2.5 rounded-xl border border-warning/30 bg-warning/[0.06] px-3.5 py-2.5 text-xs text-text-secondary">
                 <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
-                <p>Storage is full on <span className="font-mono text-text-primary">{lowStorageEndpoints.map(formatEndpointHost).join(', ')}</span>. Saving keeps this registered node without re-charging; manage storage in Settings -&gt; Credits &amp; Storage.</p>
+                <p>Storage is full on <span className="font-mono text-text-primary">{lowStorageEndpoints.map(formatEndpointHost).join(', ')}</span>. Saving keeps this registered node without re-charging; manage storage in Settings -&gt; Storage.</p>
               </div>
             )}
             {(gates.blockingMessage ?? creditBlock) && (
               <p className="text-sm text-error" role="alert">{gates.blockingMessage ?? creditBlock}</p>
             )}
             <TermsOfServiceBox termsEndpoints={gates.termsEndpoints} acceptedHashes={gates.acceptedTerms} disabled={isBusy} onToggle={(ep, hash, acc) => { setEndpointError(null); gates.toggleTerms(ep, hash, acc); }} />
-            {!creditBlock && creditNeeds.shortfall > 0 && (
-              <StarterStorageInviteBox blindEndpointCount={creditNeeds.shortfall} creditEndpoints={unregisteredCreditEndpoints} hint={`Registering these ${hasEnboxCloudEndpoint(unregisteredCreditEndpoints) ? 'cloud' : 'DWN'} nodes needs ${creditNeeds.totalNeeded} credit${creditNeeds.totalNeeded === 1 ? '' : 's'} (${creditNeeds.coveredCredits} in vault; ${creditNeeds.shortfall} more needed).`} inviteCode={inviteCode} onInviteCodeChange={(code) => { setInviteCode(code); setEndpointError(null); }} preview={invitePreview} onPreviewChange={setInvitePreview} />
+            {!creditBlock && storageNeeds.missingEndpoints.length > 0 && (
+              <StarterStorageInviteBox
+                requiredAudiences={storageNeeds.missingAudiences}
+                blindEndpoints={unregisteredBlindEndpoints}
+                hint={`Registering these ${hasEnboxCloudEndpoint(unregisteredBlindEndpoints) ? 'cloud' : 'DWN'} nodes requires a storage invite code.`}
+                inviteCode={inviteCode}
+                onInviteCodeChange={(code) => { setInviteCode(code); setEndpointError(null); }}
+                preview={invitePreview}
+                onPreviewChange={setInvitePreview}
+              />
             )}
             {registering && registrationStatus && (
               <div

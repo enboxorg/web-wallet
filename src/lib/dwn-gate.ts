@@ -1,5 +1,5 @@
 /**
- * DWN endpoint gate probing, tariff evaluation, and blind-token validation.
+ * DWN endpoint gate probing, storage-grant evaluation, and blind-token validation.
  */
 
 import {
@@ -11,15 +11,14 @@ import {
 } from '@enbox/dwn-clients';
 import type { BadgeTone } from '@/components/ui/Badge';
 import {
-  chooseStorageUnit,
   DEFAULT_MINT_URL,
-  isMintAcceptedByDescriptor,
-  type MintConfigDocument,
-  resolveMintUrl,
+  isCanonicalAudienceClaimValid,
+  isCanonicalEndpointAudienceMatch,
+  isDefaultMintAcceptedByDescriptor,
   resolveSameOriginEndpointUrl,
   type ServerBlindTokenDescriptor,
+  STORAGE_UNIT_PRIMARY,
   type StorageLeaseUnitSpec,
-  UnsupportedStorageTariffError,
   validateBlindTokenServiceUrl,
 } from '@/lib/blind-tokens';
 import { normalizeDwnEndpoint } from '@/lib/dwn-endpoints';
@@ -38,12 +37,6 @@ export const BLIND_TOKEN_WITH_TOS_UNSUPPORTED_REASON =
 
 export type EndpointGateKind = 'open' | 'proof-of-work' | 'blind-token' | 'provider-auth' | 'unsupported';
 
-export interface EndpointTariffCost {
-  readonly unit: string;
-  readonly creditsPerBlock: number;
-  readonly mintUrl: string;
-}
-
 export interface EndpointProbeResult {
   readonly raw: string;
   readonly normalized?: string;
@@ -52,9 +45,6 @@ export interface EndpointProbeResult {
   readonly serverInfo?: ServerInfo;
   readonly capabilities?: DwnRegistrationCapabilities;
   readonly blindDescriptor?: ServerBlindTokenDescriptor;
-  readonly blindTariff?: EndpointTariffCost;
-  readonly blindTariffStatus?: 'verified' | 'unavailable';
-  readonly blindTariffError?: string;
   readonly requiresTermsOfService: boolean;
   readonly termsText?: string;
   readonly termsHash?: string;
@@ -62,16 +52,12 @@ export interface EndpointProbeResult {
   readonly error?: string;
 }
 
-export interface CreditVaultLike {
-  readonly mintUrl: string;
-  readonly totalCredits: number;
-  readonly serviceTokenCounts: Readonly<Record<string, { count: number; totalCredits: number }>>;
-  readonly serviceTokensByUnit?: Readonly<Record<string, Readonly<Record<string, number>>>>;
+export interface StorageVaultSummaryLike {
+  readonly totalTokens: number;
+  readonly byAudience: Readonly<Record<string, Readonly<Record<string, number>>>>;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-const isValidMintConfig = (v: unknown): v is MintConfigDocument =>
-  isObj(v) && Array.isArray(v.tariffs) && Array.isArray(v.keys) && typeof v.currentEpoch === 'string';
 
 export const formatEndpointHost = (endpoint: string): string => {
   try { return new URL(endpoint).host; } catch { return endpoint; }
@@ -99,11 +85,7 @@ export function createTimeoutSignal(timeoutMs: number, ...externalSignals: Array
   const alreadyAborted = externalSignals.find((signal) => signal?.aborted);
   if (alreadyAborted) {
     controller.abort(alreadyAborted.reason);
-    return {
-      signal: controller.signal,
-      didTimeout: () => false,
-      cleanup: () => {},
-    };
+    return { signal: controller.signal, didTimeout: () => false, cleanup: () => {} };
   }
 
   let timedOut = false;
@@ -125,9 +107,7 @@ export function createTimeoutSignal(timeoutMs: number, ...externalSignals: Array
     didTimeout: () => timedOut,
     cleanup: () => {
       clearTimeout(timer);
-      for (const { signal, handler } of listeners) {
-        signal.removeEventListener('abort', handler);
-      }
+      for (const { signal, handler } of listeners) signal.removeEventListener('abort', handler);
     },
   };
 }
@@ -160,6 +140,9 @@ export function validateBlindTokenDescriptor(
     const rawReg = typeof raw.registrationUrl === 'string' ? raw.registrationUrl.trim() : '';
     const rawQuota = typeof raw.quotaUrl === 'string' ? raw.quotaUrl.trim() : '';
     const base = endpoint ? validateBlindTokenServiceUrl(endpoint, 'DWN endpoint') : undefined;
+    if (base && !isCanonicalAudienceClaimValid(base, audience)) {
+      return { ok: false, reason: `Endpoint ${formatEndpointHost(base)} cannot claim storage audience ${audience}.` };
+    }
     const registrationUrl = base ? resolveSameOriginEndpointUrl(base, rawReg || undefined, '/registration', 'registrationUrl') : (rawReg ? validateBlindTokenServiceUrl(rawReg, 'registrationUrl') : '');
     const quotaUrl = base ? resolveSameOriginEndpointUrl(base, rawQuota || undefined, '/registration/quota', 'quotaUrl') : (rawQuota ? validateBlindTokenServiceUrl(rawQuota, 'quotaUrl') : '');
     return { ok: true, descriptor: { audience, issuerUrls, units, registrationUrl, quotaUrl } };
@@ -168,52 +151,9 @@ export function validateBlindTokenDescriptor(
   }
 }
 
-export async function resolveEndpointTariff(
-  descriptor: ServerBlindTokenDescriptor,
-  options?: {
-    preferredMintUrl?: string;
-    fetchFn?: typeof fetch;
-    timeoutMs?: number;
-    signal?: AbortSignal;
-    mintConfigs?: Map<string, { config: MintConfigDocument | null; error?: string }>;
-  },
-): Promise<{ status: 'ok'; tariff: EndpointTariffCost } | { status: 'unsupported'; reason: string } | { status: 'unavailable'; reason: string }> {
-  let mintUrl: string;
-  try { mintUrl = resolveMintUrl(descriptor.issuerUrls, options?.preferredMintUrl); }
-  catch (err) { return { status: 'unavailable', reason: err instanceof Error ? err.message : 'Unable to determine mint URL.' }; }
-
-  let entry = options?.mintConfigs?.get(mintUrl);
-  if (entry === undefined) {
-    const fetchFn = options?.fetchFn ?? fetch;
-    const timeout = createTimeoutSignal(options?.timeoutMs ?? DEFAULT_GATE_TIMEOUT_MS, options?.signal);
-    try {
-      const res = await fetchFn(`${mintUrl}/.well-known/mint-config.json`, { method: 'GET', headers: { accept: 'application/json' }, signal: timeout.signal });
-      if (!res.ok) {
-        entry = { config: null, error: `HTTP ${res.status} loading mint pricing from ${formatEndpointHost(mintUrl)}.` };
-      } else {
-        const parsed = await res.json().catch(() => null);
-        entry = isValidMintConfig(parsed)
-          ? { config: parsed }
-          : { config: null, error: `Invalid mint pricing response from ${formatEndpointHost(mintUrl)}.` };
-      }
-    } catch (err) {
-      entry = { config: null, error: err instanceof Error ? err.message : `Unable to reach ${formatEndpointHost(mintUrl)}.` };
-    } finally { timeout.cleanup(); }
-    options?.mintConfigs?.set(mintUrl, entry);
-  }
-  if (!entry.config) return { status: 'unavailable', reason: entry.error ?? `Unable to verify storage pricing from ${formatEndpointHost(mintUrl)}.` };
-  try {
-    const { tariff } = chooseStorageUnit(entry.config, descriptor);
-    return { status: 'ok', tariff: { unit: tariff.unit, creditsPerBlock: tariff.credits, mintUrl } };
-  } catch (err) {
-    if (err instanceof UnsupportedStorageTariffError) return { status: 'unsupported', reason: err.message };
-    return { status: 'unavailable', reason: err instanceof Error ? err.message : 'Unable to resolve storage tariff.' };
-  }
-}
-
 export async function probeDwnEndpoint(
   raw: string,
-  options?: { signal?: AbortSignal; fetchFn?: typeof fetch; timeoutMs?: number; preferredMintUrl?: string },
+  options?: { signal?: AbortSignal; fetchFn?: typeof fetch; timeoutMs?: number },
 ): Promise<EndpointProbeResult> {
   const endpoint = normalizeDwnEndpoint(raw);
   const fetchFn = options?.fetchFn ?? fetch;
@@ -247,16 +187,10 @@ export async function probeDwnEndpoint(
     if (capabilities.requiresTermsOfService) return fail('ready', BLIND_TOKEN_WITH_TOS_UNSUPPORTED_REASON, { serverInfo, capabilities, requiresTermsOfService: true });
     const v = validateBlindTokenDescriptor(capabilities.blindToken, endpoint);
     if (!v.ok) return fail('ready', v.reason, { serverInfo, capabilities });
-    const tariffRes = await resolveEndpointTariff(v.descriptor, { preferredMintUrl: options?.preferredMintUrl, fetchFn, timeoutMs, signal: options?.signal });
-    if (tariffRes.status === 'unsupported') return fail('ready', tariffRes.reason, { serverInfo, capabilities, blindDescriptor: v.descriptor });
     return {
       raw, normalized: endpoint, status: 'ready', kind: 'blind-token',
       serverInfo: { ...serverInfo, blindToken: v.descriptor } as ServerInfo,
-      capabilities, blindDescriptor: v.descriptor,
-      ...(tariffRes.status === 'ok'
-        ? { blindTariff: tariffRes.tariff, blindTariffStatus: 'verified' as const }
-        : { blindTariffStatus: 'unavailable' as const, blindTariffError: tariffRes.reason }),
-      requiresTermsOfService: false,
+      capabilities, blindDescriptor: v.descriptor, requiresTermsOfService: false,
     };
   }
 
@@ -275,106 +209,79 @@ export async function probeDwnEndpoint(
   return { raw, normalized: endpoint, status: 'ready', kind: method, serverInfo, capabilities, requiresTermsOfService: capabilities.requiresTermsOfService, ...terms };
 }
 
-export function evaluateCreditNeeds(
-  creditEndpoints: readonly string[],
+/** Queries `/info` on each endpoint and returns the subset requiring `blind-token-v1`. */
+export async function detectBlindTokenEndpoints(
+  endpoints: readonly string[],
+  fetchFn?: typeof fetch,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  if (!Array.isArray(endpoints) || endpoints.length === 0 || signal?.aborted) return [];
+  const checks = await Promise.all(
+    endpoints.map(async (endpoint) => {
+      try {
+        const result = await probeDwnEndpoint(endpoint, { fetchFn, signal });
+        return result.status === 'ready' && result.kind === 'blind-token' ? endpoint : null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  return checks.filter((item): item is string => item !== null);
+}
+
+/** Evaluates which blind-token DWN endpoints still need a primary (`storage-1gb-1yr`) storage grant. */
+export function evaluateStorageNeeds(
+  blindEndpoints: readonly string[],
   descriptors: Readonly<Record<string, ServerBlindTokenDescriptor>>,
-  vault: CreditVaultLike | null,
-  options?: string | {
-    inviteMintUrl?: string;
-    tariffs?: Readonly<Record<string, EndpointTariffCost>>;
-    unavailableTariffEndpoints?: ReadonlySet<string> | readonly string[];
-  },
+  vault: StorageVaultSummaryLike | null,
 ) {
-  const inviteMintUrl = typeof options === 'string' ? options : (options?.inviteMintUrl ?? DEFAULT_MINT_URL);
-  const tariffs = typeof options === 'string' ? undefined : options?.tariffs;
-  const unavailableSet = typeof options === 'string' || !options?.unavailableTariffEndpoints
-    ? new Set<string>()
-    : new Set(options.unavailableTariffEndpoints);
-  if (creditEndpoints.length === 0) {
+  if (blindEndpoints.length === 0) {
     return {
-      totalNeeded: 0, coveredCredits: 0, shortfall: 0,
+      totalNeeded: 0,
+      coveredCount: 0,
+      missingEndpoints: [] as string[],
+      missingAudiences: [] as string[],
       incompatibleMintMessage: null as string | null,
-      priceUnavailableMessage: null as string | null,
-      creditsPerEndpoint: {} as Record<string, number>,
     };
   }
 
-  const byUnit = new Map<string, Map<string, number>>();
-  for (const [aud, units] of Object.entries(vault?.serviceTokensByUnit ?? {})) {
-    byUnit.set(aud, new Map(Object.entries(units).map(([u, count]) => [u, Math.max(0, count)])));
+  const remainingByAud = new Map<string, number>();
+  for (const [aud, units] of Object.entries(vault?.byAudience ?? {})) {
+    const count = units?.[STORAGE_UNIT_PRIMARY] ?? 0;
+    if (count > 0) remainingByAud.set(aud, count);
   }
-  const hasUnitMap = vault?.serviceTokensByUnit !== undefined;
-  const legacyService = new Map(Object.entries(vault?.serviceTokenCounts ?? {}).map(([a, i]) => [a, Math.max(0, i.count)]));
 
-  let totalNeeded = 0;
-  let fromServiceCredits = 0;
-  let mintEligibleCredits = 0;
-  const creditsPerEndpoint: Record<string, number> = {};
+  const missingEndpoints: string[] = [];
+  const missingAudiences: string[] = [];
   const badHosts: string[] = [];
-  const unpricedHosts: string[] = [];
+  let coveredCount = 0;
 
-  for (const ep of creditEndpoints) {
+  for (const ep of blindEndpoints) {
     const desc = descriptors[ep];
-    const tariff = tariffs?.[ep];
-    const priceUnavailable = !tariff && unavailableSet.has(ep);
-    const cost = Math.max(1, tariff?.creditsPerBlock ?? 1);
-
-    const aud = desc?.audience;
-    const selectedUnit = tariff?.unit ?? (desc?.units.length === 1 ? desc.units[0]!.unit : undefined);
-    let coveredByService = false;
-    if (aud && hasUnitMap) {
-      const audUnits = byUnit.get(aud);
-      if (audUnits) {
-        const candidateUnit = selectedUnit
-          ? (audUnits.get(selectedUnit) ?? 0) > 0 ? selectedUnit : undefined
-          : desc?.units.map((u) => u.unit).find((u) => (audUnits.get(u) ?? 0) > 0);
-        if (candidateUnit) {
-          audUnits.set(candidateUnit, (audUnits.get(candidateUnit) ?? 1) - 1);
-          coveredByService = true;
-        }
-      }
-    } else if (aud && !hasUnitMap) {
-      const held = legacyService.get(aud) ?? 0;
-      if (held > 0) {
-        legacyService.set(aud, held - 1);
-        coveredByService = true;
-      }
-    }
-
-    if (coveredByService) {
-      creditsPerEndpoint[ep] = cost;
-      totalNeeded += cost;
-      fromServiceCredits += cost;
+    if (!desc || !isDefaultMintAcceptedByDescriptor(desc) || !isCanonicalEndpointAudienceMatch(ep, desc.audience)) {
+      badHosts.push(formatEndpointHost(ep));
       continue;
     }
-    if (desc && !isMintAcceptedByDescriptor(inviteMintUrl, desc)) badHosts.push(formatEndpointHost(ep));
-    if (priceUnavailable) {
-      unpricedHosts.push(formatEndpointHost(ep));
-      continue;
+    const held = remainingByAud.get(desc.audience) ?? 0;
+    if (held > 0) {
+      remainingByAud.set(desc.audience, held - 1);
+      coveredCount += 1;
+    } else {
+      missingEndpoints.push(ep);
+      missingAudiences.push(desc.audience);
     }
-    creditsPerEndpoint[ep] = cost;
-    totalNeeded += cost;
-    if (!desc || !vault?.mintUrl || isMintAcceptedByDescriptor(vault.mintUrl, desc)) mintEligibleCredits += cost;
   }
 
-  const coveredCredits = fromServiceCredits + Math.min(mintEligibleCredits, Math.max(0, vault?.totalCredits ?? 0));
-  const shortfall = Math.max(0, totalNeeded - coveredCredits);
-  const vMint = vault?.mintUrl?.trim().replace(/\/+$/, '');
-  const incompatibleMintMessage = (shortfall > 0 || unpricedHosts.length > 0) && badHosts.length > 0
-    ? `${badHosts.join(', ')} does not accept storage credits from ${formatEndpointHost(inviteMintUrl)}. Remove it or switch to a compatible node.`
-    : shortfall > 0 && vault && vault.totalCredits > 0 && vMint && vMint !== inviteMintUrl.trim().replace(/\/+$/, '')
-      ? `Your vault holds credits from ${formatEndpointHost(vault.mintUrl)}, which cannot be combined with ${formatEndpointHost(inviteMintUrl)} invites.`
-      : null;
-  const priceUnavailableMessage = !incompatibleMintMessage && unpricedHosts.length > 0
-    ? `Unable to verify storage pricing for ${unpricedHosts.join(', ')}. Click Retry once the mint is reachable.`
+  const incompatibleMintMessage = badHosts.length > 0
+    ? `${badHosts.join(', ')} does not accept storage grants from ${formatEndpointHost(DEFAULT_MINT_URL)}. Remove it or switch to a compatible node.`
     : null;
+
   return {
-    totalNeeded,
-    coveredCredits,
-    shortfall: incompatibleMintMessage || priceUnavailableMessage ? 0 : shortfall,
+    totalNeeded: blindEndpoints.length,
+    coveredCount,
+    missingEndpoints: incompatibleMintMessage ? [] : missingEndpoints,
+    missingAudiences: incompatibleMintMessage ? [] : missingAudiences,
     incompatibleMintMessage,
-    priceUnavailableMessage,
-    creditsPerEndpoint,
   };
 }
 
@@ -386,13 +293,10 @@ export function getEndpointBadges(entry: EndpointProbeResult): Array<{ label: st
   const primary = entry.kind === 'open' ? { label: 'No signup method advertised', tone: 'neutral' as const }
     : entry.kind === 'proof-of-work' ? { label: 'Free (PoW)', tone: 'success' as const }
       : entry.kind === 'provider-auth' ? (entry.normalized === DEV_DWN_ENDPOINT ? { label: 'Free', tone: 'success' as const } : { label: 'Provider sign-in', tone: 'info' as const })
-        : entry.kind === 'blind-token' ? { label: 'Invite / credits', tone: 'warning' as const } : undefined;
+        : entry.kind === 'blind-token' ? { label: 'Invite required', tone: 'warning' as const } : undefined;
   const unknown = entry.capabilities?.unknownRequirements ?? [];
   return [
     ...(primary ? [primary] : []),
-    ...(entry.kind === 'blind-token' && entry.blindTariffStatus === 'unavailable'
-      ? [{ label: 'Pricing unavailable', tone: 'warning' as const, title: entry.blindTariffError }]
-      : []),
     ...(entry.requiresTermsOfService ? [{ label: '+ Terms', tone: 'warning' as const }] : []),
     ...(unknown.length > 0 ? [{ label: 'Extra requirements', tone: 'warning' as const, title: `Unrecognized requirements: ${unknown.join(', ')}` }] : []),
   ];

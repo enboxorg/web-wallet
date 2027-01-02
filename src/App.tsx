@@ -16,19 +16,14 @@ import { useBackupSeedStore } from '@/stores/backup-seed-store';
 import { useAuthStore } from '@/stores/auth-store';
 import { queryKeys } from '@/enbox/queries/query-keys';
 import {
+  applyOnboardingStorageFunding,
   autoCreateIdentity,
   clearJustOnboarded,
   consumeJustOnboarded,
-  consumePendingInitialStorageBlocks,
   consumePendingRegistrationContext,
-  setPendingInitialStorageBlocks,
+  redeemInviteForShortfall,
   setPendingRegistrationContext,
 } from '@/lib/auto-identity';
-import {
-  applyOnboardingStorageFunding,
-  claimInviteForShortfall,
-  detectBlindTokenEndpoints,
-} from '@/features/connect/starter-storage-handoff';
 import {
   createRegistrationAbortError,
   isRegistrationCancelledError,
@@ -37,8 +32,8 @@ import {
 } from '@/enbox/registration';
 import { POW_PROGRESS_DETAIL } from '@/features/connect/connect-progress';
 import { getVaultSummary, type BlindTokenVaultSummary } from '@/enbox/blind-token-vault';
-import type { InvitePreview } from '@/lib/blind-tokens';
-import { evaluateCreditNeeds } from '@/lib/dwn-gate';
+import type { InviteCheckResponse } from '@/lib/blind-tokens';
+import { detectBlindTokenEndpoints, evaluateStorageNeeds } from '@/lib/dwn-gate';
 import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 import { TermsOfServiceBox } from '@/components/ui/TermsOfServiceBox';
 import { TermsUpdatePromptDialog } from '@/components/ui/TermsUpdatePromptDialog';
@@ -99,7 +94,7 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
   const [autoStatusMessage, setAutoStatusMessage] = useState('Setting up your profile...');
   const [vaultSummary, setVaultSummary] = useState<BlindTokenVaultSummary | null>(null);
   const [inviteCode, setInviteCode] = useState('');
-  const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
+  const [invitePreview, setInvitePreview] = useState<InviteCheckResponse | null>(null);
   const autoAbortRef = useRef<AbortController | null>(null);
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
@@ -111,18 +106,15 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
   const gates = useDwnEndpointGates(dwnEndpoints, { enabled: !autoMode });
 
   useEffect(() => {
-    if (autoMode || !agent || gates.creditEndpoints.length === 0) return;
+    if (autoMode || !agent || gates.blindEndpoints.length === 0) return;
     let cancelled = false;
     void getVaultSummary(agent).then((s) => { if (!cancelled) setVaultSummary(s); }).catch(() => { if (!cancelled) setVaultSummary(null); });
     return () => { cancelled = true; };
-  }, [autoMode, agent, gates.creditEndpoints.length]);
+  }, [autoMode, agent, gates.blindEndpoints.length]);
 
-  const creditNeeds = useMemo(
-    () => evaluateCreditNeeds(gates.creditEndpoints, gates.blindDescriptors, vaultSummary, {
-      tariffs: gates.blindTariffs,
-      unavailableTariffEndpoints: gates.unavailableTariffEndpoints,
-    }),
-    [gates.creditEndpoints, gates.blindDescriptors, gates.blindTariffs, gates.unavailableTariffEndpoints, vaultSummary],
+  const storageNeeds = useMemo(
+    () => evaluateStorageNeeds(gates.blindEndpoints, gates.blindDescriptors, vaultSummary),
+    [gates.blindEndpoints, gates.blindDescriptors, vaultSummary],
   );
 
   // Zero-click path: craft the identity silently right after onboarding.
@@ -131,10 +123,8 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
     let active = true;
     const abortController = new AbortController();
     autoAbortRef.current = abortController;
-    const storageBlocksPerEndpoint = consumePendingInitialStorageBlocks();
     const pendingCtx = consumePendingRegistrationContext();
     const opts = {
-      ...(storageBlocksPerEndpoint ? { storageBlocksPerEndpoint } : {}),
       ...(pendingCtx?.serverInfoByEndpoint ? { serverInfoByEndpoint: pendingCtx.serverInfoByEndpoint } : {}),
       ...(pendingCtx?.acceptedTermsHashesByEndpoint ? { acceptedTermsHashesByEndpoint: pendingCtx.acceptedTermsHashesByEndpoint } : {}),
       signal: abortController.signal,
@@ -186,14 +176,17 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
         const verified = await gates.verifyForSubmit();
         if (!verified.ok) throw new Error(verified.message);
         const { snapshot } = verified;
-        if (snapshot.creditEndpoints.length > 0 && agent) {
-          const funded = await claimInviteForShortfall({
-            agent, creditEndpoints: snapshot.creditEndpoints, blindDescriptors: snapshot.blindDescriptors,
-            blindTariffs: snapshot.blindTariffs, unavailableTariffEndpoints: snapshot.unavailableTariffEndpoints,
-            inviteCode, cachedPreview: invitePreview, fallbackSummary: vaultSummary,
+        if (snapshot.blindEndpoints.length > 0 && agent) {
+          const funded = await redeemInviteForShortfall({
+            agent,
+            blindEndpoints: snapshot.blindEndpoints,
+            blindDescriptors: snapshot.blindDescriptors,
+            inviteCode,
+            cachedPreview: invitePreview,
+            fallbackSummary: vaultSummary,
           });
           setVaultSummary(funded.summary);
-          if (funded.claimed) { setInviteCode(''); setInvitePreview(null); }
+          if (funded.redeemed) { setInviteCode(''); setInvitePreview(null); }
         }
         await createIdentity.mutateAsync({
           persona: params.displayName, displayName: params.displayName,
@@ -227,9 +220,9 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
       />
     );
   }
-  const creditBlock = creditNeeds.incompatibleMintMessage ?? creditNeeds.priceUnavailableMessage;
+  const creditBlock = storageNeeds.incompatibleMintMessage;
   const gateAlert = gates.blockingMessage ?? creditBlock;
-  const retryableEntries = gates.entries.filter((e) => e.status === 'unreachable' || e.blindTariffStatus === 'unavailable');
+  const retryableEntries = gates.entries.filter((e) => e.status === 'unreachable');
 
   return (
     <AuthLayout width="md">
@@ -258,11 +251,11 @@ function FirstIdentityGate({ onDone }: { onDone: () => void }) {
             onToggle={gates.toggleTerms}
           />
         </div>
-        {!creditBlock && creditNeeds.shortfall > 0 && (
+        {!creditBlock && storageNeeds.missingEndpoints.length > 0 && (
           <div className="w-full max-w-sm">
             <StarterStorageInviteBox
-              blindEndpointCount={creditNeeds.shortfall}
-              creditEndpoints={gates.creditEndpoints}
+              requiredAudiences={storageNeeds.missingAudiences}
+              blindEndpoints={gates.blindEndpoints}
               inviteCode={inviteCode}
               onInviteCodeChange={setInviteCode}
               preview={invitePreview}
@@ -394,19 +387,18 @@ function AuthGate() {
         if (liveAgent) {
           const blindEndpoints = registrationContext?.blindEndpoints ?? await detectBlindTokenEndpoints(dwnEndpoints, undefined, abortController.signal);
           throwIfRegistrationAborted(abortController.signal);
-          const identityBlocks = await applyOnboardingStorageFunding({
-            agent: liveAgent, dwnEndpoints, blindEndpointsCount: blindEndpoints.length, blindEndpoints,
-            creditsPerBlockRound: registrationContext?.creditsPerBlockRound,
+          await applyOnboardingStorageFunding({
+            agent: liveAgent,
+            dwnEndpoints,
+            blindEndpoints,
             funding: inviteCode ? { source: 'invite', inviteCode } : { source: 'none' },
             ...(registrationContext?.serverInfoByEndpoint ? { serverInfoByEndpoint: registrationContext.serverInfoByEndpoint } : {}),
             ...(registrationContext?.acceptedTermsHashesByEndpoint ? { acceptedTermsHashesByEndpoint: registrationContext.acceptedTermsHashesByEndpoint } : {}),
             signal: abortController.signal,
             onStatus: setSetupFinalizingMessage,
           });
-          setPendingInitialStorageBlocks(inviteCode ? (identityBlocks ?? 0) : 0);
           setPendingRegistrationContext(registrationContext ?? null);
         } else {
-          setPendingInitialStorageBlocks(0);
           setPendingRegistrationContext(null);
         }
         return recoveryPhrase;

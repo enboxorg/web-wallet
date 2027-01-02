@@ -532,7 +532,7 @@ export const EnboxAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             }),
           );
         } else {
-          const { detectBlindTokenEndpoints } = await import('@/features/connect/starter-storage-handoff');
+          const { detectBlindTokenEndpoints } = await import('@/lib/dwn-gate');
           blindOnly = new Set(await detectBlindTokenEndpoints(normalized, undefined, signal));
         }
         const registerable = normalized.filter((ep) => !blindOnly.has(ep));

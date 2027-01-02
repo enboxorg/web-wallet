@@ -26,8 +26,7 @@ import {
   isDevWallet,
 } from '@/lib/dwn-endpoints';
 import { markJustOnboarded, type PendingRegistrationContext } from '@/lib/auto-identity';
-import type { InvitePreview } from '@/lib/blind-tokens';
-import { validateStarterInviteCode } from '@/features/connect/starter-storage-handoff';
+import { type InviteCheckResponse, validateStorageInviteCode } from '@/lib/blind-tokens';
 import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 import {
   createPasskeyVault,
@@ -39,7 +38,6 @@ import { EnboxLogo } from './EnboxLogo';
 
 export interface WelcomeSetupRegistrationContext extends PendingRegistrationContext {
   blindEndpoints?: string[];
-  creditsPerBlockRound?: number;
 }
 
 export interface WelcomeScreenProps {
@@ -71,7 +69,7 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [dwnEndpoints, setDwnEndpoints] = useState<string[]>(getConfiguredDwnEndpoints);
   const [inviteCode, setInviteCode] = useState('');
-  const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
+  const [invitePreview, setInvitePreview] = useState<InviteCheckResponse | null>(null);
 
   const gates = useDwnEndpointGates(dwnEndpoints);
 
@@ -80,30 +78,29 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
     if (!verified.ok) throw new Error(verified.message);
     const { snapshot } = verified;
     if (snapshot.incompatibleMintMessage) throw new Error(snapshot.incompatibleMintMessage);
-    if (snapshot.priceUnavailableMessage) throw new Error(snapshot.priceUnavailableMessage);
 
     let resolvedInvite: string | undefined;
-    if (snapshot.creditEndpoints.length > 0) {
+    if (snapshot.blindEndpoints.length > 0) {
       try {
-        const validated = await validateStarterInviteCode({
-          inviteCode,
-          blindEndpointsCount: snapshot.requiredCredits,
+        const validated = await validateStorageInviteCode({
+          code: inviteCode,
+          requiredAudiences: snapshot.requiredAudiences,
           cachedPreview: invitePreview,
         });
         setInvitePreview(validated.preview);
-        resolvedInvite = validated.inviteCode;
+        resolvedInvite = validated.code;
       } catch (err) {
         setInvitePreview(null);
         throw err;
       }
     }
 
-    const hasContext = Boolean(verified.registrationOptions) || snapshot.creditEndpoints.length > 0;
+    const hasContext = Boolean(verified.registrationOptions) || snapshot.blindEndpoints.length > 0;
     return {
       endpoints: snapshot.confirmedEndpoints,
       inviteCode: resolvedInvite,
       context: hasContext
-        ? { ...verified.registrationOptions, blindEndpoints: snapshot.creditEndpoints, creditsPerBlockRound: snapshot.requiredCredits }
+        ? { ...verified.registrationOptions, blindEndpoints: snapshot.blindEndpoints }
         : undefined,
     };
   }, [gates, inviteCode, invitePreview]);
@@ -181,11 +178,10 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
   );
 
   const displayedError = localError ?? error;
-  const creditBlock = gates.incompatibleMintMessage ?? gates.priceUnavailableMessage;
+  const creditBlock = gates.incompatibleMintMessage;
   const gateAlert = gates.blockingMessage ?? creditBlock;
   const working = busy || isLoading;
   const submitDisabled = gates.hasBlockingIssues || Boolean(creditBlock) || gates.unacceptedTerms;
-  const retryableEntries = gates.entries.filter((e) => e.status === 'unreachable' || e.blindTariffStatus === 'unavailable');
 
   return (
     <AuthLayout>
@@ -219,17 +215,6 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
                 <p className="text-sm text-error" role="alert">
                   {gateAlert}
                 </p>
-                {gates.priceUnavailableMessage && retryableEntries.length > 0 && (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={working}
-                    onClick={() => retryableEntries.forEach((e) => gates.retryEndpoint(e.raw))}
-                  >
-                    Retry
-                  </Button>
-                )}
               </div>
             )}
 
@@ -240,10 +225,10 @@ export function WelcomeScreen({ onSetup, isLoading, error, onSwitchToRestore }: 
               onToggle={(ep, hash, acc) => { setLocalError(null); gates.toggleTerms(ep, hash, acc); }}
             />
 
-            {!creditBlock && gates.creditEndpoints.length > 0 && (
+            {!creditBlock && gates.blindEndpoints.length > 0 && (
               <StarterStorageInviteBox
-                blindEndpointCount={gates.requiredCredits}
-                creditEndpoints={gates.creditEndpoints}
+                requiredAudiences={gates.requiredAudiences}
+                blindEndpoints={gates.blindEndpoints}
                 inviteCode={inviteCode}
                 onInviteCodeChange={(code) => {
                   setInviteCode(code);

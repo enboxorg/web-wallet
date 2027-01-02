@@ -9,7 +9,10 @@ import { Loader } from '@/components/ui/Loader';
 import { NetworkOptionsDisclosure } from '@/components/ui/DwnEndpointEditor';
 import { TermsOfServiceBox } from '@/components/ui/TermsOfServiceBox';
 import { getOnboardingDecisionHint } from '@/components/connect/onboarding-hint';
-import { StarterStorageOnboardingSection } from '@/components/connect/StarterStorageInviteBox';
+import {
+  StarterStorageOnboardingSection,
+  StorageHandoffBadge,
+} from '@/components/connect/StarterStorageInviteBox';
 import {
   ConsentBrandBar,
   ConsentDecisionBar,
@@ -40,7 +43,7 @@ import {
   isDevWallet,
   normalizeDwnEndpoints,
 } from '@/lib/dwn-endpoints';
-import { autoCreateIdentity } from '@/lib/auto-identity';
+import { applyOnboardingStorageFunding, autoCreateIdentity } from '@/lib/auto-identity';
 import {
   createPasskeyVault,
   isPasskeyVaultUnsupportedError,
@@ -87,15 +90,18 @@ import {
   POW_REGISTRATION_STATUS,
   throwIfRegistrationAborted,
 } from '@/enbox/registration';
-import type { InvitePreview } from '@/lib/blind-tokens';
 import {
-  applyOnboardingStorageFunding,
-  claimOpenerStarterCredits,
-  isMatchingValidInvitePreview,
-  probeOpenerStarterCredits,
-  validateStarterInviteCode,
-  type OpenerStarterAvailability,
-} from './starter-storage-handoff';
+  type InviteCheckResponse,
+  isMatchingValidInviteCheck,
+  type StorageHandoffPreview,
+  validateStorageInviteCode,
+} from '@/lib/blind-tokens';
+import {
+  applyStorageHandoff,
+  readStorageHandoffId,
+  requestOpenerStorageHandoff,
+  resolveStorageHandoffPreview,
+} from './storage-handoff';
 import { useDwnEndpointGates } from '@/hooks/use-dwn-endpoint-gates';
 import { hasEnboxCloudEndpoint } from '@/lib/dwn-gate';
 
@@ -145,10 +151,13 @@ export default function DWebConnectPage() {
   const [onboardError, setOnboardError] = useState<string | null>(null);
   const [onboardBusy, setOnboardBusy] = useState(false);
   const onboardAbortRef = useRef<AbortController | null>(null);
-  const [openerStarter, setOpenerStarter] = useState<OpenerStarterAvailability | null>(null);
-  const [openerProbeCheckedKey, setOpenerProbeCheckedKey] = useState<string | null>(null);
+  const autoCloseTimerRef = useRef<number | null>(null);
+  const handoffAppliedRef = useRef(false);
+  const [storageHandoffId, setStorageHandoffId] = useState<string | undefined>(() => readStorageHandoffId());
+  const [handoffPreview, setHandoffPreview] = useState<StorageHandoffPreview | null>(null);
+  const [handoffCheckedOrigin, setHandoffCheckedOrigin] = useState<string | null>(null);
   const [starterInviteCode, setStarterInviteCode] = useState('');
-  const [starterInvitePreview, setStarterInvitePreview] = useState<InvitePreview | null>(null);
+  const [starterInvitePreview, setStarterInvitePreview] = useState<InviteCheckResponse | null>(null);
   const [onboardDwnEndpoints, setOnboardDwnEndpoints] = useState<string[]>(() => [...defaultDwnEndpoints]);
 
   const isPopup = useMemo(() => !!window.opener, []);
@@ -261,9 +270,13 @@ export default function DWebConnectPage() {
     setShowOverrideConfirm(false);
   }, [approvalDid, connectRequest]);
 
-  // Abort any in-flight onboarding registration if the popup unmounts.
+  // Abort any in-flight onboarding registration and cancel auto-close timer on unmount.
   useEffect(() => () => {
     onboardAbortRef.current?.abort(createRegistrationAbortError());
+    if (autoCloseTimerRef.current !== null) {
+      window.clearTimeout(autoCloseTimerRef.current);
+      autoCloseTimerRef.current = null;
+    }
   }, []);
 
   // Not opened as a popup
@@ -358,6 +371,26 @@ export default function DWebConnectPage() {
         throw new Error('This profile uses an ID type the app does not support.');
       }
 
+      if (storageHandoffId && !isRefresh && !handoffAppliedRef.current) {
+        handoffAppliedRef.current = true;
+        setStatusMessage('Applying cloud storage...');
+        const resolvedEndpoints = await liveAgent.identity
+          ?.getDwnEndpoints?.({ didUri: approveAsDid })
+          .catch(() => undefined);
+        const handoffEndpoints = resolvedEndpoints && resolvedEndpoints.length > 0
+          ? resolvedEndpoints
+          : defaultDwnEndpoints;
+        await applyStorageHandoff({
+          handoffId: storageHandoffId,
+          ownerDid: approveAsDid,
+          agentDid: liveAgent.agentDid?.uri,
+          endpoints: handoffEndpoints,
+          vault: liveAgent,
+        }).catch((err) => {
+          console.warn('Storage handoff failed:', err);
+        });
+      }
+
       // The agent ceremony owns module preparation end to end:
       // install, explicitly approved definition replacement, encryption
       // upgrades, and fail-closed remote verification across reachable owner
@@ -422,7 +455,13 @@ export default function DWebConnectPage() {
       // Only an acknowledged response is safe to auto-close. Older dapps
       // retain a manual close affordance after the response is delivered.
       if (confirmed) {
-        setTimeout(() => window.close(), 3000);
+        if (autoCloseTimerRef.current !== null) {
+          window.clearTimeout(autoCloseTimerRef.current);
+        }
+        autoCloseTimerRef.current = window.setTimeout(() => {
+          autoCloseTimerRef.current = null;
+          window.close();
+        }, 3000);
       }
     } catch (err) {
       console.error('DWeb connect error:', err);
@@ -449,14 +488,13 @@ export default function DWebConnectPage() {
   type OnboardingFundingBase = {
     endpoints: string[];
     blindEndpoints: string[];
-    creditsPerBlockRound: number;
     registrationOptions?: { serverInfoByEndpoint?: Record<string, any>; acceptedTermsHashesByEndpoint?: Record<string, string> };
   };
 
   type OnboardingFunding = OnboardingFundingBase & (
-    | { source: 'none'; blindEndpointsCount: 0 }
-    | { source: 'opener'; blindEndpointsCount: number }
-    | { source: 'manual'; inviteCode: string; blindEndpointsCount: number }
+    | { source: 'none' }
+    | { source: 'handoff'; handoffId: string }
+    | { source: 'manual'; inviteCode: string }
   );
 
   async function ensureOnboardingFundingReady(): Promise<OnboardingFunding> {
@@ -466,28 +504,36 @@ export default function DWebConnectPage() {
     const { snapshot, registrationOptions } = verified;
     const base: OnboardingFundingBase = {
       endpoints: snapshot.confirmedEndpoints,
-      blindEndpoints: snapshot.creditEndpoints,
-      creditsPerBlockRound: snapshot.requiredCredits,
+      blindEndpoints: snapshot.blindEndpoints,
       registrationOptions,
     };
-    const resolvedBlindEndpoints = snapshot.creditEndpoints;
-    if (resolvedBlindEndpoints.length === 0) return { ...base, source: 'none', blindEndpointsCount: 0 };
+    if (snapshot.blindEndpoints.length === 0) return { ...base, source: 'none' };
 
-    let resolvedOpenerStarter = openerStarter;
-    const probeKey = `${origin}|${resolvedBlindEndpoints.length}`;
-    if (!resolvedOpenerStarter && origin && openerProbeCheckedKey !== probeKey) {
-      resolvedOpenerStarter = await probeOpenerStarterCredits(origin, resolvedBlindEndpoints.length);
-      setOpenerStarter(resolvedOpenerStarter);
-      setOpenerProbeCheckedKey(probeKey);
+    let resolvedId = storageHandoffId;
+    let resolvedPreview = handoffPreview;
+    if (!resolvedPreview && origin && handoffCheckedOrigin !== origin) {
+      resolvedId = (await requestOpenerStorageHandoff(origin)) ?? readStorageHandoffId();
+      resolvedPreview = resolvedId ? await resolveStorageHandoffPreview(resolvedId) : null;
+      setStorageHandoffId(resolvedId);
+      setHandoffPreview(resolvedPreview);
+      setHandoffCheckedOrigin(origin);
     }
-    if (snapshot.priceUnavailableMessage) throw new Error(snapshot.priceUnavailableMessage);
-    if (resolvedOpenerStarter && origin) return { ...base, source: 'opener', blindEndpointsCount: resolvedBlindEndpoints.length };
+    if (resolvedPreview && resolvedId) {
+      return { ...base, source: 'handoff', handoffId: resolvedId };
+    }
     if (snapshot.incompatibleMintMessage) throw new Error(snapshot.incompatibleMintMessage);
     try {
-      const validated = await validateStarterInviteCode({ inviteCode: starterInviteCode, blindEndpointsCount: snapshot.requiredCredits, cachedPreview: starterInvitePreview });
+      const validated = await validateStorageInviteCode({
+        code: starterInviteCode,
+        requiredAudiences: snapshot.requiredAudiences,
+        cachedPreview: starterInvitePreview,
+      });
       setStarterInvitePreview(validated.preview);
-      return { ...base, source: 'manual', inviteCode: validated.inviteCode, blindEndpointsCount: resolvedBlindEndpoints.length };
-    } catch (err) { setStarterInvitePreview(null); throw err; }
+      return { ...base, source: 'manual', inviteCode: validated.code };
+    } catch (err) {
+      setStarterInvitePreview(null);
+      throw err;
+    }
   }
 
   async function completeOnboardingAndConnect(
@@ -504,53 +550,45 @@ export default function DWebConnectPage() {
     let approvalDid: string;
     try {
       const recoveryPhrase = await connectVault(vaultPassword, targetEndpoints);
-      if (!viaPasskey) {
-        markPinAuthMethod();
-      }
-      if (recoveryPhrase) {
-        setBackupPhrase(recoveryPhrase);
-      }
+      if (!viaPasskey) markPinAuthMethod();
+      if (recoveryPhrase) setBackupPhrase(recoveryPhrase);
       throwIfRegistrationAborted(abortController.signal);
 
       const liveAgent = useAuthStore.getState().agent;
-      if (!liveAgent) {
-        throw new Error('Wallet was created but could not be unlocked.');
-      }
+      if (!liveAgent) throw new Error('Wallet was created but could not be unlocked.');
 
-      let storageFunding: Parameters<typeof applyOnboardingStorageFunding>[0]['funding'] = { source: 'none' };
-      if (funding.source === 'opener') {
-        setStatusMessage('Adding storage credits...');
-        const claim = await claimOpenerStarterCredits(origin, funding.blindEndpointsCount);
-        storageFunding = { source: 'tokens', claim };
-      } else if (funding.source === 'manual') {
-        storageFunding = { source: 'invite', inviteCode: funding.inviteCode };
+      try {
+        await applyOnboardingStorageFunding({
+          agent: liveAgent,
+          dwnEndpoints: targetEndpoints,
+          blindEndpoints: funding.blindEndpoints,
+          funding: funding.source === 'handoff'
+            ? { source: 'handoff', handoffId: funding.handoffId }
+            : funding.source === 'manual'
+              ? { source: 'invite', inviteCode: funding.inviteCode }
+              : { source: 'none' },
+          ...funding.registrationOptions,
+          signal: abortController.signal,
+          onStatus: setStatusMessage,
+        });
+        if (funding.source === 'handoff') handoffAppliedRef.current = true;
+      } catch (err) {
+        if (funding.source === 'handoff') {
+          setHandoffPreview(null);
+          setStorageHandoffId(undefined);
+        }
+        throw err;
       }
-      // Do not abort between claimOpenerStarterCredits and applyOnboardingStorageFunding:
-      // applyOnboardingStorageFunding persists any claimed tokens into the vault
-      // first, then honors abortController.signal before tenant registration.
+      throwIfRegistrationAborted(abortController.signal);
 
-      const storageBlocksPerEndpoint = await applyOnboardingStorageFunding({
-        agent: liveAgent, dwnEndpoints: targetEndpoints,
-        blindEndpointsCount: funding.blindEndpointsCount, blindEndpoints: funding.blindEndpoints,
-        creditsPerBlockRound: funding.creditsPerBlockRound,
-        funding: storageFunding, ...funding.registrationOptions,
+      setStatusMessage('Setting up your profile...');
+      const identity = await autoCreateIdentity(liveAgent, targetEndpoints, {
+        ...funding.registrationOptions,
         signal: abortController.signal,
         onStatus: setStatusMessage,
       });
       throwIfRegistrationAborted(abortController.signal);
-
-      setStatusMessage('Setting up your profile...');
-      const identityOpts = {
-        ...(storageBlocksPerEndpoint ? { storageBlocksPerEndpoint } : {}),
-        ...funding.registrationOptions,
-        signal: abortController.signal,
-        onStatus: setStatusMessage,
-      };
-      const identity = await autoCreateIdentity(liveAgent, targetEndpoints, identityOpts);
-      throwIfRegistrationAborted(abortController.signal);
       approvalDid = identity.did.uri;
-      // Standalone/popup onboarding runs without <WalletBackgroundServices>, so
-      // update the identities cache immediately to prevent a stale empty [] read.
       if (queryClient) upsertIdentityInCache(queryClient, identity);
       setSelectedDid(approvalDid);
     } finally {
@@ -687,30 +725,30 @@ export default function DWebConnectPage() {
       || connectRequest.supportedDidMethods.includes('did:dht'));
 
   const onboardGates = useDwnEndpointGates(onboardDwnEndpoints, { enabled: onboardingSupported });
-  const blindEndpoints = onboardGates.creditEndpoints;
-  const manualIncompatibleMint = !openerStarter ? onboardGates.incompatibleMintMessage : null;
-  const creditBlock = manualIncompatibleMint ?? onboardGates.priceUnavailableMessage;
+  const blindEndpoints = onboardGates.blindEndpoints;
+  const creditBlock = !handoffPreview ? onboardGates.incompatibleMintMessage : null;
   const onboardGateAlert = onboardGates.blockingMessage ?? creditBlock;
   const onboardSubmitDisabled =
     onboardGates.hasBlockingIssues || Boolean(creditBlock) || onboardGates.unacceptedTerms;
 
   useEffect(() => {
-    if (!onboardingSupported || !origin || blindEndpoints.length === 0) {
-      setOpenerStarter((prev) => (prev === null ? prev : null));
-      setOpenerProbeCheckedKey(null);
+    if (!origin || isRefresh) {
+      setHandoffPreview(null);
+      setHandoffCheckedOrigin(null);
       return;
     }
-    let cancelled = false;
-    const probeKey = `${origin}|${blindEndpoints.length}`;
-    setOpenerStarter(null);
-    void probeOpenerStarterCredits(origin, blindEndpoints.length).then((avail) => {
-      if (!cancelled) {
-        setOpenerStarter(avail);
-        setOpenerProbeCheckedKey(probeKey);
-      }
-    });
-    return () => { cancelled = true; };
-  }, [onboardingSupported, origin, blindEndpoints.length]);
+    const controller = new AbortController();
+    void (async () => {
+      const id = (await requestOpenerStorageHandoff(origin)) ?? readStorageHandoffId();
+      if (controller.signal.aborted) return;
+      setStorageHandoffId(id);
+      const preview = id ? await resolveStorageHandoffPreview(id, { signal: controller.signal }) : null;
+      if (controller.signal.aborted) return;
+      setHandoffPreview(preview);
+      setHandoffCheckedOrigin(origin);
+    })();
+    return () => { controller.abort(); };
+  }, [origin, isRefresh]);
   const checkedModuleSetup = useModuleSetupInspection(
     approvalDid,
     agent as NonNullable<typeof agent>,
@@ -930,12 +968,10 @@ export default function DWebConnectPage() {
                     />
                     {!creditBlock && (
                       <StarterStorageOnboardingSection
-                        blindEndpointCount={blindEndpoints.length}
-                        creditEndpoints={blindEndpoints}
+                        blindEndpoints={blindEndpoints}
+                        requiredAudiences={onboardGates.requiredAudiences}
                         inConnectFlow
-                        requiredCredits={onboardGates.requiredCredits}
-                        starterStorageMbPerNode={openerStarter?.storageMbPerNode}
-                        appLabel={displayAppName ?? requesterLabel}
+                        handoffPreview={handoffPreview}
                         inviteCode={starterInviteCode}
                         onInviteCodeChange={(code) => {
                           setStarterInviteCode(code);
@@ -954,14 +990,17 @@ export default function DWebConnectPage() {
                     />
                   </div>
                 ) : identityOptions.length > 0 ? (
-                  <ConsentProfilePicker
-                    id="dweb-connect-identity"
-                    heading={authenticationOnly ? 'Sign in as' : 'Approve as'}
-                    options={identityOptions}
-                    value={nonRefreshApprovalDid}
-                    disabled={expectedAuthenticationDid !== undefined}
-                    onChange={setSelectedDid}
-                  />
+                  <div className="space-y-3">
+                    <ConsentProfilePicker
+                      id="dweb-connect-identity"
+                      heading={authenticationOnly ? 'Sign in as' : 'Approve as'}
+                      options={identityOptions}
+                      value={nonRefreshApprovalDid}
+                      disabled={expectedAuthenticationDid !== undefined}
+                      onChange={setSelectedDid}
+                    />
+                    {handoffPreview && <StorageHandoffBadge preview={handoffPreview} />}
+                  </div>
                 ) : (
                   <ConsentNotice tone="warning">
                     No profiles here yet. Close this window, create a profile first, then try again.
@@ -1052,12 +1091,12 @@ export default function DWebConnectPage() {
                 </Button>
               )}
               hint={onboardingSupported && (() => {
-                const manualInviteRequired = blindEndpoints.length > 0 && !openerStarter;
+                const manualInviteRequired = blindEndpoints.length > 0 && !handoffPreview;
                 const hasValidatedInvite = manualInviteRequired
-                  && isMatchingValidInvitePreview(
+                  && isMatchingValidInviteCheck(
                     starterInvitePreview,
                     starterInviteCode,
-                    onboardGates.requiredCredits,
+                    onboardGates.requiredAudiences,
                   );
                 return getOnboardingDecisionHint({
                   intro: `New to Enbox? This sets up a wallet and profile on this device, then connects it to ${displayAppName ?? requesterLabel}.`,
