@@ -47,7 +47,7 @@ export interface StoredBlindToken extends BlindToken {
   targetDid?: string;
 }
 
-export interface PendingRedeemRecord { key: string; requestId: string; prepared: SerializedPreparedBlindState[]; expiresAt: string; }
+export interface PendingRedeemRecord { key: string; requestId: string; prepared: SerializedPreparedBlindState[]; expiresAt: string; targetOwnerDid?: string; }
 
 export interface BlindTokenVaultData {
   version: 2;
@@ -166,7 +166,10 @@ function normalizePendingRedeem(raw: unknown): PendingRedeemRecord | null {
   const prepared = c.prepared.filter((i): i is SerializedPreparedBlindState =>
     Boolean(i && [i.kid, i.preparedMsg, i.blindedMsg, i.inv].every((v) => typeof v === 'string' && v.length > 0)),
   );
-  return prepared.length > 0 ? { key: c.key, requestId: c.requestId, prepared, expiresAt: c.expiresAt } : null;
+  return prepared.length > 0 ? {
+    key: c.key, requestId: c.requestId, prepared, expiresAt: c.expiresAt,
+    ...(typeof c.targetOwnerDid === 'string' && c.targetOwnerDid ? { targetOwnerDid: c.targetOwnerDid } : {}),
+  } : null;
 }
 
 function normalizePendingAttempt(raw: unknown): PendingRegistrationAttempt | null {
@@ -265,6 +268,7 @@ export function summarizeBlindTokenVault(
   }
   const pr = vault.pendingRedeem;
   const pendingHandoffId = pr && pr.key.startsWith('handoff:') && Date.parse(pr.expiresAt) > nowMs
+    && (!targetDids || !pr.targetOwnerDid || targetDids.includes(pr.targetOwnerDid))
     ? pr.key.slice('handoff:'.length)
     : undefined;
   return { totalTokens, expiredTokenCount, byAudience, ...(pendingHandoffId ? { pendingHandoffId } : {}) };
@@ -282,12 +286,13 @@ export async function redeemStorageGrant(
   agent: BlindTokenVaultAgent,
   params: ({ code: string } | { handoffId: string }) & {
     grants?: readonly InviteGrantSpec[]; requestId?: string; config?: MintConfigDocument;
-    fetchFn?: typeof fetch; signal?: AbortSignal; nowMs?: number;
+    ownerDid?: string; fetchFn?: typeof fetch; signal?: AbortSignal; nowMs?: number;
   },
 ): Promise<{ tokens: StoredBlindToken[]; grants: InviteGrantSpec[]; summary: BlindTokenVaultSummary }> {
   if (!hasEncryptedSecrets(agent)) throw new Error('Unlock your wallet before redeeming a storage grant.');
   const nowMs = params.nowMs ?? Date.now();
   const key = await pendingRedeemKey(params);
+  const targetOwnerDid = params.ownerDid && params.ownerDid !== agent.agentDid?.uri ? params.ownerDid : undefined;
   const existing = (await loadBlindTokenVault(agent)).pendingRedeem;
   const reusable = existing && existing.key === key && Date.parse(existing.expiresAt) > nowMs ? existing : undefined;
   let activeRequestId = reusable?.requestId;
@@ -297,11 +302,14 @@ export async function redeemStorageGrant(
     ...(reusable ? { prepared: reusable.prepared, requestId: reusable.requestId } : {}),
     onPrepared: async (prepared, requestId) => {
       activeRequestId = requestId;
-      const pendingRedeem: PendingRedeemRecord = { key, requestId, prepared, expiresAt: new Date(nowMs + PENDING_REDEEM_TTL_MS).toISOString() };
+      const pendingRedeem: PendingRedeemRecord = {
+        key, requestId, prepared, expiresAt: new Date(nowMs + PENDING_REDEEM_TTL_MS).toISOString(),
+        ...(targetOwnerDid ? { targetOwnerDid } : {}),
+      };
       await withVaultLock(agent, async () => saveBlindTokenVault(agent, { ...(await loadBlindTokenVault(agent)), version: 2, pendingRedeem }));
     },
     onRedeemHttpError: async (err) => {
-      if (err.status < 400 || err.status >= 500 || err.status === 429 || err.code === 'InvalidOutputKey') return;
+      if (err.status < 400 || err.status >= 500 || err.status === 429) return;
       await withVaultLock(agent, async () => {
         const { pendingRedeem, ...rest } = await loadBlindTokenVault(agent);
         if (pendingRedeem?.requestId === activeRequestId) await saveBlindTokenVault(agent, { ...rest, version: 2 });

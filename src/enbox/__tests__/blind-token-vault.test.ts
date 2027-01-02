@@ -241,6 +241,7 @@ describe('blind-token-vault (v2)', () => {
       { aud: 'dwn-cf-east', unit: STORAGE_UNIT_AGENT, count: 1 },
       { aud: 'dwn-cf-west', unit: STORAGE_UNIT_AGENT, count: 1 },
     ];
+    let badKeyFirst503 = true;
     let handoffConsumed = false;
     let dropFirstResponse = true;
     let previewCalls = 0;
@@ -260,7 +261,11 @@ describe('blind-token-vault (v2)', () => {
         const body = JSON.parse(String(init?.body)) as { handoffId?: string; code?: string; requestId?: string; outputs: Array<{ kid: string; blindedMsg: string }> };
         if (seenRedeems.length === 0) pendingSnapshotBeforeFirstPost = (await loadBlindTokenVault(agent)).pendingRedeem;
         seenRedeems.push(body);
-        if (body.code === 'BAD-KEY') return new Response(JSON.stringify({ code: 'InvalidOutputKey' }), { status: 400 });
+        if (body.code === 'BAD-KEY') {
+          if (badKeyFirst503) { badKeyFirst503 = false; return new Response(JSON.stringify({ code: 'UpstreamError' }), { status: 503 }); }
+          return new Response(JSON.stringify({ code: 'InvalidOutputKey' }), { status: 400 });
+        }
+        if (body.code === 'RATE-LIMIT') return new Response(JSON.stringify({ code: 'RateLimited' }), { status: 429 });
         if (body.code === 'EXHAUSTED') return new Response(JSON.stringify({ code: 'ScopeExhausted' }), { status: 409 });
         const cached = body.requestId ? cachedByReqId.get(body.requestId) : undefined;
         if (cached) return new Response(cached, { status: 200 });
@@ -285,20 +290,26 @@ describe('blind-token-vault (v2)', () => {
 
     const t0 = Date.parse('2026-11-01T12:00:00.000Z');
     await expect(redeemStorageGrant(agent, {
-      handoffId: 'handoff-drop-1', nowMs: t0, fetchFn: fetchMock as unknown as typeof fetch,
+      handoffId: 'handoff-drop-1', ownerDid: 'did:dht:alice', nowMs: t0, fetchFn: fetchMock as unknown as typeof fetch,
     })).rejects.toThrow(/dropped/i);
 
-    // Persisted BEFORE POST /v1/invites/redeem and retained after dropped response.
+    // Persisted BEFORE POST /v1/invites/redeem (with targetOwnerDid) and retained after dropped response.
     expect(pendingSnapshotBeforeFirstPost?.key).toBe('handoff:handoff-drop-1');
+    expect(pendingSnapshotBeforeFirstPost?.targetOwnerDid).toBe('did:dht:alice');
     expect(pendingSnapshotBeforeFirstPost?.prepared).toHaveLength(4);
     expect(Date.parse(pendingSnapshotBeforeFirstPost!.expiresAt) - t0).toBe(10 * 60 * 1000);
-    expect((await loadBlindTokenVault(agent)).pendingRedeem?.requestId).toBe(pendingSnapshotBeforeFirstPost?.requestId);
+    const savedPending = (await loadBlindTokenVault(agent)).pendingRedeem;
+    expect(savedPending?.requestId).toBe(pendingSnapshotBeforeFirstPost?.requestId);
+    expect(savedPending?.targetOwnerDid).toBe('did:dht:alice');
+    // Profile-scoped summary hides Alice's pending handoff from Bob while surfacing it to Alice (and unscoped callers).
     expect((await getVaultSummary(agent, t0 + 1_000)).pendingHandoffId).toBe('handoff-drop-1');
+    expect((await getVaultSummary(agent, t0 + 1_000, ['did:dht:alice', 'did:dht:agent'])).pendingHandoffId).toBe('handoff-drop-1');
+    expect((await getVaultSummary(agent, t0 + 1_000, ['did:dht:bob', 'did:dht:agent'])).pendingHandoffId).toBeUndefined();
 
     // Retry while handoff preview would return 410: skips preview, replays exact requestId+outputs, atomically replaces pendingRedeem with 4 tokens.
     const putsBeforeRetry = agent.secrets.put.mock.calls.length;
     const recovered = await redeemStorageGrant(agent, {
-      handoffId: 'handoff-drop-1', nowMs: t0 + 5_000, fetchFn: fetchMock as unknown as typeof fetch,
+      handoffId: 'handoff-drop-1', ownerDid: 'did:dht:alice', nowMs: t0 + 5_000, fetchFn: fetchMock as unknown as typeof fetch,
     });
     expect(previewCalls).toBe(1);
     expect(seenRedeems).toHaveLength(2);
@@ -315,16 +326,44 @@ describe('blind-token-vault (v2)', () => {
       expect(await suite.verify(rsaKeys.get(token.kid)!.publicKey, fromBase64Url(token.sig), fromBase64Url(token.msg))).toBe(true);
     }
 
-    // InvalidOutputKey keeps pendingRedeem; non-replayable 4xx (ScopeExhausted) clears it.
+    // 429 and 5xx retain pendingRedeem; InvalidOutputKey (replay and fresh) and other 4xx (ScopeExhausted) clear it.
+    await expect(redeemStorageGrant(agent, {
+      code: 'RATE-LIMIT', nowMs: t0, fetchFn: fetchMock as unknown as typeof fetch,
+    })).rejects.toThrow(/429/);
+    expect((await loadBlindTokenVault(agent)).pendingRedeem?.key).toMatch(/^code:[0-9a-f]{64}$/);
+
+    await expect(redeemStorageGrant(agent, {
+      code: 'BAD-KEY', nowMs: t0, fetchFn: fetchMock as unknown as typeof fetch,
+    })).rejects.toThrow(/503/);
+    expect((await loadBlindTokenVault(agent)).pendingRedeem?.key).toMatch(/^code:[0-9a-f]{64}$/);
+
+    // Replaying the saved pendingRedeem into 400 InvalidOutputKey clears it, as does a fresh InvalidOutputKey.
     await expect(redeemStorageGrant(agent, {
       code: 'BAD-KEY', nowMs: t0, fetchFn: fetchMock as unknown as typeof fetch,
     })).rejects.toThrow(/400/);
-    expect((await loadBlindTokenVault(agent)).pendingRedeem?.key).toMatch(/^code:[0-9a-f]{64}$/);
+    expect((await loadBlindTokenVault(agent)).pendingRedeem).toBeUndefined();
+
+    await expect(redeemStorageGrant(agent, {
+      code: 'BAD-KEY', nowMs: t0, fetchFn: fetchMock as unknown as typeof fetch,
+    })).rejects.toThrow(/400/);
+    expect((await loadBlindTokenVault(agent)).pendingRedeem).toBeUndefined();
 
     await expect(redeemStorageGrant(agent, {
       code: 'EXHAUSTED', nowMs: t0, fetchFn: fetchMock as unknown as typeof fetch,
     })).rejects.toThrow(/409/);
     expect((await loadBlindTokenVault(agent)).pendingRedeem).toBeUndefined();
+
+    // Unscoped pendingRedeem (e.g. onboarding before profile exists) remains visible to any profile.
+    await saveBlindTokenVault(agent, {
+      version: 2,
+      tokens: [],
+      pendingRedeem: {
+        key: 'handoff:onboard-1', requestId: 'req-onboard',
+        prepared: pendingSnapshotBeforeFirstPost!.prepared,
+        expiresAt: new Date(t0 + 60_000).toISOString(),
+      },
+    });
+    expect((await getVaultSummary(agent, t0 + 1_000, ['did:dht:bob', 'did:dht:agent'])).pendingHandoffId).toBe('onboard-1');
   }, 30_000);
 
   it('isolates multi-profile deposits so Bob cannot claim Alice failed East token on automatic or retry deposits', async () => {

@@ -1715,6 +1715,7 @@ describe('DWebConnectPage', () => {
         await act(async () => { await vi.advanceTimersByTimeAsync(10); });
         expect(mocks.redeemStorageGrant).toHaveBeenCalledWith(mocks.agent, expect.objectContaining({
           handoffId: 'popupHandoffId24chars',
+          ownerDid: 'did:dht:alice',
         }));
         expect(mocks.depositStoredTokensForTargets).toHaveBeenCalledWith(mocks.agent, expect.objectContaining({
           ownerDid: 'did:dht:alice',

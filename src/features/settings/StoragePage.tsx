@@ -200,7 +200,7 @@ export default function StoragePage() {
     setRetryingPending(true);
     try {
       const handoffIds = pendingHandoffId
-        ? ((await redeemStorageGrant(agent, { handoffId: pendingHandoffId })).tokens ?? []).map(tokenIdentityKey)
+        ? ((await redeemStorageGrant(agent, { handoffId: pendingHandoffId, ...(activeOwnerDid ? { ownerDid: activeOwnerDid } : {}) })).tokens ?? []).map(tokenIdentityKey)
         : undefined;
       const result = await depositStoredTokensForTargets(agent, {
         ownerDid: activeOwnerDid, agentDid, endpoints: activeEndpoints,
@@ -234,7 +234,7 @@ export default function StoragePage() {
     if (!code) { setInviteError('Enter an invite code first.'); return; }
     setInviteBusy('redeem'); setInviteError(null);
     try {
-      const redeemed = await redeemStorageGrant(agent, { code });
+      const redeemed = await redeemStorageGrant(agent, { code, ...(activeOwnerDid ? { ownerDid: activeOwnerDid } : {}) });
       setInviteCode(''); setInvitePreview(null);
       await reportDeposit(await depositStoredTokensForTargets(agent, {
         ownerDid: activeOwnerDid, agentDid, endpoints: activeEndpoints,

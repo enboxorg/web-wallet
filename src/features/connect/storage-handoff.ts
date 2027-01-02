@@ -93,7 +93,7 @@ export async function applyStorageHandoff(params: {
   let redeemed: Awaited<ReturnType<typeof redeemStorageGrant>>;
   try {
     redeemed = await redeemStorageGrant(params.vault, {
-      handoffId: validId, fetchFn: params.fetchFn, signal: params.signal,
+      handoffId: validId, ...(params.ownerDid ? { ownerDid: params.ownerDid } : {}), fetchFn: params.fetchFn, signal: params.signal,
     });
   } catch (err) {
     if (err instanceof BlindTokenHttpError && (err.status === 404 || err.status === 410)) {

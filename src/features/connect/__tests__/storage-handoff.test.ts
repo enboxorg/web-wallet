@@ -10,7 +10,7 @@ import {
   STORAGE_UNIT_PRIMARY,
   toBase64Url,
 } from '@/lib/blind-tokens';
-import { BLIND_TOKENS_SECRET_KEY, loadBlindTokenVault } from '@/enbox/blind-token-vault';
+import { BLIND_TOKENS_SECRET_KEY, getVaultSummary, loadBlindTokenVault } from '@/enbox/blind-token-vault';
 import {
   applyStorageHandoff,
   formatHandoffBadgeLabel,
@@ -188,5 +188,23 @@ describe('storage-handoff', () => {
       { url: 'https://cf-west.dwn.enbox.id/registration', did: 'did:dht:owner', kid: 'dwn-cf-west:storage-1gb-1yr:2026-Q4' },
       { url: 'https://cf-west.dwn.enbox.id/registration', did: 'did:dht:agent', kid: 'dwn-cf-west:storage-50mb-1yr:2026-Q4' },
     ]);
+
+    // When Mint redeem fails transiently during applyStorageHandoff, pendingRedeem records ownerDid so Bob never sees Alice's handoff.
+    const dropFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === `${DEFAULT_MINT_URL}/.well-known/mint-config.json`) return new Response(JSON.stringify(config), { status: 200 });
+      if (url === `${DEFAULT_MINT_URL}/v1/handoff/droppedForAlice`) {
+        return new Response(JSON.stringify({ valid: true, scope: 'storage', grants, expiresAt: '2027-01-01T00:00:00.000Z' }), { status: 200 });
+      }
+      if (url === `${DEFAULT_MINT_URL}/v1/invites/redeem`) return new Response(JSON.stringify({ code: 'UpstreamError' }), { status: 503 });
+      return new Response('missing', { status: 404 });
+    });
+    await expect(applyStorageHandoff({
+      handoffId: 'droppedForAlice', ownerDid: 'did:dht:alice', agentDid: 'did:dht:agent',
+      endpoints: ['https://cf-east.dwn.enbox.id'], vault, fetchFn: dropFetch as unknown as typeof fetch,
+    })).rejects.toThrow(/503/);
+    expect((await loadBlindTokenVault(vault)).pendingRedeem?.targetOwnerDid).toBe('did:dht:alice');
+    expect((await getVaultSummary(vault, Date.now(), ['did:dht:bob', 'did:dht:agent'])).pendingHandoffId).toBeUndefined();
+    expect((await getVaultSummary(vault, Date.now(), ['did:dht:alice', 'did:dht:agent'])).pendingHandoffId).toBe('droppedForAlice');
   }, 30_000);
 });

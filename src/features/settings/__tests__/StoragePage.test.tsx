@@ -54,6 +54,7 @@ vi.mock('@/features/connect/storage-handoff', async (importOriginal) => ({
   applyStorageHandoff: mocks.applyStorageHandoff,
 }));
 
+import { summarizeBlindTokenVault } from '@/enbox/blind-token-vault';
 import StoragePage from '../StoragePage';
 
 function LocationDisplay() {
@@ -75,6 +76,7 @@ function renderStorage(initialEntry = '/storage', strict = false) {
 describe('StoragePage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.identities = [{ did: { uri: 'did:dht:owner1' }, metadata: { name: 'Personal' } }];
     mocks.getVaultSummary.mockResolvedValue({ totalTokens: 0, expiredTokenCount: 0, byAudience: {} });
     mocks.getReusablePendingRegistrationEndpoints.mockResolvedValue(new Set());
     mocks.fetchEndpointBlindTokenInfo.mockImplementation(async (endpoint: string) => ({
@@ -129,7 +131,7 @@ describe('StoragePage', () => {
     expect(await screen.findByText('1 GB cloud storage for 1 year')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Add storage' }));
-    await waitFor(() => expect(mocks.redeemStorageGrant).toHaveBeenCalledWith(mocks.agent, { code: 'ENBOX-STORAGE-1' }));
+    await waitFor(() => expect(mocks.redeemStorageGrant).toHaveBeenCalledWith(mocks.agent, { code: 'ENBOX-STORAGE-1', ownerDid: 'did:dht:owner1' }));
     expect(mocks.depositStoredTokensForTargets).toHaveBeenCalledWith(mocks.agent, {
       ownerDid: 'did:dht:owner1',
       agentDid: 'did:dht:agent',
@@ -179,13 +181,39 @@ describe('StoragePage', () => {
     await waitFor(() => expect(mocks.getVaultSummary).toHaveBeenCalledWith(mocks.agent, expect.any(Number), ['did:dht:owner1', 'did:dht:agent']));
 
     await user.click(screen.getByRole('button', { name: /retry pending deposits/i }));
-    await waitFor(() => expect(mocks.redeemStorageGrant).toHaveBeenCalledWith(mocks.agent, { handoffId: 'handoffDropped24' }));
+    await waitFor(() => expect(mocks.redeemStorageGrant).toHaveBeenCalledWith(mocks.agent, { handoffId: 'handoffDropped24', ownerDid: 'did:dht:owner1' }));
     expect(mocks.depositStoredTokensForTargets).toHaveBeenCalledWith(mocks.agent, {
       ownerDid: 'did:dht:owner1',
       agentDid: 'did:dht:agent',
       endpoints: ['https://cf-east.dwn.enbox.id', 'https://cf-west.dwn.enbox.id'],
       tokenIds: ['dwn-cf-east:storage-1gb-1yr:2026-Q4:m-replay'],
     });
+  });
+
+  it('hides Alice targetOwnerDid pending handoff from Bob so Bob cannot see or trigger Retry', async () => {
+    const user = userEvent.setup();
+    mocks.identities = [
+      { did: { uri: 'did:dht:alice' }, metadata: { name: 'Alice' } },
+      { did: { uri: 'did:dht:bob' }, metadata: { name: 'Bob' } },
+    ];
+    const vault = {
+      version: 2 as const,
+      tokens: [],
+      pendingRedeem: {
+        key: 'handoff:aliceOnly24', requestId: 'req-alice', targetOwnerDid: 'did:dht:alice',
+        prepared: [{ kid: 'dwn-cf-east:storage-1gb-1yr:2026-Q4', preparedMsg: 'a', blindedMsg: 'b', inv: 'c' }],
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    };
+    mocks.getVaultSummary.mockImplementation(async (_agent, nowMs, targetDids) =>
+      summarizeBlindTokenVault(vault, nowMs, targetDids));
+
+    renderStorage();
+    expect(await screen.findByRole('button', { name: /retry pending deposits/i })).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('Profile'), 'did:dht:bob');
+    await waitFor(() => expect(screen.queryByRole('button', { name: /retry pending deposits/i })).not.toBeInTheDocument());
+    expect(mocks.redeemStorageGrant).not.toHaveBeenCalled();
   });
 
   it('handles /storage?st=<handoffId> cleanly under StrictMode, strips ?st= from URL, previews and applies handoff', async () => {

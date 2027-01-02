@@ -2467,6 +2467,7 @@ describe('AppConnectPage', () => {
       await waitFor(() => {
         expect(mocks.redeemStorageGrant).toHaveBeenCalledWith(unlockedAgent, expect.objectContaining({
           handoffId: 'existingWalletHandoff24',
+          ownerDid: 'did:dht:alice',
         }));
       });
       expect(mocks.depositStoredTokensForTargets).toHaveBeenCalledWith(unlockedAgent, expect.objectContaining({
