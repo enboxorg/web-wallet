@@ -71,25 +71,13 @@ export class MintVerificationError extends Error {
   }
 }
 
-const MINT_VERIFICATION_ERROR_PATTERN =
-  /mint config|unverified DWN storage token|untrusted storage mint|failed to fetch|networkerror|network error|load failed|mint.*(unavailable|unreachable|down|timed out|timeout)/i;
-
 /**
  * Returns true when an import failure came from Mint availability, config
  * fetching, issuer trust, or token signature verification rather than local
  * encrypted vault I/O (which stays retryable in place).
  */
 export function isMintVerificationOrOutageError(error: unknown): boolean {
-  if (error instanceof MintVerificationError || error instanceof BlindTokenHttpError) {
-    return true;
-  }
-  if (error instanceof DOMException && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
-    return true;
-  }
-  if (error instanceof Error) {
-    return MINT_VERIFICATION_ERROR_PATTERN.test(error.message);
-  }
-  return false;
+  return error instanceof MintVerificationError || error instanceof BlindTokenHttpError;
 }
 
 export class PendingRegistrationAttemptError extends Error {

@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { RSABSSA } from '@cloudflare/blindrsa-ts';
 
 import {
+  BlindTokenHttpError,
   formatKeyId,
   fromBase64Url,
   InsufficientStorageTokensError,
@@ -1285,5 +1286,55 @@ describe('blind-token-vault (Mint v2 typed DWN tokens)', () => {
     expect(requestSequence).toEqual(['token-A', 'token-A', 'token-B']);
     expect(appliedLeases).toBe(2);
     expect(await countAudienceTokens(agent, backend.eastDescriptor.audience)).toBe(0);
+  });
+
+  it('classifies only MintVerificationError and BlindTokenHttpError as Mint outages, not local DOMException AbortErrors', async () => {
+    expect(isMintVerificationOrOutageError(new DOMException('Transaction aborted', 'AbortError'))).toBe(false);
+    expect(isMintVerificationOrOutageError(new DOMException('Request timed out', 'TimeoutError'))).toBe(false);
+    expect(isMintVerificationOrOutageError(new Error('Failed to fetch'))).toBe(false);
+    expect(
+      isMintVerificationOrOutageError(
+        new MintVerificationError('Failed to fetch mint config (503)', { code: 'MintConfigFetchFailed', status: 503 }),
+      ),
+    ).toBe(true);
+    expect(
+      isMintVerificationOrOutageError(
+        new BlindTokenHttpError('Mint unavailable', { status: 503, code: 'UpstreamError', detail: 'Service Unavailable' }),
+      ),
+    ).toBe(true);
+
+    // End-to-end verification through importDwnStorageTokens:
+    // - fetchMintConfig AbortError is wrapped in MintVerificationError -> true
+    // - local IndexedDB vault put AbortError stays unwrapped -> false
+    const { config, suite, rsaKeys } = backend;
+    const kid = formatKeyId('dwn-cf-east', STORAGE_UNIT_1GB_1YR, '2026-Q4');
+    const kp = rsaKeys.get(kid)!;
+    const msg = suite.prepare(crypto.getRandomValues(new Uint8Array(32)));
+    const { blindedMsg, inv } = await suite.blind(kp.publicKey, msg);
+    const blindSig = await suite.blindSign(kp.privateKey, blindedMsg);
+    const sig = await suite.finalize(kp.publicKey, msg, blindSig, inv);
+    const validToken = { kid, msg: toBase64Url(msg), sig: toBase64Url(sig) };
+
+    const mintAbortAgent = createMemorySecretAgent();
+    const mintAbortErr = await importDwnStorageTokens(mintAbortAgent, {
+      tokens: [validToken],
+      mintUrl: 'https://mint.enbox.id',
+      fetchFn: vi.fn(async () => {
+        throw new DOMException('The operation was aborted.', 'AbortError');
+      }) as unknown as typeof fetch,
+    }).catch((e) => e);
+    expect(mintAbortErr).toBeInstanceOf(MintVerificationError);
+    expect(isMintVerificationOrOutageError(mintAbortErr)).toBe(true);
+
+    const idbAbortAgent = createMemorySecretAgent();
+    idbAbortAgent.secrets.put.mockRejectedValueOnce(new DOMException('Transaction aborted', 'AbortError'));
+    const idbAbortErr = await importDwnStorageTokens(idbAbortAgent, {
+      tokens: [validToken],
+      mintUrl: 'https://mint.enbox.id',
+      fetchFn: vi.fn(async () => new Response(JSON.stringify(config), { status: 200 })) as unknown as typeof fetch,
+      nowMs: Date.parse('2026-11-01T00:00:00.000Z'),
+    }).catch((e) => e);
+    expect(idbAbortErr).toBeInstanceOf(DOMException);
+    expect(isMintVerificationOrOutageError(idbAbortErr)).toBe(false);
   });
 });
